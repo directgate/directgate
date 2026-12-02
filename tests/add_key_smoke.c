@@ -215,10 +215,14 @@ static int test_scoped_keys(const char *pPath, const char *pKey1, const char *pK
     CHECK(DirectGate_RemoveAuthorizedKey(&reloaded, sKey3) && DirectGate_RemoveAuthorizedKey(&reloaded, pKey1) &&
         reloaded.keyauth.nAuthorizedKeyCount == 0, "the last ones go too");
 
-    /* A scope this agent cannot read leaves the key out - never in with more than it was given */
+    /* A scope this agent cannot read leaves the key out - never in with more than it was given - and so does a key
+       written as an object without a scope, or with its limit under a name this agent does not know */
     char sJson[1024];
     int nLen = snprintf(sJson, sizeof(sJson), "{\"auth\":{\"key\":{\"authorizedKeys\":[\"%s\",{\"key\":\"%s\",\"scope\":"
-        "[\"exec\",\"admin\"]},{\"key\":\"%s\",\"scope\":[\"files\"]},{\"scope\":[\"exec\"]},{\"key\":7},42],"
+        "[\"exec\",\"admin\"]},{\"key\":\"%s\",\"scope\":[\"files\"]},{\"scope\":[\"exec\"]},{\"key\":7},42,"
+        "{\"key\":\"EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8=\"},"
+        "{\"key\":\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\",\"scopes\":[\"exec\"]},"
+        "{\"key\":\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\",\"scope\":\"full\"}],"
         "\"keyDetails\":{\"%s\":{\"label\":\"bad\\u001b[2J\",\"added\":5},\"%s\":[]}}}}", pKey1, pKey2, sKey3, sKey3, pKey1);
     CHECK(nLen > 0 && (size_t)nLen < sizeof(sJson) && XPath_Write(pPath, (uint8_t*)sJson, (size_t)nLen, "cwt") > 0,
         "write a config with entries this agent must not take");

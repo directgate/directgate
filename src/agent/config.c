@@ -438,8 +438,10 @@ static void DirectGate_LoadKeyAuthConfig(directgate_keyauth_cfg_t *pKeyAuth, xjs
             xjson_obj_t *pScope = bObject ? XJSON_GetObject(pEntry, "scope") : NULL;
 
             /* A scope this agent cannot read - a newer one's, or a damaged one - leaves the key out, never in with
-               more than it was given */
-            if (pScope != NULL && !DirectGate_KeyScope_FromJson(pScope, &nScope))
+               more than it was given; so does an object without one, as only a scoped key is ever written as one.
+               A version that limits a key some other way names its field otherwise than "key", so this one skips
+               such an entry whole instead of taking it for a key without the limit. */
+            if (bObject && (pScope == NULL || !DirectGate_KeyScope_FromJson(pScope, &nScope)))
             {
                 xlogw("Skipping an authorized key whose scope is not understood: entry(%zu)", i);
                 continue;

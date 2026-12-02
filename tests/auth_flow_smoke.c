@@ -2003,6 +2003,11 @@ static int test_scoped_keys(void)
         pSession->nKeyScope == DIRECTGATE_KEY_SCOPE_EXEC &&
         !memcmp(pSession->localClientPub, runner.client.clientPub, sizeof(pSession->localClientPub)),
         "a scoped login carries its key and that key's scope");
+    CHECK(!DirectGate_Session_KeyAllows(pSession, DIRECTGATE_SESSION_MODE_NONE) &&
+        !DirectGate_Session_KeyAllows(pSession, (directgate_session_mode_t)99) &&
+        DirectGate_Session_KeyAllows(pSession, DIRECTGATE_SESSION_MODE_EXEC) &&
+        !DirectGate_Session_KeyAllows(NULL, DIRECTGATE_SESSION_MODE_EXEC),
+        "a scoped key opens what it was given and nothing that is not a mode");
 
     /* No admin action of any kind: a scoped key cannot widen itself, add another key or open a share */
     const char *pActions[] = { "add-key", "list-keys", "remove-key", "desktop-share-provision", "reboot" };

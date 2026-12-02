@@ -163,7 +163,7 @@ typedef struct {
     char sAddedLabel[96];           /* Its label, "-" when left out */
     char sAddKeyAnswer[16];         /* What the host answers an add-key with, "ok" when empty */
     xatomic_t nListKeys;            /* list-keys asked of the host */
-    xatomic_t bOldAgent;            /* The host answers list-keys as an agent from before key scopes */
+    xatomic_t bOldAgent;            /* list-keys answered as an agent from before key scopes (1), or refused (2) */
 
     /* Remote operations: what the host offers, what it was asked and what it was sent. */
     xatomic_t bOfferExec;
@@ -1122,8 +1122,9 @@ static int host_on_sealed(xapi_session_t *pSession, directgate_pkg_t *pPkg)
         if (pAction != NULL && strcmp(pAction, "list-keys") == 0)
         {
             XSYNC_ATOMIC_ADD(&g_cli.nListKeys, 1);
-            xjson_obj_t *pAnswer = XSYNC_ATOMIC_GET(&g_cli.bOldAgent) ?
-                DirectGate_Proto_BuildAdmin("admin-result", NULL, "error", "unknown-action", CLI_SESSION_ID) :
+            int nOld = XSYNC_ATOMIC_GET(&g_cli.bOldAgent);
+            const char *pRefusal = nOld == 1 ? "unknown-action" : "scoped key cannot perform admin actions\x1b]0;owned\x07";
+            xjson_obj_t *pAnswer = nOld ? DirectGate_Proto_BuildAdmin("admin-result", NULL, "error", pRefusal, CLI_SESSION_ID) :
                 DirectGate_Proto_BuildAdmin("list-keys-result", NULL, "ok", NULL, CLI_SESSION_ID);
             nStatus = host_send(pSession, pAnswer, NULL, 0);
         }
@@ -1703,11 +1704,15 @@ static int scenario_keys(tty_t *pTty, const char *pCfg, const char *pRoot)
         }
     }
 
-    /* An agent from before key scopes would take the key as a full one: it is told nothing, and dgcli says why */
+    /* An agent from before key scopes would take the key as a full one: it is told nothing, and dgcli says why. A device
+       that refuses the question for another reason is not told the key either, and its reason is shown, made safe. */
     {
-        const char *pScopes[] = { "exec", NULL };
-        const char *pLabels[] = { NULL, "ci" };
-        for (size_t i = 0; i < 2; i++)
+        const char *pScopes[] = { "exec", NULL, "files" };
+        const char *pLabels[] = { NULL, "ci", NULL };
+        const int nOld[] = { 1, 1, 2 };
+        const char *pScreens[] = { "predates key scopes and labels", "predates key scopes and labels",
+                                   "Device refused the key: scoped key cannot perform admin actions" };
+        for (size_t i = 0; i < 3; i++)
         {
             const char *argv[10];
             int nArg = 0;
@@ -1717,11 +1722,12 @@ static int scenario_keys(tty_t *pTty, const char *pCfg, const char *pRoot)
             argv[nArg] = NULL;
 
             reset_outputs();
-            XSYNC_ATOMIC_SET(&g_cli.bOldAgent, 1);
+            XSYNC_ATOMIC_SET(&g_cli.bOldAgent, nOld[i]);
             CHECK(tty_start(pTty, argv, XFALSE), "start a scoped key authorization on an old agent");
             CHECK(tty_expect(pTty, "Password for", 20000) && tty_type(pTty, CLI_SECRET "\n"), "type the password");
-            CHECK(tty_finish(pTty, 20000) != 0 && strstr(pTty->sScreen, "predates key scopes and labels") != NULL,
+            CHECK(tty_finish(pTty, 20000) != 0 && strstr(pTty->sScreen, pScreens[i]) != NULL,
                 "a device that does not keep scopes is refused a scoped key, and dgcli fails saying why");
+            CHECK(strstr(pTty->sScreen, "\x1b]0;") == NULL, "an escape sequence in the refusal never reaches the terminal");
             CHECK(XSYNC_ATOMIC_GET(&g_cli.nListKeys) == 1 && !XSYNC_ATOMIC_GET(&g_cli.bAddKeySeen),
                 "the key is never sent to it");
         }
