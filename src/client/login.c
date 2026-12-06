@@ -985,7 +985,7 @@ xbool_t DirectGate_Login_Ensure(directgate_account_t *pAccount,
 
     if (!bInteractive)
     {
-        xloge("Not signed in. Run 'dgcli login' from an interactive terminal.");
+        xloge("Not signed in. Run 'dg login' from an interactive terminal.");
         return XFALSE;
     }
 

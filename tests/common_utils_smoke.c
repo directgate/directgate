@@ -243,7 +243,7 @@ int main(void)
     CHECK(!DirectGate_IsAPIEndpointAllowed("https://"),
         "API endpoint without host must be rejected");
 
-    /* dgcli used to dial whatever the envelope or its flags named, and send the relay access token over ws:// */
+    /* dg used to dial whatever the envelope or its flags named, and send the relay access token over ws:// */
     CHECK(DirectGate_IsRelayEndpointAllowed("wss://relay.example.test/websock"), "WSS relay should be allowed");
 #ifdef DIRECTGATE_DEBUG
     CHECK(DirectGate_IsRelayEndpointAllowed("ws://127.0.0.1:6969/websock"), "WS relay should be allowed in debug mode");

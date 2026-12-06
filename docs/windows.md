@@ -2,7 +2,7 @@
 
 The Windows port targets **Windows 10 1809+ / Windows 11 x64** and the **MinGW-w64** toolchain family. Everything is CLI-driven: CMake + Ninja, no Visual Studio required.
 
-Two supported ways to produce `directgate.exe` and `dgcli.exe`:
+Two supported ways to produce `directgate.exe` and `dg.exe`:
 
 1. **Cross-compile from Linux/macOS** with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) - what the maintainers use; you never need a Windows machine to build.
 2. **Native build on Windows** with [MSYS2](https://www.msys2.org/) - a pacman-based POSIX-like shell, familiar if you come from Linux.
@@ -64,7 +64,7 @@ cmake -B build-win64 -G Ninja \
 cmake --build build-win64 -j"$(nproc)"
 ```
 
-Result: `build-win64/directgate.exe` and `build-win64/dgcli.exe` - self-contained binaries you can copy to any Windows x64 machine (or VM).
+Result: `build-win64/directgate.exe` and `build-win64/dg.exe` - self-contained binaries you can copy to any Windows x64 machine (or VM).
 
 If the toolchain is not in `PATH`, point the toolchain file at it with `-DMINGW_TOOLCHAIN_ROOT=$HOME/llvm-mingw`.
 
@@ -103,9 +103,9 @@ Installing `directgate-<release>_x64.msi` (double-click, or `msiexec /i directga
 
 - requests elevation once for the per-machine installation;
 - installs the `DirectGate P2P UDP` inbound Windows Firewall rule for `directgate.exe` on every profile, with edge traversal enabled;
-- installs program-scoped **outbound** allow rules - `DirectGate Outbound TCP` and `DirectGate Outbound UDP` for `directgate.exe`, `DirectGate CLI Outbound TCP` for `dgcli.exe`. Windows allows outbound by default, so these do nothing on a stock machine; they exist for fleets where the outbound default has been set to Block, where the agent would otherwise fail to enrol or come online with an error indistinguishable from a network outage. They are installed with `IgnoreFailure="yes"`, so a machine that refuses them still installs. The Manager gets no rule because it opens no sockets: pairing runs `directgate -sed ... -t ...` through a pseudo-terminal, so the process on the network is always the agent;
+- installs program-scoped **outbound** allow rules - `DirectGate Outbound TCP` and `DirectGate Outbound UDP` for `directgate.exe`, `DirectGate CLI Outbound TCP` for `dg.exe`. Windows allows outbound by default, so these do nothing on a stock machine; they exist for fleets where the outbound default has been set to Block, where the agent would otherwise fail to enrol or come online with an error indistinguishable from a network outage. They are installed with `IgnoreFailure="yes"`, so a machine that refuses them still installs. The Manager gets no rule because it opens no sockets: pairing runs `directgate -sed ... -t ...` through a pseudo-terminal, so the process on the network is always the agent;
 - removes those firewall rules automatically when DirectGate is uninstalled;
-- installs `directgate.exe` and `dgcli.exe` into `C:\Program Files\DirectGate\` and adds that directory to the system `PATH`;
+- installs `directgate.exe` (agent), `dg.exe` (CLI client) and `dgmgr.exe` (DirectGate Manager) into `C:\Program Files\DirectGate\` and adds that directory to the system `PATH`, so `dg` and `dgmgr` run from any console;
 - creates `C:\ProgramData\directgate\`, the machine-wide config home and the default log directory (`log.path` in `agent.json` overrides it);
 - registers one Windows service, `directgate-agent`, running as **LocalSystem**
   and configured to start automatically at boot with the command line

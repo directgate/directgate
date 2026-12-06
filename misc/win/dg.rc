@@ -1,4 +1,4 @@
-/* Windows resources for the DirectGate CLI client (dgcli.exe):
+/* Windows resources for the DirectGate CLI client (dg.exe):
    the application manifest plus version / company metadata. Compiled by
    windres (MinGW) or rc.exe and linked into the binary. */
 
@@ -33,9 +33,9 @@ BEGIN
             VALUE "CompanyName",      "DirectGate"
             VALUE "FileDescription",  "DirectGate CLI"
             VALUE "FileVersion",      DG_VERSION_STRING
-            VALUE "InternalName",     "dgcli"
+            VALUE "InternalName",     "dg"
             VALUE "LegalCopyright",   "Copyright (c) 2025-2026 DirectGate"
-            VALUE "OriginalFilename", "dgcli.exe"
+            VALUE "OriginalFilename", "dg.exe"
             VALUE "ProductName",      "DirectGate"
             VALUE "ProductVersion",   DG_VERSION_STRING
         END

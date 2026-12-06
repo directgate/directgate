@@ -12,6 +12,12 @@ rust-version = "1.77.2"
 name = "directgate_manager_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# The executable is "dgmgr" on every OS (dgmgr.exe on Windows); the package keeps
+# its descriptive name. "dg" is the CLI client's name, built by the agent's CMake.
+[[bin]]
+name = "dgmgr"
+path = "src/main.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

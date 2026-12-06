@@ -15,7 +15,7 @@
  * SO_RCVTIMEO / SO_SNDTIMEO take a DWORD of milliseconds on Winsock and a
  * struct timeval on POSIX. Handing Windows the struct makes it read tv_sec as
  * milliseconds, so a 20 second timeout becomes 20 ms and every recv fails
- * immediately - which is exactly how `dgcli login` broke on Windows while
+ * immediately - which is exactly how `dg login` broke on Windows while
  * working perfectly on Linux.
  *
  * The assertion is on observable behaviour rather than the option encoding,

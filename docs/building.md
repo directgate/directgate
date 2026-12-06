@@ -77,7 +77,7 @@ This produces:
 | Binary | Path               | Description                      |
 |--------|--------------------|----------------------------------|
 | Agent  | `build/directgate` | PTY agent                        |
-| Client | `build/dgcli`      | CLI terminal client              |
+| Client | `build/dg`         | CLI terminal client              |
 
 ## Install from source
 
@@ -85,12 +85,12 @@ This produces:
 sudo make -C build install
 ```
 
-This installs the `directgate` and `dgcli` binaries plus a system service that runs the agent **as the installing user** (not root). The user and home directory are detected at install time (`$SUDO_USER`, falling back to `$USER`) and substituted into the service template. On Linux, the installer also detects the active X11 authority file from the environment, GDM, LightDM, `~/.Xauthority`, or the user's graphical session, so the generated unit does not hardcode a display manager.
+This installs the `directgate` and `dg` binaries plus a system service that runs the agent **as the installing user** (not root). The user and home directory are detected at install time (`$SUDO_USER`, falling back to `$USER`) and substituted into the service template. On Linux, the installer also detects the active X11 authority file from the environment, GDM, LightDM, `~/.Xauthority`, or the user's graphical session, so the generated unit does not hardcode a display manager.
 
 **Linux** - binaries to `/usr/bin`, and a systemd unit from [misc/directgate-agent.service](../misc/directgate-agent.service):
 
 ```
-/usr/bin/directgate, /usr/bin/dgcli
+/usr/bin/directgate, /usr/bin/dg
 /etc/systemd/system/directgate-agent.service
 ```
 
@@ -104,7 +104,7 @@ sudo systemctl restart directgate-agent
 **macOS** - `/usr/bin` is read-only (SIP), so binaries go to `/usr/local/bin`, and a launchd daemon is installed from [misc/io.directgate.agent.plist](../misc/io.directgate.agent.plist):
 
 ```
-/usr/local/bin/directgate, /usr/local/bin/dgcli
+/usr/local/bin/directgate, /usr/local/bin/dg
 /Library/LaunchDaemons/io.directgate.agent.plist
 ```
 
@@ -156,7 +156,7 @@ Line and branch coverage of the smoke tests needs GCC:
 
 `-DDIRECTGATE_ENABLE_COVERAGE=ON` instruments DirectGate's own sources at `-O0`; libxutils and libdatachannel are left as they are. Each test compiles its own copy of the sources it needs, so the report counts a line as executed, and a branch as taken, when any copy did. It writes the per-file table to `build-coverage/coverage-report/summary.md` and lists the lines never executed and the branches never taken in `uncovered.txt` next to it. CI runs both on every push and pull request (`.github/workflows/coverage.yml`), shows the table on the run's summary page and keeps the report as the `agent-coverage` artifact.
 
-The tests labeled `e2e` run the real `directgate` and `dgcli` binaries against an enrollment API and a relay played by the test over TLS, the client on a pseudo terminal. `wayland_portal_bus_smoke` starts a private `dbus-daemon` (with no service directories, so nothing installed can be activated onto it) and plays the desktop portal on it - also the RemoteDesktop-less portal of a wlroots desktop; it skips where `dbus-daemon` is missing. `wayland_wlr_smoke` starts a real wlroots compositor headless in a private runtime directory (`WLR_BACKENDS=headless`, `WLR_RENDERER=pixman`, two screens) and drives the wlroots backend against it - screen copies, idle pacing, pointer, keyboard, spare keys for other scripts and the compositor exiting - with a client that checks what arrives. It takes the compositor from `DIRECTGATE_WLR_COMPOSITOR` or the first `labwc` or `sway` on `PATH` (sway needs no Xwayland, labwc does) and skips without one.
+The tests labeled `e2e` run the real `directgate` and `dg` binaries against an enrollment API and a relay played by the test over TLS, the client on a pseudo terminal. `wayland_portal_bus_smoke` starts a private `dbus-daemon` (with no service directories, so nothing installed can be activated onto it) and plays the desktop portal on it - also the RemoteDesktop-less portal of a wlroots desktop; it skips where `dbus-daemon` is missing. `wayland_wlr_smoke` starts a real wlroots compositor headless in a private runtime directory (`WLR_BACKENDS=headless`, `WLR_RENDERER=pixman`, two screens) and drives the wlroots backend against it - screen copies, idle pacing, pointer, keyboard, spare keys for other scripts and the compositor exiting - with a client that checks what arrives. It takes the compositor from `DIRECTGATE_WLR_COMPOSITOR` or the first `labwc` or `sway` on `PATH` (sway needs no Xwayland, labwc does) and skips without one.
 
 `desktop_x11_smoke` runs the X11 desktop against private Xvfb servers: capture on the H.264 and raw paths - the frame the encoder is handed (seen through a linker `--wrap` of the converter) and the raw frames are compared with the screen, at its own size and scaled, and raw frames are also converted from images built in memory in the byte orders, depths and channel layouts Xvfb never sends - RandR display modes, XTest input checked from a second X connection, and screens without MIT-SHM or RandR and at 16 and 30 bits. It takes Xvfb from `DIRECTGATE_XVFB` or `PATH` (`xorg-x11-server-Xvfb` on Fedora, `xvfb` on Debian) and skips without one; `session_lifetime_smoke` uses the same server for its desktop-mode case and leaves that case out without one. Neither ever uses the display it was started from. Set `DIRECTGATE_XVFB_LOG` to a directory to keep each server's own log. `trust_store_smoke`, and the display-scan case of `desktop_x11_smoke`, run in a child with private user and mount namespaces so empty directories can cover the real ones; they skip where unprivileged user namespaces are off.
 

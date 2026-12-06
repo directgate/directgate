@@ -628,7 +628,7 @@ if(UTIL_LIBRARY)
     target_link_libraries(directgate PRIVATE ${UTIL_LIBRARY})
 endif()
 
-# ---- client binary: dgcli ------------------------------------------------
+# ---- client binary: dg ---------------------------------------------------
 # Control-plane endpoints are baked in so a downloaded binary needs no config
 # to sign in. A self-hosted or staging build overrides them here; a developer
 # overrides them per-shell with the matching DIRECTGATE_* environment vars.
@@ -639,7 +639,7 @@ endif()
 set(DIRECTGATE_API_URL "https://api.directgate.io" CACHE STRING "Default control-plane API origin")
 set(DIRECTGATE_WEB_URL "https://directgate.io" CACHE STRING "Default web app origin (hosts /cli-auth)")
 
-add_executable(dgcli
+add_executable(dg
     ${CLIENT_DIR}/client.c
     ${CLIENT_DIR}/config.c
     ${CLIENT_DIR}/devices.c
@@ -648,25 +648,25 @@ add_executable(dgcli
     ${CLIENT_DIR}/mcp.c
     ${CLIENT_DIR}/remote.c
     ${CLIENT_DIR}/webapi.c)
-target_include_directories(dgcli PRIVATE ${CLIENT_DIR})
-target_link_libraries(dgcli PRIVATE xcommon)
-target_compile_definitions(dgcli PRIVATE
+target_include_directories(dg PRIVATE ${CLIENT_DIR})
+target_link_libraries(dg PRIVATE xcommon)
+target_compile_definitions(dg PRIVATE
     DIRECTGATE_API_URL="${DIRECTGATE_API_URL}"
     DIRECTGATE_WEB_URL="${DIRECTGATE_WEB_URL}")
 
 if(WIN32)
     enable_language(RC)
-    target_sources(dgcli PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/misc/win/dgcli.rc")
+    target_sources(dg PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/misc/win/dg.rc")
     # ShellExecuteA() hands the sign-in URL to the default browser
-    target_link_libraries(dgcli PRIVATE shell32)
+    target_link_libraries(dg PRIVATE shell32)
 endif()
 
 if(UTIL_LIBRARY)
-    target_link_libraries(dgcli PRIVATE ${UTIL_LIBRARY})
+    target_link_libraries(dg PRIVATE ${UTIL_LIBRARY})
 endif()
 
 # ---- install --------------------------------------------------------------
-install(TARGETS directgate dgcli RUNTIME DESTINATION "${DIRECTGATE_INSTALL_BINDIR}")
+install(TARGETS directgate dg RUNTIME DESTINATION "${DIRECTGATE_INSTALL_BINDIR}")
 
 # Also install a system service that runs the agent as the installing user,
 # substituting the real user/home for the placeholders at install time:

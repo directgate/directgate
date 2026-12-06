@@ -1,6 +1,6 @@
 /*
- * Preloaded into dgcli by client_e2e_smoke: a file system without hard links (FAT, exFAT, some FUSE and network
- * mounts), where link() always fails, so dgcli has to fall back from its atomic no-clobber to a check and a rename.
+ * Preloaded into dg by client_e2e_smoke: a file system without hard links (FAT, exFAT, some FUSE and network
+ * mounts), where link() always fails, so dg has to fall back from its atomic no-clobber to a check and a rename.
  *
  *   SHIM_NO_HARDLINKS_MARK  a file created on the first call, so the test knows the shim was loaded and reached
  */

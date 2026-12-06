@@ -185,7 +185,7 @@ int main(void)
     DirectGate_Package_Clear(&pkg);
 
     /*
-     * The exact shape `dgcli -A` puts on the wire. The agent keys its handler
+     * The exact shape `dg -A` puts on the wire. The agent keys its handler
      * off action == "add-key" and reads clientPub, so a rename on either side
      * would silently stop authorizing keys.
      */
@@ -364,7 +364,7 @@ int main(void)
     /*
      * What a client is allowed to put on the wire before it authenticates.
      * The relay disconnects a client session that sends anything but role or
-     * auth while unauthenticated, and dgcli's Windows tick used to poll the
+     * auth while unauthenticated, and dg's Windows tick used to poll the
      * console geometry from the moment the socket connected - so the first
      * resize, one second in, killed every Windows session before the password
      * was ever checked. The types are taken off real builders through the
@@ -398,7 +398,7 @@ int main(void)
     }
 
     /*
-     * What a client takes in the clear. dgcli used to gate only data, file, manager, resize, webrtc and admin, and
+     * What a client takes in the clear. dg used to gate only data, file, manager, resize, webrtc and admin, and
      * only once authenticated and only when the header carried a session id - so before auth the relay could write
      * to the terminal, drop a file into the working directory or answer add-key with "ok", and after auth a sid of
      * 0 got the same through, as did an unencrypted auth that restarts the handshake.

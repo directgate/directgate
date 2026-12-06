@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Report GCC line/branch coverage of the DirectGate sources; use after tests/run-coverage.sh.
 
-Every smoke test compiles its own copy of the sources it needs, next to xcommon and the directgate and dgcli
+Every smoke test compiles its own copy of the sources it needs, next to xcommon and the directgate and dg
 binaries the end-to-end tests run, so a line counts as executed when any copy executed it, and a branch as
 taken when any copy took it."""
 import concurrent.futures

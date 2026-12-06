@@ -1,5 +1,5 @@
 /*
- * dgcli's terminal I/O and inbound message gate, compiled straight from client.c (its main renamed away) so the
+ * dg's terminal I/O and inbound message gate, compiled straight from client.c (its main renamed away) so the
  * static handlers can be driven without a relay.
  */
 
@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define main dgcli_main
+#define main dg_main
 #include "src/client/client.c"
 #include "webrtc_teardown.h"
 #undef main
@@ -58,7 +58,7 @@ static xbool_t pipe_is_empty(int nFd)
  */
 static int check_plain_gate(void)
 {
-    char sDir[] = "/tmp/dgcli-io-XXXXXX";
+    char sDir[] = "/tmp/dg-io-XXXXXX";
     CHECK(mkdtemp(sDir) != NULL, "temp dir");
 
     char sCwd[4096];
@@ -321,7 +321,7 @@ static int check_stdin_states(void)
     return nFailed ? 1 : 0;
 }
 
-/* An HS256 token over the given payload; the secret does not matter, dgcli never verifies it */
+/* An HS256 token over the given payload; the secret does not matter, dg never verifies it */
 static char* make_token(const char *pPayload)
 {
     xjwt_t jwt;
@@ -335,7 +335,7 @@ static char* make_token(const char *pPayload)
     return pToken;
 }
 
-/* Without a configured routing key, dgcli reads the one its access token carries */
+/* Without a configured routing key, dg reads the one its access token carries */
 static int check_routing_key(void)
 {
     char sKey[64];

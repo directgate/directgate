@@ -1,10 +1,10 @@
 /*
- * dgcli's MCP server, without a network: the JSON it writes and the requests it refuses.
+ * dg's MCP server, without a network: the JSON it writes and the requests it refuses.
  *
  * Remote programs print whatever bytes they like and file names are not always text, but every response line has to
  * be JSON a client can parse: the string encoder is checked against malformed and hostile UTF-8 by value. The
  * protocol handling is driven line by line through DirectGate_Mcp_HandleLine; nothing here reaches a tool call
- * that would run dgcli, which client_e2e_smoke covers against a host.
+ * that would run dg, which client_e2e_smoke covers against a host.
  */
 
 #include <stdio.h>
@@ -47,7 +47,7 @@ static const char* answer(const char *pLine, xbyte_buffer_t *pOut)
     XByteBuffer_Init(pOut, XSTDNON, XFALSE);
 
     char *aGlobals[] = { NULL };
-    DirectGate_Mcp_HandleLine("/nonexistent/dgcli", aGlobals, 0, pLine, strlen(pLine), pOut);
+    DirectGate_Mcp_HandleLine("/nonexistent/dg", aGlobals, 0, pLine, strlen(pLine), pOut);
     XByteBuffer_AddByte(pOut, '\0');
     pOut->nUsed--;
     return (const char*)pOut->pData;
@@ -127,7 +127,7 @@ int main(void)
     pReply = answer("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\"}", &out);
     CHECK(strstr(pReply, "\"code\":-32602") != NULL, "a tool call without params is a protocol error");
 
-    /* Arguments a tool cannot use come back as a tool error the model can read and correct, without running dgcli */
+    /* Arguments a tool cannot use come back as a tool error the model can read and correct, without running dg */
     pReply = answer("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\","
         "\"params\":{\"name\":\"exec\",\"arguments\":{\"device\":\"box\"}}}", &out);
     CHECK(strstr(pReply, "\"isError\":true") != NULL && strstr(pReply, "device and command are required") != NULL,
@@ -158,11 +158,11 @@ int main(void)
         "\"arguments\":{\"device\":\"box\",\"from\":\"/a\"}}}", &out);
     CHECK(strstr(pReply, "from and to are required") != NULL, "move without a target is a tool error");
 
-    /* A dgcli that cannot be run is reported, not crashed on */
+    /* A dg that cannot be run is reported, not crashed on */
     pReply = answer("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"make_directory\","
         "\"arguments\":{\"device\":\"box\",\"path\":\"/tmp/new\"}}}", &out);
     CHECK(strstr(pReply, "\"id\":12") != NULL && strstr(pReply, "\"isError\":true") != NULL,
-        "a tool whose dgcli binary is missing fails as a tool error");
+        "a tool whose dg binary is missing fails as a tool error");
 
 #ifndef _WIN32
     /* ---- local files: off without --root, and inside it only, links and .. resolved first ---- */

@@ -965,7 +965,7 @@ static int test_key_auth_login(void)
     key_setup_t keys;
     CHECK(configure_keys(&fix, &keys), "configure an agent identity and one authorized client key");
 
-    /* The whole handshake, the way dgcli runs it. */
+    /* The whole handshake, the way dg runs it. */
     directgate_keyauth_t clientAuth;
     directgate_pkg_t chal;
     CHECK(key_hello(&fix, &clientAuth, &keys.client, keys.sAgentPubB64, 90, &chal), "the agent answers a key hello");
@@ -1890,7 +1890,7 @@ static int test_managed_key_login(void)
 
 /* ---- keys with a scope ------------------------------------------------------- */
 
-/* An add-key the way the browser and dgcli -A -S -L send it: nScope < 0 and a NULL label leave the field out. */
+/* An add-key the way the browser and dg -A -S -L send it: nScope < 0 and a NULL label leave the field out. */
 static xjson_obj_t* add_key_header(const char *pClientPub, int nScope, const char *pLabel, uint32_t nSessionId)
 {
     xjson_obj_t *pHeader = admin_header("add-key", pClientPub, nSessionId);

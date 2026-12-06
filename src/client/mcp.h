@@ -1,6 +1,6 @@
 /*!
  * @file directgate-agent/src/client/mcp.h
- * @brief "dgcli mcp": the remote operations as an MCP server on stdio.
+ * @brief "dg mcp": the remote operations as an MCP server on stdio.
  *
  *  Copyright (c) 2025-2026 DirectGate. All rights reserved.
  *  Author: Sandro Kalatozishvili (sandro@directgate.io)
@@ -31,9 +31,9 @@ extern "C" {
 /*
     A Model Context Protocol server over stdio: newline-delimited JSON-RPC 2.0
     on stdin and stdout, nothing else on stdout, diagnostics on stderr. Its
-    tools are dgcli's remote operations - list_devices, exec, list_directory,
+    tools are dg's remote operations - list_devices, exec, list_directory,
     read_file, write_file, upload, download, remove, make_directory, move -
-    and each call runs this same binary as a child ("dgcli exec ...", "dgcli
+    and each call runs this same binary as a child ("dg exec ...", "dg
     get ..."), so a call gets a connection, an authentication and end-to-end
     keys of its own and nothing carries over between calls.
 
@@ -63,7 +63,7 @@ XSTATUS DirectGate_Mcp_SetRoot(const char *pRoot);
 const char* DirectGate_Mcp_ResolveLocal(const char *pLocal, xbool_t bWrite, char *pOut, size_t nSize);
 
 /* Handles one request line and appends the response line (newline included) to pOut, or nothing for a
-   notification. Exposed for tests; DirectGate_Mcp_Run feeds it stdin. pSelf is the dgcli binary tool calls run. */
+   notification. Exposed for tests; DirectGate_Mcp_Run feeds it stdin. pSelf is the dg binary tool calls run. */
 void DirectGate_Mcp_HandleLine(const char *pSelf, char *const *ppGlobals, int nGlobals,
                                const char *pLine, size_t nLength, xbyte_buffer_t *pOut);
 

@@ -2,7 +2,7 @@
  * One HTTPS endpoint in the test process that answers every request with the
  * reply the test set last, and remembers the request it answered.
  *
- * For dgcli code that reaches the API through the real TLS client: it serves
+ * For dg code that reaches the API through the real TLS client: it serves
  * the tls_fixture.h identity, and fake_https_begin() points SSL_CERT_FILE at
  * that certificate so normal verification accepts it. The server thread only
  * runs XAPI_Service; the reply and the record are shared with the test thread

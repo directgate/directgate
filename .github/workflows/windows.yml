@@ -62,7 +62,7 @@ jobs:
         name: directgate-windows-x64
         path: |
           build/directgate.exe
-          build/dgcli.exe
+          build/dg.exe
 
   # Cross-compilation from Linux with llvm-mingw: mirrors the local
   # development setup, catches Windows breakage without a Windows runner.
@@ -204,7 +204,7 @@ jobs:
       # MSVC statically links the WebView2 loader; assert the exe carries no
       # WebView2Loader.dll import so we never ship a GUI that fails to start.
       run: |
-        objdump -p manager/src-tauri/target/x86_64-pc-windows-msvc/release/directgate-manager.exe \
+        objdump -p manager/src-tauri/target/x86_64-pc-windows-msvc/release/dgmgr.exe \
           | grep "DLL Name" | tee mgr-imports.txt
         ! grep -i "WebView2Loader" mgr-imports.txt
 
@@ -249,8 +249,8 @@ jobs:
       run: |
         New-Item -ItemType Directory -Force -Path stage | Out-Null
         Copy-Item build/directgate.exe stage/
-        Copy-Item build/dgcli.exe stage/
-        Copy-Item manager/src-tauri/target/x86_64-pc-windows-msvc/release/directgate-manager.exe stage/
+        Copy-Item build/dg.exe stage/
+        Copy-Item manager/src-tauri/target/x86_64-pc-windows-msvc/release/dgmgr.exe stage/
         Copy-Item README.md stage/
         Copy-Item LICENSE stage/
 

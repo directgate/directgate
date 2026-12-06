@@ -101,14 +101,14 @@ Output is paced to the client: when more than 4 MB is waiting to be sent, the ag
 
 ### Commands (exec sessions)
 
-A client can also run one command without a terminal - what `ssh host 'command'` does, and what `dgcli exec` and AI agents use. The command runs as the same account the terminal would, through that account's shell (`<shell> -c <command>`; `%COMSPEC% /d /s /c` on Windows), with the terminal's environment except `TERM=dumb`. stdout and stderr reach the client separately, and its exit code (or the signal that ended it) comes back last.
+A client can also run one command without a terminal - what `ssh host 'command'` does, and what `dg exec` and AI agents use. The command runs as the same account the terminal would, through that account's shell (`<shell> -c <command>`; `%COMSPEC% /d /s /c` on Windows), with the terminal's environment except `TERM=dumb`. stdout and stderr reach the client separately, and its exit code (or the signal that ended it) comes back last.
 
 - It starts in the directory the client names, which has to be an absolute path (a relative one is refused before anything runs); one that cannot be entered fails the command (exit 127) instead of running it elsewhere. Without one it starts where a terminal would, falling back to `/`.
 - It runs in a process group of its own, with every inherited descriptor beyond stdin, stdout and stderr closed and every signal at its default. A signal the client forwards, a timeout it asked for and a session that goes away all reach that whole group. It does not outlive the agent either: on Linux the shell is killed when the agent dies (and never starts if the agent is already gone), on Windows the whole job is.
 - Output is paced exactly like a terminal's (4 MB / 1 MB), and at most 8 MB of input may wait for a command that is not reading it.
-- Output takes the session's WebRTC data channel, direct or through TURN. The relay carries it only when WebRTC cannot be established - the client says so, or no channel opened within 15 s - and there it is kept below the limit the relay announces, so one busy command never holds up the device's other sessions on the relay link. A command does not start before its output has a route (`the data channel is not ready`); `dgcli` starts it once its channel is open, or after 10 s on the relay.
-- A client may keep one session for many commands and file operations, one at a time (session mode `remote`, `dgcli session`): signalling and authentication happen once, not per command.
-- A client may ask for no more than so much of each stream (`outputMax`, `dgcli exec -o`). The rest is read and dropped on the device rather than sent, so the command runs exactly as it would with all of its output read - it is never blocked or cut off by the limit - and the link carries only what the client will keep. A command that prints without end still runs until its timeout.
+- Output takes the session's WebRTC data channel, direct or through TURN. The relay carries it only when WebRTC cannot be established - the client says so, or no channel opened within 15 s - and there it is kept below the limit the relay announces, so one busy command never holds up the device's other sessions on the relay link. A command does not start before its output has a route (`the data channel is not ready`); `dg` starts it once its channel is open, or after 10 s on the relay.
+- A client may keep one session for many commands and file operations, one at a time (session mode `remote`, `dg session`): signalling and authentication happen once, not per command.
+- A client may ask for no more than so much of each stream (`outputMax`, `dg exec -o`). The rest is read and dropped on the device rather than sent, so the command runs exactly as it would with all of its output read - it is never blocked or cut off by the limit - and the link carries only what the client will keep. A command that prints without end still runs until its timeout.
 - The exit is reported the moment the command ends. On Linux 5.3 and later the agent waits for it as an event, so a command that has closed its output (`make > build.log 2>&1`) costs the agent nothing while it runs; elsewhere such an exit is polled for, from every 5 ms backing off to every 100 ms.
 - The agent logs that a command ran - session, pid, exit code, duration - but never the command line, which can carry a password as easily as a path.
 
@@ -181,20 +181,20 @@ As with any remote access software, the appropriate hardening profile depends on
 
 ## CLI client
 
-`dgcli` signs in to your DirectGate account, lists the devices on it and connects
+`dg` signs in to your DirectGate account, lists the devices on it and connects
 to the one you pick - the same path the workspace UI takes.
 
 ### Signing in
 
 ```sh
-dgcli login
+dg login
 ```
 
 This runs an OAuth 2.0 authorization code flow with PKCE. The CLI opens a short-lived listener on `127.0.0.1` (ports 40777-40784), opens your browser, and exchanges the returned authorization code for a session. Tokens are written
 to `~/.config/directgate/auth/auth.json` with `0600` permissions inside a `0700` directory, created on demand alongside the client key, and refreshed automatically as they expire - you only sign in again when the refresh token is gone. That includes a
 sign-in ended from another device (Settings → Signed-in devices on the web): the API then refuses even an access token
-that has not run out, the refresh is refused too, and `dgcli` forgets the dead session and starts a new sign-in - or,
-without a terminal, exits telling you to run `dgcli login`.
+that has not run out, the refresh is refused too, and `dg` forgets the dead session and starts a new sign-in - or,
+without a terminal, exits telling you to run `dg login`.
 
 The CLI holds no identity-provider configuration of its own. It knows exactly two hosts - the API and the web app - and the code exchange and refresh go through `POST /api/v1/auth/cli/token` and `/api/v1/auth/cli/refresh`, which the
 API performs against the provider on its behalf. Swapping the provider therefore needs no new CLI release, and the repository carries no provider credentials.
@@ -203,15 +203,15 @@ The link it prints points at `https://directgate.io/cli-auth/start`, which forwa
 
 On a machine with no browser (a box you reached over SSH, for example) the CLI detects the missing display - or you pass `-B` - and asks for the code to come back through `https://directgate.io/cli-auth` instead. That page hands the code to the listener when it can reach it and otherwise shows it for you to paste back into the terminal.
 
-`dgcli logout` deletes the stored session; `dgcli whoami` prints the account it belongs to.
+`dg logout` deletes the stored session; `dg whoami` prints the account it belongs to.
 
 ### Connecting
 
 ```sh
-dgcli                # pick a device with the arrow keys, then connect
-dgcli homelab        # connect by device name, exact or unique prefix
-dgcli -d <device-id> # connect by device id
-dgcli devices        # just list the account's devices (dgcli ls does the same)
+dg                # pick a device with the arrow keys, then connect
+dg homelab        # connect by device name, exact or unique prefix
+dg -d <device-id> # connect by device id
+dg devices        # just list the account's devices (dg ls does the same)
 ```
 
 The picker marks each device online (green), offline (yellow) or unavailable (red) and refuses to connect to devices the backend would reject anyway - unpaired, expired enrollment, or a share invitation you have not accepted. When stdin is not a terminal it falls back to a numbered prompt.
@@ -220,25 +220,25 @@ Once a device is chosen the CLI calls `POST /api/v1/sessions/connect`, which ret
 
 The device password is prompted for after the device is chosen and is never written to disk.
 
-A production build of `dgcli` connects only to a `wss://` relay, whether the URL came from the API or from its own configuration: the first relay message carries the access token, so a plaintext relay would hand it to the network. Debug builds also accept `ws://` for local development.
+A production build of `dg` connects only to a `wss://` relay, whether the URL came from the API or from its own configuration: the first relay message carries the access token, so a plaintext relay would hand it to the network. Debug builds also accept `ws://` for local development.
 
-`dgcli` exits `0` when the session ran and ended: the host closed it, or `-A` authorized the key (or found it already authorized). Anything a script has to be able to tell apart from that exits non-zero: a configuration that does not load, a device that cannot be connected, a login that did not complete (a wrong password, a host that could not prove itself), a host with nobody logged on (it serves desktop sessions only, and `dgcli` has no desktop client), a session broken by a protocol violation after the login, and a key the device refused.
+`dg` exits `0` when the session ran and ended: the host closed it, or `-A` authorized the key (or found it already authorized). Anything a script has to be able to tell apart from that exits non-zero: a configuration that does not load, a device that cannot be connected, a login that did not complete (a wrong password, a host that could not prove itself), a host with nobody logged on (it serves desktop sessions only, and `dg` has no desktop client), a session broken by a protocol violation after the login, and a key the device refused.
 
 ### Key authentication
 
-`dgcli` can authenticate with an Ed25519 key instead of typing the device password every time. The key is always tried first; the password is only reached when there is no usable key or the host refuses the one offered.
+`dg` can authenticate with an Ed25519 key instead of typing the device password every time. The key is always tried first; the password is only reached when there is no usable key or the host refuses the one offered.
 
 ```sh
-dgcli -g                 # generate a key at ~/.config/directgate/auth/key.json
-dgcli -k /path/to/key.json <device>
+dg -g                 # generate a key at ~/.config/directgate/auth/key.json
+dg -k /path/to/key.json <device>
 ```
 
 `-g` writes the key `0600` inside a `0700` directory and prints the public half. `-A` then hands that public half to a device over an authenticated session - the same `admin/add-key` the workspace UI uses - so a device can be authorized from anywhere the CLI already reaches it:
 
 ```sh
-dgcli -A                 # pick a device, authorize the key, exit
-dgcli -A -d homelab      # or name the device
-dgcli -A -k /path/to/other-key.json
+dg -A                 # pick a device, authorize the key, exit
+dg -A -d homelab      # or name the device
+dg -A -k /path/to/other-key.json
 ```
 
 Without `-d` it shows the usual device picker, headed with what it is about to do so the operator can see this is not a connection attempt. The key it adds is the one `-k` names, or the default path; with neither present it prints where the key would live and how to get one.
@@ -248,13 +248,13 @@ Since a key file holds a single identity, the key being authorized is by definit
 `-S` gives the key a scope and `-L` a label, both only with `-A`:
 
 ```sh
-dgcli -A -d homelab -S exec,files -L "claude on the laptop"   # commands and files, nothing else
-dgcli -A -d homelab -S full                                    # widen it back to everything
+dg -A -d homelab -S exec,files -L "claude on the laptop"   # commands and files, nothing else
+dg -A -d homelab -S full                                    # widen it back to everything
 ```
 
 Run again for a key that is already authorized, `-A` changes what `-S` and `-L` name and leaves the rest as it is; it says whether anything changed. A new scope ends every session the key has open on the device, so it takes effect at once.
 
-With `-S` or `-L`, `dgcli` first asks the device for its key list. A device whose agent predates scoped keys does not know that request - and would authorize any key as a full one - so `dgcli` stops there, adds nothing and exits non-zero; update the agent, or authorize the key without `-S` and `-L`.
+With `-S` or `-L`, `dg` first asks the device for its key list. A device whose agent predates scoped keys does not know that request - and would authorize any key as a full one - so `dg` stops there, adds nothing and exits non-zero; update the agent, or authorize the key without `-S` and `-L`.
 
 #### Scoped keys
 
@@ -262,13 +262,13 @@ A key handed to a script, a CI job or an AI agent rarely needs everything the de
 
 | Name       | Opens                                                                    |
 |------------|--------------------------------------------------------------------------|
-| `exec`     | Commands: `dgcli exec`, and the command tools of `dgcli mcp`             |
-| `files`    | The file manager and transfers: `dgcli cp`, `ls`, `rm`, `mkdir`, `mv`, and the file tools of `dgcli mcp` |
+| `exec`     | Commands: `dg exec`, and the command tools of `dg mcp`                   |
+| `files`    | The file manager and transfers: `dg cp`, `ls`, `rm`, `mkdir`, `mv`, and the file tools of `dg mcp` |
 | `terminal` | An interactive shell                                                     |
 | `desktop`  | The remote desktop                                                       |
 | `full`     | Everything, administration included - what a key without a scope is     |
 
-A scoped key can never administer the device: it cannot widen itself, authorize or remove another key, or open a temporary share. The device enforces the scope itself, whatever the client asks for; a key that asks for a mode it lacks gets an error and its session ends. For an AI agent, give it its own key with only what it needs - `-S exec,files` for every `dgcli mcp` tool, `-S files` for one that only moves files - so its access can be narrowed or removed without touching yours (see [MCP server](#mcp-server)). A scope picks the modes, not the paths: inside them the key acts as the agent's shell user, anywhere that user can.
+A scoped key can never administer the device: it cannot widen itself, authorize or remove another key, or open a temporary share. The device enforces the scope itself, whatever the client asks for; a key that asks for a mode it lacks gets an error and its session ends. For an AI agent, give it its own key with only what it needs - `-S exec,files` for every `dg mcp` tool, `-S files` for one that only moves files - so its access can be narrowed or removed without touching yours (see [MCP server](#mcp-server)). A scope picks the modes, not the paths: inside them the key acts as the agent's shell user, anywhere that user can.
 
 The workspace lists a device's keys with their scope, label and when they were added, and removes them (device menu, **Authorized keys**); removing a key ends its open sessions too. On the device itself the list is `auth.key.authorizedKeys` in `agent.json`.
 
@@ -290,25 +290,25 @@ The file is the same `directgate-client-key-v2` identity the agent generates and
 The same connection can do one thing and exit, with no terminal, no prompt and nothing on stdout but the result - so a script, a CI job or an AI agent can use a device the way it uses `ssh` and `scp`:
 
 ```sh
-dgcli exec homelab 'df -h /'                     # stdout/stderr kept apart, exit code is the command's
-echo data | dgcli exec homelab 'cat > /tmp/x'    # piped stdin goes to the command
-dgcli exec -t 30 -C /srv/app homelab -- make test   # timeout (seconds) and directory, before the device
-dgcli exec -o 64K homelab 'journalctl -b'        # at most 64 KB of each stream; the rest is dropped on the device
-dgcli cp homelab:/etc/hostname .                 # download; a directory keeps the remote name
-dgcli cp homelab:/etc/hostname -                 # download to stdout
-dgcli cp ./build.tar homelab:/tmp/               # upload; a remote path ending in / keeps the local name
-tar c src | dgcli cp - homelab:/tmp/src.tar      # upload from stdin
-dgcli cp -f notes.txt homelab:/tmp/notes.txt     # -f replaces an existing file, in either direction
-dgcli ls homelab:/var/log                        # a listing; -j prints it as JSON
-dgcli rm homelab:/tmp/old.log                    # a file or an empty directory
-dgcli rm -r homelab:/tmp/old-build               # -r: a directory with everything in it
-dgcli mkdir homelab:/tmp/new
-dgcli mv homelab:/tmp/a /tmp/b                   # an existing target is refused, never replaced
-dgcli ls -j                                      # the account's devices, as JSON (as does devices -j)
-dgcli session -t 120 homelab                     # many of the above on one connection, requests on stdin
+dg exec homelab 'df -h /'                     # stdout/stderr kept apart, exit code is the command's
+echo data | dg exec homelab 'cat > /tmp/x'    # piped stdin goes to the command
+dg exec -t 30 -C /srv/app homelab -- make test   # timeout (seconds) and directory, before the device
+dg exec -o 64K homelab 'journalctl -b'        # at most 64 KB of each stream; the rest is dropped on the device
+dg cp homelab:/etc/hostname .                 # download; a directory keeps the remote name
+dg cp homelab:/etc/hostname -                 # download to stdout
+dg cp ./build.tar homelab:/tmp/               # upload; a remote path ending in / keeps the local name
+tar c src | dg cp - homelab:/tmp/src.tar      # upload from stdin
+dg cp -f notes.txt homelab:/tmp/notes.txt     # -f replaces an existing file, in either direction
+dg ls homelab:/var/log                        # a listing; -j prints it as JSON
+dg rm homelab:/tmp/old.log                    # a file or an empty directory
+dg rm -r homelab:/tmp/old-build               # -r: a directory with everything in it
+dg mkdir homelab:/tmp/new
+dg mv homelab:/tmp/a /tmp/b                   # an existing target is refused, never replaced
+dg ls -j                                      # the account's devices, as JSON (as does devices -j)
+dg session -t 120 homelab                     # many of the above on one connection, requests on stdin
 ```
 
-Each of these connects, authenticates and sets up its data channel for one operation. `dgcli session <device>` does
+Each of these connects, authenticates and sets up its data channel for one operation. `dg session <device>` does
 that once and then runs operations one after another for as long as its caller keeps it: it writes `{"ready":true}`
 on its first line, then reads one JSON request per line - `{"argv":["exec","df -h /"]}`, with an optional `"stdin"`
 (text for the command) and `"max"` (bytes kept of each stream, 16 MB at most) - and answers each with a JSON line,
@@ -318,29 +318,29 @@ with no request (`-t` sets fewer seconds), and once it has lived 30 minutes - ne
 what the account may reach is checked again on the next connection. Errors that end it exit 255.
 
 Data - file contents and command output - moves over WebRTC, direct or through TURN, like every other session's. When
-no data channel opens within 10 s, or WebRTC fails outright, `dgcli` tells the device so and the relay carries it,
+no data channel opens within 10 s, or WebRTC fails outright, `dg` tells the device so and the relay carries it,
 kept below the relay's per-session limit.
 
-The operation comes first, then its options, then its operands. Each option belongs to the operations it means something to - `-f` to `cp`, `-r` to `rm`, `-j` to `ls`, `-t`, `-C` and `-o` to `exec` - and is refused anywhere else rather than ignored (`rm -rf` asks you to drop the `f`; nothing ever asks before removing). `exec` takes the device and then the command; whatever follows the device belongs to the command (`dgcli exec host ls -la` runs `ls -la`, and `--` may separate them). The file operations name the remote side the way `scp` does, as `<device>:<path>`: `cp` copies whichever way that points, so exactly one of its two arguments is remote, and `mv` moves within one device (its target may be written `/b` or `homelab:/b`). Anything with no `<device>:` in front is local; a single letter before the colon is a Windows drive (`C:\dir`), and `./name:with:colons` is how to name a local file whose name holds a colon. Remote paths must be absolute.
+The operation comes first, then its options, then its operands. Each option belongs to the operations it means something to - `-f` to `cp`, `-r` to `rm`, `-j` to `ls`, `-t`, `-C` and `-o` to `exec` - and is refused anywhere else rather than ignored (`rm -rf` asks you to drop the `f`; nothing ever asks before removing). `exec` takes the device and then the command; whatever follows the device belongs to the command (`dg exec host ls -la` runs `ls -la`, and `--` may separate them). The file operations name the remote side the way `scp` does, as `<device>:<path>`: `cp` copies whichever way that points, so exactly one of its two arguments is remote, and `mv` moves within one device (its target may be written `/b` or `homelab:/b`). Anything with no `<device>:` in front is local; a single letter before the colon is a Windows drive (`C:\dir`), and `./name:with:colons` is how to name a local file whose name holds a colon. Remote paths must be absolute.
 
 Nothing is replaced without `-f`: not an existing local file a download would land on, and not an existing remote file an upload would land on. The local check happens before anything is fetched and again when the finished download is moved into place, so a file that appears in the meantime is not replaced either - the download fails and leaves it alone.
 
-Ctrl-C (or SIGTERM) is forwarded to a running command, whose exit is still waited for; a second one ends `dgcli`. A command still running when its session ends - `dgcli` gone, the connection lost - is hung up and then killed, with its process group. Should the agent itself die, Linux kills the command's shell with it and Windows its whole job; on macOS it runs on until it ends.
+Ctrl-C (or SIGTERM) is forwarded to a running command, whose exit is still waited for; a second one ends `dg`. A command still running when its session ends - `dg` gone, the connection lost - is hung up and then killed, with its process group. Should the agent itself die, Linux kills the command's shell with it and Windows its whole job; on macOS it runs on until it ends.
 
-Exit codes: `exec` exits with the command's own status - 128 + the signal for one ended by a signal, 137 for one killed for its timeout. `dgcli` itself failing - bad arguments, signing in, connecting, a device that does not match, an agent too old to run commands (it says so) - exits 255, as ssh does. The file operations exit 0 on success and 1 when the device refuses or a local file is in the way (the reason is on stderr).
+Exit codes: `exec` exits with the command's own status - 128 + the signal for one ended by a signal, 137 for one killed for its timeout. `dg` itself failing - bad arguments, signing in, connecting, a device that does not match, an agent too old to run commands (it says so) - exits 255, as ssh does. The file operations exit 0 on success and 1 when the device refuses or a local file is in the way (the reason is on stderr).
 
-These never ask for a password without a terminal, so authenticate with a client key first (`dgcli -g`, then `dgcli -A -d <device>`, above). A download is written next to its destination, checked against its SHA-256 and only then moved into place; an upload is reserved on the device first and only replaces anything once it is verified there.
+These never ask for a password without a terminal, so authenticate with a client key first (`dg -g`, then `dg -A -d <device>`, above). A download is written next to its destination, checked against its SHA-256 and only then moved into place; an upload is reserved on the device first and only replaces anything once it is verified there.
 
 ### MCP server
 
-`dgcli mcp` serves the same operations to an AI agent as [Model Context Protocol](https://modelcontextprotocol.io) tools, over stdio: `list_devices`, `exec`, `list_directory`, `read_file`, `write_file`, `upload`, `download`, `remove`, `make_directory`, `move` and `disconnect`. A call runs `dgcli` again for that one operation - its own connection, authentication and end-to-end keys - unless it passes `keep_open: true`: then the connection (a `dgcli session`) stays open, and the device's next calls run on it without signalling or authenticating again, until `disconnect` closes it, the session's idle or lifetime limit ends it, or `dgcli mcp` exits. At most 8 are kept, the least recently used one closing first; a kept connection that turns out to be gone is opened again for the call, and an agent too old for sessions gets one connection per call as before. It runs on the machine the AI agent runs on - the keys never leave it - and takes the options its calls should use (`-c`, `-k`, `-a`, `-w`).
+`dg mcp` serves the same operations to an AI agent as [Model Context Protocol](https://modelcontextprotocol.io) tools, over stdio: `list_devices`, `exec`, `list_directory`, `read_file`, `write_file`, `upload`, `download`, `remove`, `make_directory`, `move` and `disconnect`. A call runs `dg` again for that one operation - its own connection, authentication and end-to-end keys - unless it passes `keep_open: true`: then the connection (a `dg session`) stays open, and the device's next calls run on it without signalling or authenticating again, until `disconnect` closes it, the session's idle or lifetime limit ends it, or `dg mcp` exits. At most 8 are kept, the least recently used one closing first; a kept connection that turns out to be gone is opened again for the call, and an agent too old for sessions gets one connection per call as before. It runs on the machine the AI agent runs on - the keys never leave it - and takes the options its calls should use (`-c`, `-k`, `-a`, `-w`).
 
 Give the AI agent a key of its own, scoped to what it needs, rather than yours - its access can then be narrowed or removed on the device without touching your own:
 
 ```sh
-dgcli -g -k ~/.config/directgate/auth/agent-key.json
-dgcli -A -d homelab -k ~/.config/directgate/auth/agent-key.json -S exec,files -L "claude on the laptop"
-dgcli mcp -k ~/.config/directgate/auth/agent-key.json --root ~/projects/site
+dg -g -k ~/.config/directgate/auth/agent-key.json
+dg -A -d homelab -k ~/.config/directgate/auth/agent-key.json -S exec,files -L "claude on the laptop"
+dg mcp -k ~/.config/directgate/auth/agent-key.json --root ~/projects/site
 ```
 
 A tool the key's scope does not cover is refused by the device, and the call returns its error. `-S files` leaves `exec` out; `-S exec` leaves out every file tool.
@@ -350,20 +350,20 @@ A tool the key's scope does not cover is refused by the device, and the call ret
 For Claude Code, for example, with transfers kept to the project's own directory:
 
 ```sh
-claude mcp add directgate -- dgcli mcp --root "$PWD"
+claude mcp add directgate -- dg mcp --root "$PWD"
 ```
 
 or in an MCP client's JSON configuration:
 
 ```json
-{ "mcpServers": { "directgate": { "command": "dgcli", "args": ["mcp", "--root", "/home/me/transfers"] } } }
+{ "mcpServers": { "directgate": { "command": "dg", "args": ["mcp", "--root", "/home/me/transfers"] } } }
 ```
 
 `exec` returns the exit code, stdout and stderr (each cut at 128 KB) both as text and as structured content, and is an error result when the command exits non-zero. The device is asked for no more than that (`-o`), so a command that prints megabytes does not send them over the link only for them to be thrown away; a cut is reported as `truncated`. `read_file` returns UTF-8 text up to 256 KB and refuses anything larger or binary, pointing at `download`. A command gets 600 s unless the call names a `timeout_seconds`.
 
 ### Client config
 
-`dgcli` runs with no config at all. A `client.json` is only needed to override the built-in endpoints:
+`dg` runs with no config at all. A `client.json` is only needed to override the built-in endpoints:
 
 ```json
 {

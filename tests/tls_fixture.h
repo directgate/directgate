@@ -1,6 +1,6 @@
 /*
  * A throwaway TLS identity on disk, for tests that stand up an HTTPS or WSS
- * endpoint the agent (or dgcli) has to trust.
+ * endpoint the agent (or dg) has to trust.
  *
  * One P-256 certificate for 127.0.0.1 and localhost that is its own CA: point
  * SSL_CERT_FILE at sCert and the agent's normal verification accepts it, so

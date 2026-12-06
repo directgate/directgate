@@ -1,5 +1,5 @@
 /*
- * The dgcli device picker, on the path a script or a pipe takes.
+ * The dg device picker, on the path a script or a pipe takes.
  *
  * Whenever stdin is not a terminal - CI, a pipe, a wrapper script - the arrow
  * key picker is replaced by a numbered prompt, and that prompt is the only
@@ -97,7 +97,7 @@ static int test_find(void)
     CHECK(DirectGate_Devices_Find(NULL, "laptop") == DIRECTGATE_DEVICE_NO_PICK,
         "a missing list resolves to nothing");
 
-    /* Printing is the "dgcli devices" output; it must survive every state a
+    /* Printing is the "dg devices" output; it must survive every state a
      * device can be in, including one with no reason text behind it. */
     DirectGate_Devices_Print(&list);
     DirectGate_Devices_Print(NULL);

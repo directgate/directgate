@@ -13,7 +13,7 @@
         } \
     } while (0)
 
-/* What the API answers, against what dgcli keeps of it. */
+/* What the API answers, against what dg keeps of it. */
 static int test_envelopes(fake_https_t *pApi)
 {
     directgate_cfg_t cfg;

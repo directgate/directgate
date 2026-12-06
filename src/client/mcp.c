@@ -1,6 +1,6 @@
 /*!
  * @file directgate-agent/src/client/mcp.c
- * @brief "dgcli mcp": the remote operations as an MCP server on stdio.
+ * @brief "dg mcp": the remote operations as an MCP server on stdio.
  *
  *  Copyright (c) 2025-2026 DirectGate. All rights reserved.
  *  Author: Sandro Kalatozishvili (sandro@directgate.io)
@@ -359,7 +359,7 @@ static xbool_t DirectGate_Mcp_Flag(xjson_obj_t *pArgs, const char *pName)
 }
 
 /*
-    Connections kept open for the calls that ask for it (keep_open): one "dgcli session <device>" each, holding one
+    Connections kept open for the calls that ask for it (keep_open): one "dg session <device>" each, holding one
     authenticated session and its data channel, so that signalling and authentication happen once for many calls.
     Each call's words go to it as a request line and come back as an answer, as a one-shot child's would. A session
     ends itself after ten minutes idle or thirty alive; a dead one is noticed at its next call and opened again.
@@ -640,7 +640,7 @@ static XSTATUS DirectGate_Mcp_SessionCall(directgate_mcp_session_t *pSession, co
     return XSTDOK;
 }
 
-/* Runs "dgcli <verb> <globals...> <args...>" to completion. XSTDOK when it ran, whatever it exited with. */
+/* Runs "dg <verb> <globals...> <args...>" to completion. XSTDOK when it ran, whatever it exited with. */
 static XSTATUS DirectGate_Mcp_RunChild(const char *pSelf, char *const *ppGlobals, int nGlobals, const char *pVerb,
                                        const char *const *ppArgs, const uint8_t *pInput, size_t nInput, size_t nMax,
                                        uint32_t nTimeoutSec, xexec_result_t *pResult)
@@ -685,7 +685,7 @@ static void DirectGate_Mcp_ChildFailure(xbyte_buffer_t *pOut, const char *pId, c
 
     char sMessage[XSTR_MIN];
     if (pResult->bTimedOut) xstrncpy(sMessage, sizeof(sMessage), "the operation did not finish in time");
-    else xstrncpyf(sMessage, sizeof(sMessage), "dgcli exited with code %d", pResult->nExitCode);
+    else xstrncpyf(sMessage, sizeof(sMessage), "dg exited with code %d", pResult->nExitCode);
 
     DirectGate_Mcp_ToolError(pOut, pId, sMessage);
 }
@@ -778,13 +778,13 @@ XSTATUS DirectGate_Mcp_SetRoot(const char *pRoot)
 
 const char* DirectGate_Mcp_ResolveLocal(const char *pLocal, xbool_t bWrite, char *pOut, size_t nSize)
 {
-    if (!g_sMcpRoot[0]) return "local files are off: start dgcli mcp with --root <dir> to allow transfers in that directory";
+    if (!g_sMcpRoot[0]) return "local files are off: start dg mcp with --root <dir> to allow transfers in that directory";
     if (!xstrused(pLocal)) return "local_path is required";
 
     xbool_t bAbsolute = DIRECTGATE_MCP_IS_SEP(pLocal[0]) ||
         (isalpha((unsigned char)pLocal[0]) && pLocal[1] == ':' && DIRECTGATE_MCP_IS_SEP(pLocal[2]));
 
-    /* A relative path is the root's: the model names files there, not in whatever directory dgcli was started in */
+    /* A relative path is the root's: the model names files there, not in whatever directory dg was started in */
     char sPath[XPATH_MAX];
     const char *pSep = DIRECTGATE_MCP_IS_SEP(g_sMcpRoot[strlen(g_sMcpRoot) - 1]) ? "" : "/";
     int nLength = bAbsolute ? snprintf(sPath, sizeof(sPath), "%s", pLocal) :
@@ -794,7 +794,7 @@ const char* DirectGate_Mcp_ResolveLocal(const char *pLocal, xbool_t bWrite, char
     /* What exists is judged by where it really is: a link out of the root, or a way out through .., is outside */
     xbool_t bDirectory = XFALSE;
     if (DirectGate_Mcp_RealPath(sPath, pOut, nSize, &bDirectory))
-        return DirectGate_Mcp_IsInsideRoot(pOut) ? NULL : "local_path is outside the directory dgcli mcp was given";
+        return DirectGate_Mcp_IsInsideRoot(pOut) ? NULL : "local_path is outside the directory dg mcp was given";
 
     if (!bWrite) return "local_path does not exist";
     if (DIRECTGATE_MCP_IS_SEP(sPath[nLength - 1])) return "local_path names a directory that does not exist";
@@ -814,7 +814,7 @@ const char* DirectGate_Mcp_ResolveLocal(const char *pLocal, xbool_t bWrite, char
     if (!DirectGate_Mcp_RealPath(sPath, sParent, sizeof(sParent), &bDirectory) || !bDirectory)
         return "the directory local_path is in does not exist";
 
-    if (!DirectGate_Mcp_IsInsideRoot(sParent)) return "local_path is outside the directory dgcli mcp was given";
+    if (!DirectGate_Mcp_IsInsideRoot(sParent)) return "local_path is outside the directory dg mcp was given";
 
     pSep = DIRECTGATE_MCP_IS_SEP(sParent[strlen(sParent) - 1]) ? "" : "/";
     nLength = snprintf(pOut, nSize, "%s%s%s", sParent, pSep, sName);
@@ -865,7 +865,7 @@ static void DirectGate_Mcp_Exec(const char *pSelf, char *const *ppGlobals, int n
 
     if (nStatus != XSTDOK)
     {
-        DirectGate_Mcp_ToolError(pOut, pId, "cannot run dgcli");
+        DirectGate_Mcp_ToolError(pOut, pId, "cannot run dg");
         XExec_ResultClear(&result);
         return;
     }
@@ -873,7 +873,7 @@ static void DirectGate_Mcp_Exec(const char *pSelf, char *const *ppGlobals, int n
     /* For the model, the facts in reading order; for the client, the same as an object */
     char sHead[XSTR_MIN];
     xstrncpyf(sHead, sizeof(sHead), "exit code: %d%s", result.nExitCode,
-        result.bTimedOut ? " (the call itself timed out and dgcli was stopped)" : "");
+        result.bTimedOut ? " (the call itself timed out and dg was stopped)" : "");
 
     xbyte_buffer_t text, data;
     XByteBuffer_Init(&text, XSTDNON, XFALSE);
@@ -919,7 +919,7 @@ static void DirectGate_Mcp_JsonCall(const char *pSelf, char *const *ppGlobals, i
     if (DirectGate_Mcp_RunChild(pSelf, ppGlobals, nGlobals, pVerb, ppArgs, NULL, 0, 0,
         DIRECTGATE_MCP_EXEC_TIMEOUT, &result) != XSTDOK)
     {
-        DirectGate_Mcp_ToolError(pOut, pId, "cannot run dgcli");
+        DirectGate_Mcp_ToolError(pOut, pId, "cannot run dg");
         XExec_ResultClear(&result);
         return;
     }
@@ -962,7 +962,7 @@ static void DirectGate_Mcp_ReadFile(const char *pSelf, char *const *ppGlobals, i
     if (DirectGate_Mcp_RunChild(pSelf, ppGlobals, nGlobals, "cp", pChildArgs, NULL, 0, DIRECTGATE_MCP_READ_MAX,
         DIRECTGATE_MCP_FILE_TIMEOUT, &result) != XSTDOK)
     {
-        DirectGate_Mcp_ToolError(pOut, pId, "cannot run dgcli");
+        DirectGate_Mcp_ToolError(pOut, pId, "cannot run dg");
         XExec_ResultClear(&result);
         return;
     }
@@ -985,7 +985,7 @@ static void DirectGate_Mcp_SimpleCall(const char *pSelf, char *const *ppGlobals,
     if (DirectGate_Mcp_RunChild(pSelf, ppGlobals, nGlobals, pVerb, ppArgs, pInput, nInput, DIRECTGATE_MCP_OUTPUT_MAX,
         DIRECTGATE_MCP_FILE_TIMEOUT, &result) != XSTDOK)
     {
-        DirectGate_Mcp_ToolError(pOut, pId, "cannot run dgcli");
+        DirectGate_Mcp_ToolError(pOut, pId, "cannot run dg");
         XExec_ResultClear(&result);
         return;
     }
@@ -1196,7 +1196,7 @@ static void DirectGate_Mcp_Initialize(xjson_obj_t *pParams, const char *pId, xby
     DirectGate_Mcp_AddText(&result, "{\"protocolVersion\":");
     DirectGate_Mcp_AddQuoted(&result, pVersion);
     DirectGate_Mcp_AddText(&result, ",\"capabilities\":{\"tools\":{\"listChanged\":false}},"
-        "\"serverInfo\":{\"name\":\"dgcli\",\"title\":\"DirectGate\",\"version\":");
+        "\"serverInfo\":{\"name\":\"dg\",\"title\":\"DirectGate\",\"version\":");
     DirectGate_Mcp_AddQuoted(&result, DirectGate_GetVersionShort());
     DirectGate_Mcp_AddText(&result, "},\"instructions\":");
     DirectGate_Mcp_AddQuoted(&result, g_pMcpInstructions);
@@ -1339,7 +1339,7 @@ static xbool_t DirectGate_Mcp_WriteAll(const uint8_t *pData, size_t nLength)
 
 int DirectGate_Mcp_Run(int argc, char *argv[])
 {
-    /* stdout is the protocol: every word of dgcli's own goes to stderr */
+    /* stdout is the protocol: every word of dg's own goes to stderr */
     xlog_stderr(XTRUE);
 
 #ifndef _WIN32
@@ -1350,7 +1350,7 @@ int DirectGate_Mcp_Run(int argc, char *argv[])
     char sSelf[XPATH_MAX];
     if (!DirectGate_Mcp_SelfPath(sSelf, sizeof(sSelf), argc > 0 ? argv[0] : NULL))
     {
-        fprintf(stderr, "dgcli: mcp: cannot find the dgcli binary to run the tools with\n");
+        fprintf(stderr, "dg: mcp: cannot find the dg binary to run the tools with\n");
         return DIRECTGATE_REMOTE_EXIT_FAILED;
     }
 
@@ -1375,7 +1375,7 @@ int DirectGate_Mcp_Run(int argc, char *argv[])
 
         if (!bKnown || i + 1 >= argc || nGlobals + 2 > DIRECTGATE_MCP_GLOBALS_MAX)
         {
-            fprintf(stderr, "dgcli: mcp: only -c <config>, -k <key>, -a <api url>, -w <relay url> and one --root <dir> "
+            fprintf(stderr, "dg: mcp: only -c <config>, -k <key>, -a <api url>, -w <relay url> and one --root <dir> "
                 "are taken\n");
             return DIRECTGATE_REMOTE_EXIT_FAILED;
         }
@@ -1387,7 +1387,7 @@ int DirectGate_Mcp_Run(int argc, char *argv[])
     /* Refused at the start rather than at the first transfer: a client that is told nothing would think it holds */
     if (pRoot != NULL && DirectGate_Mcp_SetRoot(pRoot) != XSTDOK)
     {
-        fprintf(stderr, "dgcli: mcp: --root %s is not a directory\n", pRoot);
+        fprintf(stderr, "dg: mcp: --root %s is not a directory\n", pRoot);
         return DIRECTGATE_REMOTE_EXIT_FAILED;
     }
 

@@ -1,4 +1,4 @@
-/* What dgcli's sign-in refuses: account files and tokens with no account or no path, PKCE values with no room,
+/* What dg's sign-in refuses: account files and tokens with no account or no path, PKCE values with no room,
  * callback requests that are cut short, carry another flow's state, post from an unexpected origin or carry a code
  * no authorization code looks like, and every sign-in entry point without what it needs. Includes login.c for the
  * request parsers. */

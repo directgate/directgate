@@ -1,5 +1,5 @@
 /*
- * dgcli, end to end, against an API and a relay-plus-host played by this test.
+ * dg, end to end, against an API and a relay-plus-host played by this test.
  *
  * The real client binary runs on a pseudo terminal the way a user runs it, in
  * a private $HOME so nothing touches the user's own config, and each scenario
@@ -727,6 +727,11 @@ static int host_on_exec(xapi_session_t *pSession, const directgate_pkg_exec_t *p
 
             if (nStatus >= 0) nStatus = host_exec_output(pSession, "stderr", (const uint8_t*)"0123456789", 10);
             if (nStatus >= 0) nStatus = host_exec_exit(pSession, 0, NULL, XFALSE);
+        }
+        else if (strcmp(pCommand, "wait-for-signal") == 0 || strcmp(pCommand, "stubborn") == 0)
+        {
+            /* Behind the start on the same route: once dg prints it, dg has taken the start in and knows the command runs */
+            nStatus = host_exec_output(pSession, "stdout", (const uint8_t*)"ready\n", 6);
         }
         else if (strcmp(pCommand, "drop-channel") == 0)
         {
@@ -1488,7 +1493,7 @@ static int wait_flag(xatomic_t *pFlag, uint32_t nTimeoutMs, tty_t *pTty)
     return XSYNC_ATOMIC_GET(pFlag) != 0;
 }
 
-/* Starts dgcli with the given arguments. On a pseudo terminal unless bNoTty,
+/* Starts dg with the given arguments. On a pseudo terminal unless bNoTty,
    in which case stdin is /dev/null and output still lands on the master. */
 static int tty_start(tty_t *pTty, const char *const *pArgs, xbool_t bNoTty)
 {
@@ -1504,7 +1509,7 @@ static int tty_start(tty_t *pTty, const char *const *pArgs, xbool_t bNoTty)
 
     if (pTty->nPid == 0)
     {
-        /* A private home: dgcli's default config, session and key live under it. */
+        /* A private home: dg's default config, session and key live under it. */
         setenv("HOME", pTty->pRoot, 1);
         if (chdir(pTty->pRoot) != 0) _exit(126);
         setenv("SSL_CERT_FILE", pTty->pCert, 1);
@@ -1542,7 +1547,7 @@ static int tty_start(tty_t *pTty, const char *const *pArgs, xbool_t bNoTty)
     return 1;
 }
 
-/* Waits for dgcli to exit and hands back its exit code, or -1. */
+/* Waits for dg to exit and hands back its exit code, or -1. */
 static int tty_finish(tty_t *pTty, uint32_t nTimeoutMs)
 {
     int nStatus = 0;
@@ -1704,7 +1709,7 @@ static int scenario_keys(tty_t *pTty, const char *pCfg, const char *pRoot)
         }
     }
 
-    /* An agent from before key scopes would take the key as a full one: it is told nothing, and dgcli says why. A device
+    /* An agent from before key scopes would take the key as a full one: it is told nothing, and dg says why. A device
        that refuses the question for another reason is not told the key either, and its reason is shown, made safe. */
     {
         const char *pScopes[] = { "exec", NULL, "files" };
@@ -1726,7 +1731,7 @@ static int scenario_keys(tty_t *pTty, const char *pCfg, const char *pRoot)
             CHECK(tty_start(pTty, argv, XFALSE), "start a scoped key authorization on an old agent");
             CHECK(tty_expect(pTty, "Password for", 20000) && tty_type(pTty, CLI_SECRET "\n"), "type the password");
             CHECK(tty_finish(pTty, 20000) != 0 && strstr(pTty->sScreen, pScreens[i]) != NULL,
-                "a device that does not keep scopes is refused a scoped key, and dgcli fails saying why");
+                "a device that does not keep scopes is refused a scoped key, and dg fails saying why");
             CHECK(strstr(pTty->sScreen, "\x1b]0;") == NULL, "an escape sequence in the refusal never reaches the terminal");
             CHECK(XSYNC_ATOMIC_GET(&g_cli.nListKeys) == 1 && !XSYNC_ATOMIC_GET(&g_cli.bAddKeySeen),
                 "the key is never sent to it");
@@ -1750,7 +1755,7 @@ static int scenario_keys(tty_t *pTty, const char *pCfg, const char *pRoot)
         for (size_t i = 0; i < sizeof(usage) / sizeof(usage[0]); i++)
         {
             reset_outputs();
-            CHECK(tty_start(pTty, usage[i].argv, XFALSE), "start dgcli with a bad -S or -L");
+            CHECK(tty_start(pTty, usage[i].argv, XFALSE), "start dg with a bad -S or -L");
             CHECK(tty_finish(pTty, 10000) != 0 && strstr(pTty->sScreen, usage[i].pScreen) != NULL,
                 "a bad -S or -L fails before connecting, and says why");
             CHECK(XSYNC_ATOMIC_GET(&g_cli.nConnects) == 0 && !XSYNC_ATOMIC_GET(&g_cli.bAddKeySeen), "and asks nothing of anyone");
@@ -1788,10 +1793,10 @@ static int scenario_keys(tty_t *pTty, const char *pCfg, const char *pRoot)
 }
 
 /* Extracts port=<n> and state=<s> from the sign-in URL the client printed. */
-/* ---- remote operations: dgcli the way a script or an AI agent runs it ------------------ */
+/* ---- remote operations: dg the way a script or an AI agent runs it ------------------ */
 
 /* No terminal, stdout and stderr kept apart, the exit code as the verdict. */
-/* dgcli with its arguments, the input it reads, and anything the environment should add (NULL: nothing) */
+/* dg with its arguments, the input it reads, and anything the environment should add (NULL: nothing) */
 static int cli_run_env(const tty_t *pTty, const char *const *pArgs, const char *pInput, size_t nInput,
                        const char *const *pExtraEnv, xexec_result_t *pResult)
 {
@@ -1836,7 +1841,7 @@ static const char* out_of(const xbyte_buffer_t *pBuffer)
     return pBuffer->pData != NULL ? (const char*)pBuffer->pData : "";
 }
 
-/* dgcli started in the background, for the cases that signal it while it runs. */
+/* dg started in the background, for the cases that signal it while it runs. */
 static int cli_spawn(const tty_t *pTty, const char *const *pArgs, xexec_t *pExec)
 {
     char *pArgv[32];
@@ -1865,6 +1870,30 @@ static int wait_atomic(xatomic_t *pFlag, uint32_t nTimeoutMs)
 {
     for (uint32_t nWaited = 0; nWaited < nTimeoutMs && !XSYNC_ATOMIC_GET(pFlag); nWaited += 10) usleep(10000);
     return XSYNC_ATOMIC_GET(pFlag) != 0;
+}
+
+/* Reads a spawned client's stdout until pText has appeared in it, bounded by time rather than by reads */
+static int wait_stdout(xexec_t *pExec, const char *pText, uint32_t nTimeoutMs)
+{
+    uint64_t nDeadline = XTime_GetMonoMs() + nTimeoutMs;
+    char sSeen[256];
+    size_t nUsed = 0;
+    sSeen[0] = '\0';
+
+    while (strstr(sSeen, pText) == NULL && nUsed < sizeof(sSeen) - 1 && XTime_GetMonoMs() < nDeadline)
+    {
+        struct pollfd pfd = { pExec->nStdOut, POLLIN, 0 };
+        if (poll(&pfd, 1, 50) <= 0) continue;
+
+        ssize_t nRead = read(pExec->nStdOut, sSeen + nUsed, sizeof(sSeen) - 1 - nUsed);
+        if (nRead < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+        if (nRead <= 0) break;
+
+        nUsed += (size_t)nRead;
+        sSeen[nUsed] = '\0';
+    }
+
+    return strstr(sSeen, pText) != NULL;
 }
 
 static int read_text(const char *pPath, char *pOut, size_t nSize)
@@ -1907,7 +1936,7 @@ static int mcp_call(xexec_t *pMcp, const char *pRequest, char *pReply, size_t nS
     return strchr(pReply, '\n') != NULL;
 }
 
-/* ---- dgcli session: many operations on one connection ------------------------------------------------- */
+/* ---- dg session: many operations on one connection ------------------------------------------------- */
 
 typedef struct {
     xexec_t exec;
@@ -2109,7 +2138,7 @@ static int scenario_session(tty_t *pTty, const char *pCfg)
     CHECK(XTime_GetMonoMs() - nStart < 15000, "and soon after its idle time");
     session_stop(&child);
 
-    /* An agent that offers no remote sessions: dgcli says so and fails, as for a command it cannot run */
+    /* An agent that offers no remote sessions: dg says so and fails, as for a command it cannot run */
     reset_outputs();
     XSYNC_ATOMIC_SET(&g_cli.bNoRemote, 1);
     CHECK(session_start(&child, pTty, pCfg, "600"), "start a session with an agent that keeps none");
@@ -2127,7 +2156,7 @@ static int scenario_session(tty_t *pTty, const char *pCfg)
     return 0;
 }
 
-/* The same operations through "dgcli mcp", the way an AI client drives them. */
+/* The same operations through "dg mcp", the way an AI client drives them. */
 static int scenario_mcp(tty_t *pTty, const char *pCfg)
 {
     /* The one local directory transfers may use, a file to upload from it, and one beside it that is not theirs */
@@ -2145,7 +2174,7 @@ static int scenario_mcp(tty_t *pTty, const char *pCfg)
     const char *pBadRoot[] = { "mcp", "-c", pCfg, "--root", sMcpUp, NULL };
     int nBad = cli_run(pTty, pBadRoot, "", 0, &bad);
     CHECK(nBad != 0 && strstr(out_of(&bad.errors), "--root") != NULL && bad.output.nUsed == 0,
-        "dgcli mcp refuses a --root that is not a directory, and says so");
+        "dg mcp refuses a --root that is not a directory, and says so");
     XExec_ResultClear(&bad);
 
     char *pArgv[] = { (char*)DIRECTGATE_CLIENT_BIN, (char*)"mcp", (char*)"-c", (char*)pCfg, (char*)"--root", sMcpRoot, NULL };
@@ -2323,7 +2352,7 @@ static int scenario_mcp(tty_t *pTty, const char *pCfg)
         nOk = mcp_call(&mcp, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"exec\","
             "\"arguments\":{\"device\":\"no-such-box\",\"command\":\"true\"}}}", sReply, sizeof(sReply), 30000) &&
             strstr(sReply, "\"isError\":true") != NULL && strstr(sReply, "No device matches") != NULL;
-        if (!nOk) { fprintf(stderr, "client_e2e_smoke: a failure through MCP is an error result with dgcli's reason\n"); break; }
+        if (!nOk) { fprintf(stderr, "client_e2e_smoke: a failure through MCP is an error result with dg's reason\n"); break; }
     }
     while (0);
 
@@ -2361,7 +2390,7 @@ static int scenario_remote(tty_t *pTty, const char *pCfg, const char *pRoot)
     XSYNC_ATOMIC_SET(&g_cli.bOfferExec, 0);
     const char *noExec[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "uname", "-a", NULL };
     nCode = cli_run(pTty, noExec, NULL, 0, &res);
-    CHECK(nCode == 255, "a command for an agent without exec fails as dgcli's own failure");
+    CHECK(nCode == 255, "a command for an agent without exec fails as dg's own failure");
     CHECK(strstr(out_of(&res.errors), "cannot run commands") != NULL, "the client says the agent has to be updated");
     CHECK(XSYNC_ATOMIC_GET(&g_cli.bKeyAuthOk) && XSYNC_ATOMIC_GET(&g_cli.nRemoteModes) == 0,
         "a key logs in, and no command is sent to an agent that did not offer them");
@@ -2373,14 +2402,14 @@ static int scenario_remote(tty_t *pTty, const char *pCfg, const char *pRoot)
     reset_outputs();
     const char *streams[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "streams", NULL };
     nCode = cli_run(pTty, streams, NULL, 0, &res);
-    CHECK(nCode == 0, "a command that succeeds makes dgcli exit 0");
+    CHECK(nCode == 0, "a command that succeeds makes dg exit 0");
     CHECK(strcmp(out_of(&res.output), "out-1\nout-2\x1b[31m\n") == 0,
-        "stdout is exactly the command's stdout, byte for byte, with nothing of dgcli's own");
+        "stdout is exactly the command's stdout, byte for byte, with nothing of dg's own");
     CHECK(strstr(out_of(&res.errors), "err-1\n") != NULL, "the command's stderr goes to stderr");
     CHECK(strstr(out_of(&res.errors), "Password") == NULL, "no password is asked for");
     CHECK(XSYNC_ATOMIC_GET(&g_cli.nRemoteRtcMsgs) > 0 && XSYNC_ATOMIC_GET(&g_cli.nRemoteRelayMsgs) == 0,
         "a command's own traffic goes over the data channel, and none of it over the relay");
-    CHECK(strstr(out_of(&res.errors), "RTC") == NULL, "nothing of dgcli's own reaches the command's stderr");
+    CHECK(strstr(out_of(&res.errors), "RTC") == NULL, "nothing of dg's own reaches the command's stderr");
     XExec_ResultClear(&res);
 
     /* An agent that cannot set WebRTC up says so: the relay is taken at once, with nothing waited out */
@@ -2438,7 +2467,7 @@ static int scenario_remote(tty_t *pTty, const char *pCfg, const char *pRoot)
     reset_outputs();
     const char *failing[] = { "exec", "-c", pCfg, "-t", "5", "-C", "/srv", CLI_DEVICE_ID, "fail", "3", NULL };
     nCode = cli_run(pTty, failing, NULL, 0, &res);
-    CHECK(nCode == 3, "dgcli exits with the command's own exit code");
+    CHECK(nCode == 3, "dg exits with the command's own exit code");
     CHECK(strcmp(g_cli.sExecCwd, "/srv") == 0 && g_cli.nExecTimeoutMs == 5000, "the directory and the timeout reach the host");
     XExec_ResultClear(&res);
 
@@ -2453,14 +2482,14 @@ static int scenario_remote(tty_t *pTty, const char *pCfg, const char *pRoot)
     nCode = cli_run(pTty, defaulted, NULL, 0, &res);
     unlink(sDefaultCfg);
     CHECK(nCode == 0 && strcmp(g_cli.sExecCommand, "gcc -c x.c") == 0,
-        "a -c after the device is the command's, not a config for dgcli to load");
+        "a -c after the device is the command's, not a config for dg to load");
     XExec_ResultClear(&res);
 
     reset_outputs();
     const char *dashed[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "--", "gcc", "-c", "x.c", "-o", "x", NULL };
     nCode = cli_run(pTty, dashed, NULL, 0, &res);
     CHECK(nCode == 0 && strcmp(g_cli.sExecCommand, "gcc -c x.c -o x") == 0,
-        "the command's own -c is not taken for dgcli's config, and the -- separator is not part of the command");
+        "the command's own -c is not taken for dg's config, and the -- separator is not part of the command");
     XExec_ResultClear(&res);
 
     /* Piped stdin reaches the command, then its end of file */
@@ -2502,10 +2531,11 @@ static int scenario_remote(tty_t *pTty, const char *pCfg, const char *pRoot)
     const char *waiting[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "wait-for-signal", NULL };
     CHECK(cli_spawn(pTty, waiting, &exec), "start a command that waits for a signal");
     CHECK(wait_atomic(&g_cli.bExecStarted, 20000), "the command starts");
+    CHECK(wait_stdout(&exec, "ready\n", 20000), "dg prints what the running command printed");
     CHECK(XExec_Kill(&exec, SIGINT) == XSTDOK, "interrupt the client");
     CHECK(wait_atomic(&g_cli.bExecSignalled, 10000) && strcmp(g_cli.sExecSignal, "INT") == 0,
         "the interrupt is forwarded to the command");
-    CHECK(XExec_Wait(&exec, 10000) == XSTDOK && exec.nExitCode == 130, "dgcli exits with the interrupted command's code");
+    CHECK(XExec_Wait(&exec, 10000) == XSTDOK && exec.nExitCode == 130, "dg exits with the interrupted command's code");
     XExec_Close(&exec);
 
     /* Ctrl-C while the start is still being confirmed: held, and sent the moment the command is known to run */
@@ -2516,18 +2546,18 @@ static int scenario_remote(tty_t *pTty, const char *pCfg, const char *pRoot)
     CHECK(XExec_Kill(&exec, SIGINT) == XSTDOK, "interrupt the client before the start is confirmed");
     CHECK(wait_atomic(&g_cli.bExecSignalled, 10000) && strcmp(g_cli.sExecSignal, "INT") == 0,
         "an interrupt that came before the confirmed start is forwarded once the command runs");
-    CHECK(XExec_Wait(&exec, 10000) == XSTDOK && exec.nExitCode == 130, "and dgcli exits with the command's code");
+    CHECK(XExec_Wait(&exec, 10000) == XSTDOK && exec.nExitCode == 130, "and dg exits with the command's code");
     XExec_Close(&exec);
 
-    /* A command that ignores it: the second interrupt ends dgcli itself */
+    /* A command that ignores it: the second interrupt ends dg itself */
     reset_outputs();
     const char *stubborn[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "stubborn", NULL };
     CHECK(cli_spawn(pTty, stubborn, &exec), "start a command that ignores signals");
-    CHECK(wait_atomic(&g_cli.bExecStarted, 20000), "the stubborn command starts");
+    CHECK(wait_atomic(&g_cli.bExecStarted, 20000) && wait_stdout(&exec, "ready\n", 20000), "the stubborn command starts");
     CHECK(XExec_Kill(&exec, SIGINT) == XSTDOK && wait_atomic(&g_cli.bExecSignalled, 10000), "the first interrupt is forwarded");
-    CHECK(XExec_Wait(&exec, 500) == XSTDNON, "dgcli keeps waiting for a command that ignored the interrupt");
+    CHECK(XExec_Wait(&exec, 500) == XSTDNON, "dg keeps waiting for a command that ignored the interrupt");
     CHECK(XExec_Kill(&exec, SIGINT) == XSTDOK, "interrupt the client again");
-    CHECK(XExec_Wait(&exec, 10000) == XSTDOK && exec.nExitCode == 255, "the second interrupt ends dgcli as its own failure");
+    CHECK(XExec_Wait(&exec, 10000) == XSTDOK && exec.nExitCode == 255, "the second interrupt ends dg as its own failure");
     XExec_Close(&exec);
 
     /* ---- the file manager: device:/path names the remote side, as scp does ---- */
@@ -3086,7 +3116,7 @@ static int scenario_login(tty_t *pTty, const char *pCfg, const char *pRoot)
     const char *signedOut[] = { "devices", "-c", pCfg, NULL };
     CHECK(tty_start(pTty, signedOut, XTRUE), "start without a terminal on a signed-out session");
     CHECK(tty_finish(pTty, 10000) != 0, "a signed-out session without a terminal fails");
-    CHECK(strstr(pTty->sScreen, "Run 'dgcli login'") != NULL, "and says how to sign in again");
+    CHECK(strstr(pTty->sScreen, "Run 'dg login'") != NULL, "and says how to sign in again");
     CHECK(access(sAuth, F_OK) != 0, "the signed-out session is forgotten");
 
     /* A stored session that is not JSON is ignored, not trusted and not fatal. */
@@ -3144,7 +3174,7 @@ static int scenario_failures(tty_t *pTty, const char *pCfg, const char *pRoot)
     CHECK(tty_finish(pTty, 10000) != 0, "a config that does not parse exits with an error");
     unlink(sBad);
 
-    const char *missing[] = { "-c", "/nonexistent/dgcli.json", "devices", NULL };
+    const char *missing[] = { "-c", "/nonexistent/dg.json", "devices", NULL };
     CHECK(tty_start(pTty, missing, XFALSE), "start with a missing config");
     CHECK(tty_finish(pTty, 10000) != 0, "a config that does not exist exits with an error");
 
@@ -3272,7 +3302,7 @@ static int tty_answer(tty_t *pTty, const char *pPrompt, const char *pAnswer)
     return tty_type(pTty, sLine);
 }
 
-/* Setting dgcli up by hand: -i writes a config from prompts, -s keeps a local
+/* Setting dg up by hand: -i writes a config from prompts, -s keeps a local
    name for a device, -n connects by that name, and the arrow-key picker picks
    a device when none is named. */
 static int scenario_local(tty_t *pTty, const char *pCfg, const char *pRoot)
@@ -3512,8 +3542,8 @@ int main(void)
     CHECK(XThread_Create(&thread, server_thread, NULL, XFALSE) == XSTDOK, "start the server thread");
 
     char sCfg[256], sAcctCfg[256];
-    snprintf(sCfg, sizeof(sCfg), "%s/dgcli.json", sRoot);
-    snprintf(sAcctCfg, sizeof(sAcctCfg), "%s/dgcli-account.json", sRoot);
+    snprintf(sCfg, sizeof(sCfg), "%s/dg.json", sRoot);
+    snprintf(sAcctCfg, sizeof(sAcctCfg), "%s/dg-account.json", sRoot);
 
     /* A log directory of its own: the default one is a system directory a CI runner cannot create, and a client that
        fails to says so on stderr - which the exec checks compare byte for byte */
@@ -3577,7 +3607,7 @@ int main(void)
     XByteBuffer_Clear(&g_cli.upload);
     OPENSSL_cleanse(g_cli.agentSeed, sizeof(g_cli.agentSeed));
 
-    /* Everything dgcli wrote lives under the private home. */
+    /* Everything dg wrote lives under the private home. */
     char sCmd[512];
     snprintf(sCmd, sizeof(sCmd), "rm -rf '%s'", sRoot);
     if (system(sCmd) != 0) fprintf(stderr, "client_e2e_smoke: could not remove %s\n", sRoot);

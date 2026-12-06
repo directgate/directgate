@@ -43,7 +43,7 @@
 static xbool_t g_bFinish = XFALSE;
 
 /* A remote command gets the first Ctrl-C or SIGTERM as a signal of its own, and its exit is still waited for;
-   the next one ends dgcli. Armed while a remote command runs, the signal waits here for the event loop. */
+   the next one ends dg. Armed while a remote command runs, the signal waits here for the event loop. */
 static volatile sig_atomic_t g_bRemoteSignals = 0;
 static volatile sig_atomic_t g_nRemoteSignal = 0;
 
@@ -130,14 +130,14 @@ typedef struct directgate_client_ctx_ {
     xbool_t bChannelUsed;           /* Started on the channel: losing it ends the operation */
     xbool_t bRelayOnly;             /* WebRTC is impossible: everything goes on the relay */
 
-    /* dgcli session: requests on stdin, one operation at a time on this one connection (pRemote is the operation
+    /* dg session: requests on stdin, one operation at a time on this one connection (pRemote is the operation
        of the moment), each answered on stdout */
     xbool_t bServe;
     xbool_t bServeReady;            /* Its mode is open and its route decided: requests are taken */
     xbool_t bServeBusy;             /* An operation runs */
     xbool_t bServeEof;              /* stdin ended: no request will come */
     xbool_t bServeDone;             /* It ended by its own rule (requests over, idle, lifetime), not by a failure */
-    int nServeExit;                 /* How dgcli exits: 0 when the session simply ended, 255 when it broke */
+    int nServeExit;                 /* How dg exits: 0 when the session simply ended, 255 when it broke */
     uint64_t nServeStartMs;
     uint64_t nServeIdleMs;          /* When the last operation ended, or the session became ready */
     uint64_t nServeIdleLimitMs;     /* How long it may stay idle: DIRECTGATE_REMOTE_IDLE_MS, or less with -t */
@@ -770,7 +770,7 @@ static int DirectGate_Client_UseRelay(directgate_ctx_t *pCli, const char *pReaso
 /* What an authenticated session is for: a shell, or the one remote operation the command line asked for. */
 static int DirectGate_Client_StartSession(directgate_ctx_t *pCli, const directgate_pkg_auth_t *pAuth)
 {
-    /* A pre-logon agent serves desktop sessions only, and dgcli has
+    /* A pre-logon agent serves desktop sessions only, and dg has
        no desktop client - say so plainly instead of letting the shell
        request come back as a generic mode error. */
     if (pAuth->bPreLogon)
@@ -2266,8 +2266,8 @@ static XSTATUS DirectGate_Client_GenerateKey(const directgate_cfg_t *pCfg)
     printf("\n  Client key written to %s\n\n", pCfg->sKeyPath);
     printf("  Public key:\n    %s\n\n", sClientPubB64);
     printf("  Authorize it on your devices:\n");
-    printf("    dgcli -A  %s# interactive device select%s\n", XSTR_FMT_DIM, XSTR_FMT_RESET);
-    printf("    dgcli -A -d <deviceId>\n\n");
+    printf("    dg -A  %s# interactive device select%s\n", XSTR_FMT_DIM, XSTR_FMT_RESET);
+    printf("    dg -A -d <deviceId>\n\n");
 
     return XSTDNON;
 }
@@ -2283,8 +2283,8 @@ static xbool_t DirectGate_Client_LoadKeyToAdd(directgate_ctx_t *pCli, const dire
     if (!xstrused(pCfg->sKeyPath) || !XPath_Exists(pCfg->sKeyPath))
     {
         printf("\n  No client key at %s\n\n", pCfg->sKeyPath);
-        printf("  Generate one:            dgcli -g\n");
-        printf("  Or point at an existing: dgcli -A -k <path to key file>\n\n");
+        printf("  Generate one:            dg -g\n");
+        printf("  Or point at an existing: dg -A -k <path to key file>\n\n");
         return XFALSE;
     }
 
@@ -2370,7 +2370,7 @@ static xbool_t DirectGate_Client_SignInAgain(directgate_account_t *pAccount,
 
     if (!DirectGate_Client_IsInteractive())
     {
-        xloge("This sign-in was signed out. Run 'dgcli login' from an interactive terminal.");
+        xloge("This sign-in was signed out. Run 'dg login' from an interactive terminal.");
         return XFALSE;
     }
 
@@ -2439,7 +2439,7 @@ static const directgate_device_t* DirectGate_Client_ResolveDevice(directgate_cfg
         nIndex = DirectGate_Devices_Find(pList, pCfg->sDeviceQuery);
         if (nIndex == DIRECTGATE_DEVICE_NO_PICK && pCfg->eCommand == DIRECTGATE_CMD_REMOTE)
         {
-            xloge("No device matches '%s'; 'dgcli devices' lists them", pCfg->sDeviceQuery);
+            xloge("No device matches '%s'; 'dg devices' lists them", pCfg->sDeviceQuery);
             return NULL;
         }
 
@@ -2586,7 +2586,7 @@ static XSTATUS DirectGate_Client_Prepare(directgate_ctx_t *pCli, directgate_cfg_
         !DirectGate_Client_IsInteractive())
     {
         xloge("No client key is authorized for '%s' and there is no terminal to ask for its password. "
-              "Generate a key with 'dgcli -g' and authorize it with 'dgcli -A -d %s'", pDevice->sName, pDevice->sName);
+              "Generate a key with 'dg -g' and authorize it with 'dg -A -d %s'", pDevice->sName, pDevice->sName);
 
         return XSTDERR;
     }
@@ -2828,7 +2828,7 @@ int main(int argc, char* argv[])
     }
 
     /* stdout carries what a command produces - a remote command's output, a file, a device list as JSON - so
-       dgcli's own words, warnings included, go to stderr. On a terminal both land on the screen as before. */
+       dg's own words, warnings included, go to stderr. On a terminal both land on the screen as before. */
     /* Until the arguments are parsed the verb is all there is to go on; "ls" may yet turn out to be the device list */
     xbool_t bRemote = (argc > 1 && (DirectGate_Remote_ParseOp(argv[1], NULL) || !strcmp(argv[1], "ls"))) ? XTRUE : XFALSE;
     xlog_stderr(XTRUE);
@@ -2839,7 +2839,7 @@ int main(int argc, char* argv[])
     {
         /* A failure has already said what went wrong; only bad arguments get the usage. */
         if (nStatus != XSTDEXC && !bRemote) DirectGate_DisplayUsage(argv[0]);
-        if (nStatus != XSTDEXC && bRemote) fprintf(stderr, "dgcli: invalid arguments; 'dgcli -h' shows the usage\n");
+        if (nStatus != XSTDEXC && bRemote) fprintf(stderr, "dg: invalid arguments; 'dg -h' shows the usage\n");
         DirectGate_Remote_ReqClear(&args.remote);
         DirectGate_Client_Release(&client);
         XLog_Destroy();
@@ -2945,7 +2945,7 @@ int main(int argc, char* argv[])
         if (client.pRemote != NULL && !xstrused(args.sSecret) && !DirectGate_Client_IsInteractive())
         {
             xloge("The client key is not authorized on '%s' and there is no terminal to ask for its password. "
-                  "Authorize it with 'dgcli -A -d %s'", args.sDeviceName, args.sDeviceName);
+                  "Authorize it with 'dg -A -d %s'", args.sDeviceName, args.sDeviceName);
 
             nResult = XSTDERR;
             break;

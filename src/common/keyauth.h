@@ -178,14 +178,14 @@ xbool_t DirectGate_KeyAuth_Base64Decode(const char *pB64,
  */
 int DirectGate_KeyAuth_FindClient(const uint8_t *pClientPubKey, const char **pAuthorizedKeys, size_t nCount);
 
-/* "exec,files" (dgcli -S) into a scope, or "full" alone; XFALSE for an empty list, an unknown or repeated name,
+/* "exec,files" (dg -S) into a scope, or "full" alone; XFALSE for an empty list, an unknown or repeated name,
    or "full" next to another */
 xbool_t DirectGate_KeyScope_Parse(const char *pList, uint8_t *pScope);
 
 /* The same, from a JSON array of those names */
 xbool_t DirectGate_KeyScope_FromJson(xjson_obj_t *pArray, uint8_t *pScope);
 
-/* The scope as dgcli takes it: "full", or the names in a fixed order joined by commas. Returns the length. */
+/* The scope as dg takes it: "full", or the names in a fixed order joined by commas. Returns the length. */
 size_t DirectGate_KeyScope_Format(uint8_t nScope, char *pOut, size_t nSize);
 
 /* Adds the scope to pObj as an array named pName, the way FromJson reads it */

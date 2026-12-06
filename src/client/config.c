@@ -59,7 +59,7 @@ void DirectGate_DisplayUsage(const char *pName)
     printf("  whoami               # Show the signed in account\n\n");
 
     printf("One operation and exit, as ssh and scp do - for scripts and AI agents:\n");
-    printf("  exec [-t <s>] [-C <dir>] <device> <command...>  # Run a command; dgcli exits with its code\n");
+    printf("  exec [-t <s>] [-C <dir>] <device> <command...>  # Run a command; dg exits with its code\n");
     printf("  cp [-f] <device>:<path> <local|->               # Download (- writes it to stdout)\n");
     printf("  cp [-f] <local|-> <device>:<path>               # Upload (- reads stdin; a path ending in / keeps the name)\n");
     printf("  ls [-j] <device>:<path>                         # List a directory (plain ls lists the devices)\n");
@@ -373,7 +373,7 @@ static void DirectGate_ClearDevicePair(xmap_pair_t *pPair)
 }
 
 /* -i writes the config -c names, so for it a missing file is the expected case
-   rather than a mistake. The same rule as the agent's, with dgcli's options. */
+   rather than a mistake. The same rule as the agent's, with dg's options. */
 static xbool_t DirectGate_ArgsInitConfig(int argc, char *argv[])
 {
     for (int i = 1; i < argc; i++)
@@ -446,7 +446,7 @@ XSTATUS DirectGate_ParseArgs(directgate_cfg_t *pCfg, int argc, char *argv[])
     DirectGate_ApplyEnvConfig(pCfg);
 
     /* A leading verb selects the command; everything after it is parsed
-     * as usual, so "dgcli login -v 3" and "dgcli laptop" both work. */
+     * as usual, so "dg login -v 3" and "dg laptop" both work. */
     int nFirst = 1;
     if (argc > 1 && DirectGate_ParseCommand(argv[1], &pCfg->eCommand)) nFirst = 2;
 
@@ -519,7 +519,7 @@ XSTATUS DirectGate_ParseArgs(directgate_cfg_t *pCfg, int argc, char *argv[])
             case 'S':
                 if (!DirectGate_KeyScope_Parse(optarg, &pCfg->nAddKeyScope))
                 {
-                    fprintf(stderr, "dgcli: -S takes full, or any of exec, files, terminal and desktop, separated by commas\n");
+                    fprintf(stderr, "dg: -S takes full, or any of exec, files, terminal and desktop, separated by commas\n");
                     return XSTDEXC;
                 }
                 pCfg->bAddKeyScope = XTRUE;
@@ -527,7 +527,7 @@ XSTATUS DirectGate_ParseArgs(directgate_cfg_t *pCfg, int argc, char *argv[])
             case 'L':
                 if (!DirectGate_KeyLabel_IsValid(optarg))
                 {
-                    fprintf(stderr, "dgcli: -L takes text of at most %d bytes, with no control characters\n",
+                    fprintf(stderr, "dg: -L takes text of at most %d bytes, with no control characters\n",
                         DIRECTGATE_KEY_LABEL_MAX);
                     return XSTDEXC;
                 }
@@ -555,7 +555,7 @@ XSTATUS DirectGate_ParseArgs(directgate_cfg_t *pCfg, int argc, char *argv[])
                    spelling ("-c<path>", "-fc <path>") or a second -c would otherwise be ignored without a word */
                 if (strcmp(optarg, pCfg->sCfgPath) != 0)
                 {
-                    fprintf(stderr, "dgcli: give one config file, as -c <path>\n");
+                    fprintf(stderr, "dg: give one config file, as -c <path>\n");
                     return XSTDEXC;
                 }
 
@@ -569,7 +569,7 @@ XSTATUS DirectGate_ParseArgs(directgate_cfg_t *pCfg, int argc, char *argv[])
     /* A scope or a label is what a key is given as it is authorized: on its own it would be quietly ignored */
     if ((pCfg->bAddKeyScope || pCfg->bAddKeyLabel) && !pCfg->bAddKey)
     {
-        fprintf(stderr, "dgcli: -S and -L go with -A\n");
+        fprintf(stderr, "dg: -S and -L go with -A\n");
         return XSTDEXC;
     }
 
@@ -636,7 +636,7 @@ XSTATUS DirectGate_ParseArgs(directgate_cfg_t *pCfg, int argc, char *argv[])
         {
             if (nArg >= argc || !xstrused(argv[nArg]))
             {
-                fprintf(stderr, "dgcli: %s: a device is required\n", DirectGate_Remote_OpName(eRemoteOp));
+                fprintf(stderr, "dg: %s: a device is required\n", DirectGate_Remote_OpName(eRemoteOp));
                 return XSTDEXC;
             }
 

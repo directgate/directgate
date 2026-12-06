@@ -53,7 +53,7 @@ size_t DirectGate_JsonEscape(char *pOut, size_t nSize, const char *pIn);
 size_t DirectGate_DescribeEvents(const xevents_t *pEvents, xevent_status_t eStatus, char *pDst, size_t nSize);
 
 /* The relay counterpart: wss only in production, ws as well in debug builds. The relay socket carries the access
- * token in its first message, so the agent and dgcli refuse a plaintext relay through the same rule. */
+ * token in its first message, so the agent and dg refuse a plaintext relay through the same rule. */
 xbool_t DirectGate_IsRelayEndpointAllowed(const char *pUrl);
 xbool_t DirectGate_EnsurePrivateFileParent(const char *pPath);
 xbool_t DirectGate_WritePrivateFile(const char *pPath, const uint8_t *pData, size_t nSize);

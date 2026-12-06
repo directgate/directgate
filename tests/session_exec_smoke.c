@@ -1547,7 +1547,7 @@ int main(void)
         pSession->nRelayTokens = -2000000000LL;
         pSession->nRelayTokensMs = XTime_GetMonoMs();
 
-        /* The command goes over the channel, as dgcli sends it once the channel is open */
+        /* The command goes over the channel, as dg sends it once the channel is open */
         xbyte_buffer_t packet;
         XByteBuffer_Init(&packet, XSTDNON, XFALSE);
         /* The program writes, then keeps running: its output has to arrive while it runs, not with its exit. Seconds of

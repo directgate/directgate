@@ -5,9 +5,9 @@
 # Produces standalone DirectGate Manager executables for the requested
 # operating systems and copies them into ./dist with canonical names:
 #
-#   dist/directgate-manager-windows-x64.exe
-#   dist/directgate-manager-macos-x64
-#   dist/directgate-manager-linux-x64
+#   dist/dgmgr-windows-x64.exe
+#   dist/dgmgr-macos-x64
+#   dist/dgmgr-linux-x64
 #
 # Each target is built independently. Targets that cannot be built on the
 # current host fail loudly with an explanation -- they are never skipped
@@ -48,9 +48,9 @@ DirectGate Manager build script
 
 Usage: ./build.sh [--win] [--mac] [--linux]
 
-  --win       Build Windows x64  -> dist/directgate-manager-windows-x64.exe
-  --mac       Build macOS x64    -> dist/directgate-manager-macos-x64
-  --linux     Build Linux x64    -> dist/directgate-manager-linux-x64
+  --win       Build Windows x64  -> dist/dgmgr-windows-x64.exe
+  --mac       Build macOS x64    -> dist/dgmgr-macos-x64
+  --linux     Build Linux x64    -> dist/dgmgr-linux-x64
   -h, --help  Show this help
 
 Targets may be combined, e.g.:  ./build.sh --win --linux
@@ -145,7 +145,7 @@ build_linux() {
     triple="x86_64-unknown-linux-gnu"
     ensure_rust_target "$triple"
     tauri_build "$triple"
-    copy_artifact "$triple" "directgate-manager" "directgate-manager-linux-x64"
+    copy_artifact "$triple" "dgmgr" "dgmgr-linux-x64"
 }
 
 build_win() {
@@ -171,7 +171,7 @@ build_win() {
 
     ensure_rust_target "$triple"
     tauri_build "$triple"
-    copy_artifact "$triple" "directgate-manager.exe" "directgate-manager-windows-x64.exe"
+    copy_artifact "$triple" "dgmgr.exe" "dgmgr-windows-x64.exe"
 }
 
 build_mac() {
@@ -189,7 +189,7 @@ build_mac() {
     triple="x86_64-apple-darwin"
     ensure_rust_target "$triple"
     tauri_build "$triple"
-    copy_artifact "$triple" "directgate-manager" "directgate-manager-macos-x64"
+    copy_artifact "$triple" "dgmgr" "dgmgr-macos-x64"
 }
 
 # ---------------------------------------------------------------------------

@@ -8,21 +8,20 @@
     binaries the native build produces, then runs WiX with these values supplied
     as preprocessor variables:
       $(var.Version)    - MSI ProductVersion (MAJOR.MINOR.BUILD from src/common/version.h)
-      $(var.StageDir)   - directory holding directgate.exe / dgcli.exe /
-                          directgate-manager.exe plus the staged README.md and
-                          LICENSE
+      $(var.StageDir)   - directory holding directgate.exe / dg.exe /
+                          dgmgr.exe plus the staged README.md and LICENSE
       $(var.LicenseRtf) - path to the WixUI license page (misc/win/License.rtf)
 
     What it installs on the target machine:
       C:\Program Files\DirectGate\directgate.exe         (agent + launcher; one binary)
-      C:\Program Files\DirectGate\dgcli.exe              (CLI client)
-      C:\Program Files\DirectGate\directgate-manager.exe (pairing / service GUI)
+      C:\Program Files\DirectGate\dg.exe                 (CLI client)
+      C:\Program Files\DirectGate\dgmgr.exe              (pairing / service GUI)
       C:\Program Files\DirectGate\README.md, LICENSE
       C:\ProgramData\directgate\                          (machine-wide service config home)
     a "DirectGate Manager" shortcut on the (all-users) Desktop, and adds the
     install dir to the system PATH.
 
-    The GUI (directgate-manager.exe) is the Tauri manager from manager/, built
+    The GUI (dgmgr.exe) is the Tauri manager from manager/, built
     for the windows-msvc target, which statically links the WebView2 loader - so
     it is self-contained and needs no WebView2Loader.dll beside it.
 
@@ -208,11 +207,16 @@
                         Wait="yes" />
                 </Component>
 
+                <!-- The CLI and the GUI were dgcli.exe and directgate-manager.exe. Their
+                     component GUIDs are generated from the file's path, so the renamed
+                     files are new components, and MajorUpgrade's default schedule
+                     (afterInstallValidate) removes the old product - old files and the
+                     firewall rule bound to the old path - before these are installed. -->
                 <Component Id="CmpCliExe" Bitness="always64">
                     <File Id="FileCliExe"
-                          Source="$(var.StageDir)/dgcli.exe"
+                          Source="$(var.StageDir)/dg.exe"
                           KeyPath="yes">
-                        <!-- dgcli signs in and drives the API over HTTPS, so it
+                        <!-- dg signs in and drives the API over HTTPS, so it
                              needs the same outbound allowance as the agent where
                              the outbound default is Block. It never listens, so
                              there is no inbound counterpart.
@@ -240,7 +244,7 @@
                      statically and no extra DLL is required. -->
                 <Component Id="CmpManagerExe" Bitness="always64">
                     <File Id="FileManagerExe"
-                          Source="$(var.StageDir)/directgate-manager.exe"
+                          Source="$(var.StageDir)/dgmgr.exe"
                           KeyPath="yes" />
                 </Component>
 
@@ -255,8 +259,8 @@
                     <File Id="FileLicense" Source="$(var.StageDir)/LICENSE" KeyPath="yes" />
                 </Component>
 
-                <!-- Add the install directory to the system PATH so directgate /
-                     dgcli resolve from any console. Registry value is the keypath. -->
+                <!-- Add the install directory to the system PATH so directgate, dg
+                     and dgmgr resolve from any console. Registry value is the keypath. -->
                 <Component Id="CmpPath"
                            Guid="0673cbe8-c127-4730-9dc6-7ebe7082e74f"
                            Bitness="always64">
@@ -317,7 +321,7 @@
                 <Shortcut Id="ManagerDesktopShortcut"
                           Name="DirectGate Manager"
                           Description="Pair devices and control the DirectGate agent service"
-                          Target="[INSTALLFOLDER]directgate-manager.exe"
+                          Target="[INSTALLFOLDER]dgmgr.exe"
                           WorkingDirectory="INSTALLFOLDER" />
                 <RegistryValue
                     Root="HKMU"

@@ -9,6 +9,9 @@ A tiny [Tauri v2](https://tauri.app) desktop app that does exactly two things:
 It is intentionally a single page with no extra features. It does **not**
 install the service and does **not** require admin privileges for pairing.
 
+The executable is called `dgmgr` (`dgmgr.exe` on Windows) on every platform.
+`dg` is the terminal client, built from `src/client` by the agent's CMake.
+
 If the device is already enrolled (per the agent config), the pairing form is
 replaced by a **"Device is already paired"** notice with a **Re-Pair** button.
 The service action button is **Start Service** when stopped and **Restart
@@ -87,11 +90,16 @@ cd manager
 ./build.sh --win --mac --linux  # several targets at once
 ```
 
-| Argument  | Output                                   |
-| --------- | ---------------------------------------- |
-| `--win`   | `dist/directgate-manager-windows-x64.exe` |
-| `--mac`   | `dist/directgate-manager-macos-x64`       |
-| `--linux` | `dist/directgate-manager-linux-x64`       |
+| Argument  | Output                        |
+| --------- | ----------------------------- |
+| `--win`   | `dist/dgmgr-windows-x64.exe`  |
+| `--mac`   | `dist/dgmgr-macos-x64`        |
+| `--linux` | `dist/dgmgr-linux-x64`        |
+
+To run it by name, install it as `dgmgr` somewhere on `PATH` (for example
+`sudo install -m 0755 dist/dgmgr-linux-x64 /usr/local/bin/dgmgr`). The Windows
+installer puts `dgmgr.exe` in `C:\Program Files\DirectGate`, which it adds to
+`PATH`.
 
 Each requested target is built independently. **Cross-OS compilation is
 limited:** macOS can only be built on a Mac, Linux only on Linux, and Windows
@@ -289,7 +297,7 @@ on some drivers/VMs. The app disables that renderer automatically on Linux, but
 you can also set it yourself:
 
 ```sh
-WEBKIT_DISABLE_DMABUF_RENDERER=1 ./dist/directgate-manager-linux-x64
+WEBKIT_DISABLE_DMABUF_RENDERER=1 ./dist/dgmgr-linux-x64
 ```
 
 If a window still fails to paint, try also `WEBKIT_DISABLE_COMPOSITING_MODE=1`.

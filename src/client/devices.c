@@ -609,7 +609,7 @@ static void DirectGate_Pick_Render(const directgate_device_list_t *pList, size_t
         "up/down select, enter confirm, q quit" XSTR_CLR_NONE "\n");
 
     printf("\x1b[2K  " XSTR_FMT_DIM
-        "run dgcli with '-h' for additional help" XSTR_CLR_NONE "%s%s\n",
+        "run dg with '-h' for additional help" XSTR_CLR_NONE "%s%s\n",
         xstrused(pStatus) ? "  -  " : XSTR_EMPTY,
         xstrused(pStatus) ? pStatus : XSTR_EMPTY);
 
@@ -617,7 +617,7 @@ static void DirectGate_Pick_Render(const directgate_device_list_t *pList, size_t
 }
 
 /* Numbered prompt for pipes, CI and terminals we cannot drive with escape
- * sequences; keeps `dgcli` usable when stdin is not a TTY. */
+ * sequences; keeps `dg` usable when stdin is not a TTY. */
 static int DirectGate_Pick_Numbered(const directgate_device_list_t *pList, const char *pPurpose)
 {
     printf("\n  Select a device to %s:\n", pPurpose);

@@ -1,5 +1,5 @@
 /*
- * What dgcli refuses or ignores: every send and handler without its context, configuration or socket, messages
+ * What dg refuses or ignores: every send and handler without its context, configuration or socket, messages
  * with nothing parsed in them or no action, anything but role and auth before the login, the terminal and pipe
  * endpoints without their client, and the event loop callbacks once the client is finishing. Compiled straight
  * from client.c, its main renamed away, as client_io_smoke is.
@@ -9,7 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define main dgcli_main
+#define main dg_main
 #include "src/client/client.c"
 #undef main
 
@@ -234,7 +234,7 @@ static size_t capture_stdout(void (*pFn)(directgate_ctx_t*), directgate_ctx_t *p
 
 static void serve_next(directgate_ctx_t *pCli) { DirectGate_Client_ServeNext(pCli); }
 
-/* dgcli session between its requests: what ends it, and what does not */
+/* dg session between its requests: what ends it, and what does not */
 static int check_session(void)
 {
     directgate_ctx_t sess;

@@ -102,7 +102,7 @@ static xbool_t DirectGate_Remote_Emit(directgate_remote_t *pRemote, xbool_t bStd
     return (!nLength || XByteBuffer_Add(pCapture, pData, nLength) > 0) ? XTRUE : XFALSE;
 }
 
-/* dgcli's own word about the operation, where its stderr goes */
+/* dg's own word about the operation, where its stderr goes */
 static void DirectGate_Remote_Tell(directgate_remote_t *pRemote, const char *pFmt, ...)
 {
     char sMessage[XSTR_MID];
@@ -119,7 +119,7 @@ static void DirectGate_Remote_Tell(directgate_remote_t *pRemote, const char *pFm
 
 static int DirectGate_Remote_FailCode(const directgate_remote_t *pRemote)
 {
-    /* A command's own codes are its program's, and a session's are the operations': dgcli failing is 255 for both */
+    /* A command's own codes are its program's, and a session's are the operations': dg failing is 255 for both */
     return (pRemote->pReq != NULL && (pRemote->pReq->eOp == DIRECTGATE_REMOTE_EXEC ||
             pRemote->pReq->eOp == DIRECTGATE_REMOTE_SESSION)) ? DIRECTGATE_REMOTE_EXIT_FAILED : DIRECTGATE_REMOTE_EXIT_ERROR;
 }
@@ -132,7 +132,7 @@ static int DirectGate_Remote_Fail(directgate_remote_t *pRemote, const char *pRea
     {
         char sSafe[XSTR_MID];
         DirectGate_CopyDisplaySafe(sSafe, sizeof(sSafe), xstrused(pReason) ? pReason : "failed");
-        DirectGate_Remote_Tell(pRemote, "dgcli: %s: %s\n", DirectGate_Remote_OpName(pRemote->pReq->eOp), sSafe);
+        DirectGate_Remote_Tell(pRemote, "dg: %s: %s\n", DirectGate_Remote_OpName(pRemote->pReq->eOp), sSafe);
     }
 
     pRemote->nExitCode = DirectGate_Remote_FailCode(pRemote);
@@ -182,8 +182,8 @@ static size_t g_nUsageSink;
 
 static XSTATUS DirectGate_Remote_Usage(const char *pOp, const char *pMessage)
 {
-    if (g_pUsageSink != NULL) xstrncpyf(g_pUsageSink, g_nUsageSink, "dgcli: %s: %s\n", pOp, pMessage);
-    else fprintf(stderr, "dgcli: %s: %s\n", pOp, pMessage);
+    if (g_pUsageSink != NULL) xstrncpyf(g_pUsageSink, g_nUsageSink, "dg: %s: %s\n", pOp, pMessage);
+    else fprintf(stderr, "dg: %s: %s\n", pOp, pMessage);
     return XSTDERR;
 }
 
@@ -299,7 +299,7 @@ XSTATUS DirectGate_Remote_ParseArgs(directgate_remote_req_t *pReq, directgate_re
 
     if (eOp == DIRECTGATE_REMOTE_EXEC)
     {
-        /* "exec host -- ls -la": the separator belongs to dgcli, not to the command */
+        /* "exec host -- ls -la": the separator belongs to dg, not to the command */
         if (nArgs > 0 && !strcmp(ppArgs[0], "--"))
         {
             ppArgs++;
@@ -437,7 +437,7 @@ XSTATUS DirectGate_Remote_ParseRequest(directgate_remote_req_t *pReq, const char
     xjson_t json;
     if (!XJSON_Parse(&json, NULL, pLine, nLength))
     {
-        xstrncpy(pError, nErrorSize, "dgcli: session: a request is one line of JSON\n");
+        xstrncpy(pError, nErrorSize, "dg: session: a request is one line of JSON\n");
         return XSTDERR;
     }
 
@@ -660,7 +660,7 @@ static int DirectGate_Remote_CreatePrivate(char *pPath, size_t nSize)
     for (int nTry = 0; nTry < 8; nTry++)
     {
         DirectGate_Remote_RandomHex(sRandom, sizeof(sRandom));
-        xstrncpyf(pPath, nSize, "%sdgcli-put-%s", sDir, sRandom);
+        xstrncpyf(pPath, nSize, "%sdg-put-%s", sDir, sRandom);
 
 #ifdef _WIN32
         int nFd = -1;
@@ -742,7 +742,7 @@ static XSTATUS DirectGate_Remote_PrepareGet(directgate_remote_t *pRemote)
         /* For stdout: verified in a private file first, never streamed out unverified */
         char sDir[XPATH_MAX];
         DirectGate_Remote_TempDir(sDir, sizeof(sDir));
-        xstrncpyf(pRemote->sTempPath, sizeof(pRemote->sTempPath), "%sdgcli-get-%s", sDir, sRandom);
+        xstrncpyf(pRemote->sTempPath, sizeof(pRemote->sTempPath), "%sdg-get-%s", sDir, sRandom);
         return XSTDOK;
     }
 
@@ -752,7 +752,7 @@ static XSTATUS DirectGate_Remote_PrepareGet(directgate_remote_t *pRemote)
         /* The remote file's own name, as the user typed it - never the name the host announces */
         if (!DirectGate_Remote_IsUsableName(pName))
         {
-            DirectGate_Remote_Tell(pRemote, "dgcli: cp: %s does not name a file; give a local name\n", pReq->sPath);
+            DirectGate_Remote_Tell(pRemote, "dg: cp: %s does not name a file; give a local name\n", pReq->sPath);
             return XSTDERR;
         }
 
@@ -769,7 +769,7 @@ static XSTATUS DirectGate_Remote_PrepareGet(directgate_remote_t *pRemote)
     if ((size_t)xstrncpyf(pRemote->sTempPath, sizeof(pRemote->sTempPath), "%s.dgpart-%s",
         pRemote->sFinalPath, sRandom) + 1 >= sizeof(pRemote->sTempPath))
     {
-        DirectGate_Remote_Tell(pRemote, "dgcli: cp: the local path is too long\n");
+        DirectGate_Remote_Tell(pRemote, "dg: cp: the local path is too long\n");
         return XSTDERR;
     }
 
@@ -783,7 +783,7 @@ static XSTATUS DirectGate_Remote_PrepareGet(directgate_remote_t *pRemote)
 
     if (bExists && !pReq->bForce)
     {
-        DirectGate_Remote_Tell(pRemote, "dgcli: cp: %s exists; give -f to replace it\n", pRemote->sFinalPath);
+        DirectGate_Remote_Tell(pRemote, "dg: cp: %s exists; give -f to replace it\n", pRemote->sFinalPath);
         return XSTDERR;
     }
 
@@ -800,7 +800,7 @@ static XSTATUS DirectGate_Remote_PreparePut(directgate_remote_t *pRemote)
         const char *pName = DirectGate_Remote_BaseName(pReq->sLocal);
         if (bStdin || !DirectGate_Remote_IsUsableName(pName))
         {
-            DirectGate_Remote_Tell(pRemote, "dgcli: cp: give the remote file a name, not only a directory\n");
+            DirectGate_Remote_Tell(pRemote, "dg: cp: give the remote file a name, not only a directory\n");
             return XSTDERR;
         }
     }
@@ -809,7 +809,7 @@ static XSTATUS DirectGate_Remote_PreparePut(directgate_remote_t *pRemote)
     {
         if (DirectGate_Remote_SpoolStdin(pRemote) != XSTDOK)
         {
-            DirectGate_Remote_Tell(pRemote, "dgcli: cp: cannot read stdin: %s\n", strerror(errno));
+            DirectGate_Remote_Tell(pRemote, "dg: cp: cannot read stdin: %s\n", strerror(errno));
             return XSTDERR;
         }
 
@@ -819,7 +819,7 @@ static XSTATUS DirectGate_Remote_PreparePut(directgate_remote_t *pRemote)
     struct stat st;
     if (stat(pReq->sLocal, &st) != 0 || !S_ISREG(st.st_mode))
     {
-        DirectGate_Remote_Tell(pRemote, "dgcli: cp: %s is not a readable regular file\n", pReq->sLocal);
+        DirectGate_Remote_Tell(pRemote, "dg: cp: %s is not a readable regular file\n", pReq->sLocal);
         return XSTDERR;
     }
 
@@ -1285,9 +1285,9 @@ static int DirectGate_Remote_HandleExec(directgate_remote_t *pRemote, const dire
     {
         if (pExec->bTruncated) pRemote->bTruncated = XTRUE;
         if (pExec->bTimedOut)
-            DirectGate_Remote_Tell(pRemote, "dgcli: exec: the command timed out and was killed\n");
+            DirectGate_Remote_Tell(pRemote, "dg: exec: the command timed out and was killed\n");
 
-        /* Exit statuses are a byte; an exit the host could not collect is reported as dgcli's own failure */
+        /* Exit statuses are a byte; an exit the host could not collect is reported as dg's own failure */
         int nCode = pExec->bHasExitCode && pExec->nExitCode >= 0 ? (pExec->nExitCode & 0xff) : DIRECTGATE_REMOTE_EXIT_FAILED;
         return DirectGate_Remote_Succeed(pRemote, nCode);
     }

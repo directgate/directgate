@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-/* What dgcli exits with when it - not the remote command - failed: the connection, the sign-in, a refusal. 255 is
+/* What dg exits with when it - not the remote command - failed: the connection, the sign-in, a refusal. 255 is
    what ssh uses for the same, so a script can tell the two apart; a file operation that fails exits with 1. */
 #define DIRECTGATE_REMOTE_EXIT_FAILED   255
 #define DIRECTGATE_REMOTE_EXIT_ERROR    1
@@ -175,7 +175,7 @@ void DirectGate_Remote_HandleClosed(directgate_remote_t *pRemote);
 void DirectGate_Remote_Abort(directgate_remote_t *pRemote, const char *pReason);
 
 /* A session request: one line of JSON, {"argv": [words], "stdin": "...", "max": n}. The words are those a one-shot
-   dgcli takes after its own name - an operation, its options, its device and operands - and the device has to be
+   dg takes after its own name - an operation, its options, its device and operands - and the device has to be
    the session's own. "stdin" feeds a command (or "cp - <device>:<path>"); "max" caps what is kept of each output
    stream. XSTDOK and the request, or XSTDERR with why in pError. */
 XSTATUS DirectGate_Remote_ParseRequest(directgate_remote_req_t *pReq, const char *pLine, size_t nLength,

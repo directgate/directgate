@@ -499,7 +499,7 @@ static int scn_transfer(void)
     return nBad;
 }
 
-/* The key handshake both ways, as dgcli and the agent run it, and the client key file round trip. Whatever
+/* The key handshake both ways, as dg and the agent run it, and the client key file round trip. Whatever
    both sides report as authenticated has to end in the same shared secret. */
 
 static int scn_keyauth(void)
@@ -603,7 +603,7 @@ static int scn_srp(void)
     return nBad;
 }
 
-/* dgcli's account file: an account reported saved loads back whole; a save that failed left the old file */
+/* dg's account file: an account reported saved loads back whole; a save that failed left the old file */
 static int scn_account(void)
 {
     directgate_account_t account;

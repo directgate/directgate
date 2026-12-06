@@ -203,14 +203,14 @@ if(UNIX AND NOT APPLE)
     add_dependencies(agent_cli_smoke directgate)
     set_tests_properties(agent_cli_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS "e2e")
 
-    # dgcli on a pseudo terminal against an API and a relay-plus-host played by the
+    # dg on a pseudo terminal against an API and a relay-plus-host played by the
     # test over TLS: device list, relay envelope, password prompt, SRP login, shell
     # I/O both ways, a window resize, a keepalive and a clean exit.
     directgate_smoke(client_e2e_smoke)
-    target_compile_definitions(client_e2e_smoke PRIVATE DIRECTGATE_CLIENT_BIN="$<TARGET_FILE:dgcli>")
-    add_dependencies(client_e2e_smoke dgcli)
+    target_compile_definitions(client_e2e_smoke PRIVATE DIRECTGATE_CLIENT_BIN="$<TARGET_FILE:dg>")
+    add_dependencies(client_e2e_smoke dg)
 
-    # Preloaded into dgcli for the downloads that land on a file system without hard links
+    # Preloaded into dg for the downloads that land on a file system without hard links
     add_library(shim_no_hardlinks MODULE shim_no_hardlinks.c)
     target_compile_definitions(client_e2e_smoke PRIVATE DIRECTGATE_NO_HARDLINKS_SHIM="$<TARGET_FILE:shim_no_hardlinks>")
     add_dependencies(client_e2e_smoke shim_no_hardlinks)
@@ -470,7 +470,7 @@ directgate_smoke(client_webapi_smoke  ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_mcp_smoke     ${CLIENT_DIR}/mcp.c)
 
 # Compiles client.c itself (its main renamed away) to drive the static terminal I/O and inbound message gate,
-# and everything dgcli refuses.
+# and everything dg refuses.
 if(NOT WIN32)
     directgate_smoke(client_io_smoke ${CLIENT_DIR}/config.c ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/login.c
         ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/mcp.c ${CLIENT_DIR}/webapi.c)

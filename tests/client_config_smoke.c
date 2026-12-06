@@ -43,10 +43,10 @@ typedef struct {
 } remote_case_t;
 
 /* glibc reads the ordering ('+' stops at the first operand) only when getopt starts over: each case starts
-   over the way a fresh dgcli process does */
+   over the way a fresh dg process does */
 static void getopt_restart(void)
 {
-    char *pArgv[] = { (char*)"dgcli", NULL };
+    char *pArgv[] = { (char*)"dg", NULL };
     optind = 0;
     (void)getopt(1, pArgv, "+");
 }
@@ -55,7 +55,7 @@ static int remote_case(const char *pConfig, const remote_case_t *pCase)
 {
     char *pArgv[16];
     int nArgc = 0;
-    pArgv[nArgc++] = (char*)"dgcli";
+    pArgv[nArgc++] = (char*)"dg";
     pArgv[nArgc++] = (char*)pCase->pWords[0];
     pArgv[nArgc++] = (char*)"-c";
     pArgv[nArgc++] = (char*)pConfig;
@@ -221,7 +221,7 @@ static int output_cases(const char *pConfig)
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
     {
-        char *pArgv[] = { (char*)"dgcli", (char*)"exec", (char*)"-c", (char*)pConfig, (char*)"-o", (char*)cases[i].pValue,
+        char *pArgv[] = { (char*)"dg", (char*)"exec", (char*)"-c", (char*)pConfig, (char*)"-o", (char*)cases[i].pValue,
                           (char*)"box", (char*)"ls", NULL };
 
         directgate_cfg_t cfg;
@@ -236,8 +236,7 @@ static int output_cases(const char *pConfig)
     }
 
     /* Joined to its option, as getopt allows */
-    char *pJoined[] = { (char*)"dgcli", (char*)"exec", (char*)"-c", (char*)pConfig, (char*)"-o1k", (char*)"box", (char*)"ls",
-                        NULL };
+    char *pJoined[] = { (char*)"dg", (char*)"exec", (char*)"-c", (char*)pConfig, (char*)"-o1k", (char*)"box", (char*)"ls", NULL };
     directgate_cfg_t cfg;
     getopt_restart();
     XSTATUS nStatus = DirectGate_ParseArgs(&cfg, 7, pJoined);
@@ -250,7 +249,7 @@ static int output_cases(const char *pConfig)
     }
 
     /* The config scan steps over -o's value: a -c after it is the config, not an operand's */
-    char *pBefore[] = { (char*)"dgcli", (char*)"exec", (char*)"-o", (char*)"1K", (char*)"-c", (char*)pConfig, (char*)"box",
+    char *pBefore[] = { (char*)"dg", (char*)"exec", (char*)"-o", (char*)"1K", (char*)"-c", (char*)pConfig, (char*)"box",
                         (char*)"ls", NULL };
     getopt_restart();
     nStatus = DirectGate_ParseArgs(&cfg, 8, pBefore);
@@ -590,15 +589,15 @@ int main(void)
     CHECK(DirectGate_ParseArgs(&cfg, 2, helpArgs) == XSTDERR, "CLI help status");
 
     /* A config that does not load is a failure the caller exits on, not a
-       finished command: it used to come back as XSTDNON and dgcli exited 0. */
-    char *missingArgs[] = { (char*)"directgate", (char*)"-c", (char*)"/nonexistent/dgcli.json", (char*)"devices" };
+       finished command: it used to come back as XSTDNON and dg exited 0. */
+    char *missingArgs[] = { (char*)"directgate", (char*)"-c", (char*)"/nonexistent/dg.json", (char*)"devices" };
     CHECK(DirectGate_ParseArgs(&cfg, 4, missingArgs) == XSTDEXC, "a missing config is reported as a failure");
 
     /* Only -i may name a config that is not there yet. The letters of an option's value are not
        options: an 'i' in a device name does not excuse a config that is missing. */
-    char *valueArgs[] = { (char*)"directgate", (char*)"-c", (char*)"/nonexistent/dgcli.json", (char*)"-ninky" };
+    char *valueArgs[] = { (char*)"directgate", (char*)"-c", (char*)"/nonexistent/dg.json", (char*)"-ninky" };
     CHECK(DirectGate_ParseArgs(&cfg, 4, valueArgs) == XSTDEXC, "an 'i' inside a value does not pass for -i");
-    char *spacedArgs[] = { (char*)"directgate", (char*)"-n", (char*)"-i", (char*)"-c", (char*)"/nonexistent/dgcli.json" };
+    char *spacedArgs[] = { (char*)"directgate", (char*)"-n", (char*)"-i", (char*)"-c", (char*)"/nonexistent/dg.json" };
     CHECK(DirectGate_ParseArgs(&cfg, 5, spacedArgs) == XSTDEXC, "a value that looks like -i does not pass for -i");
 
     CHECK(write_text(sMalformed, "{\"apiUrl\":"), "write a truncated config");
