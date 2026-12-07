@@ -164,6 +164,22 @@ if(WIN32)
 endif()
 add_subdirectory(${DATACHANNEL_DIR} EXCLUDE_FROM_ALL)
 
+# Since v0.25.0 libdatachannel defines NOMINMAX for every Windows compiler, not
+# only MSVC, and add_definitions() hands it down to the bundled usrsctp. That C
+# code takes min() and max() from windows.h on MinGW (its own fallback macros are
+# compiled out there), so with NOMINMAX they are undeclared and both MinGW lanes
+# fail to compile. Take NOMINMAX back off usrsctp's directory alone, which is
+# exactly what it was built with before; libdatachannel's C++ keeps it, and so do
+# libjuice and libsrtp, which compile cleanly either way. The definition lives on
+# the directory, not the target, and is read at generate time, so editing it here
+# after add_subdirectory() still takes effect.
+if(WIN32 AND TARGET usrsctp)
+    get_target_property(_usrsctp_dir usrsctp SOURCE_DIR)
+    get_directory_property(_usrsctp_defs DIRECTORY ${_usrsctp_dir} COMPILE_DEFINITIONS)
+    list(REMOVE_ITEM _usrsctp_defs NOMINMAX)
+    set_property(DIRECTORY ${_usrsctp_dir} PROPERTY COMPILE_DEFINITIONS ${_usrsctp_defs})
+endif()
+
 # libjuice keeps each ICE description in a fixed array and silently drops every
 # remote candidate past the limit, which its own default sets at 30. A browser
 # offered several TURN servers produces host, server-reflexive and relay
