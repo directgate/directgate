@@ -70,7 +70,8 @@ xbool_t DirectGate_Devices_Fetch(directgate_device_list_t *pList,
 xbool_t DirectGate_Devices_ParseList(directgate_device_list_t *pList, xjson_obj_t *pRoot);
 
 /* Resolves a device by exact id, then by exact name, then by unique
- * case-insensitive name prefix. Returns the index or DIRECTGATE_DEVICE_NO_PICK. */
+ * case-insensitive whole name, then by unique case-insensitive name prefix.
+ * Returns the index or DIRECTGATE_DEVICE_NO_PICK. */
 int DirectGate_Devices_Find(const directgate_device_list_t *pList, const char *pQuery);
 
 void DirectGate_Devices_Print(const directgate_device_list_t *pList);

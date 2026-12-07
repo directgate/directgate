@@ -51,7 +51,7 @@ void DirectGate_DisplayUsage(const char *pName)
 {
     printf("Usage: %s [command] [options] [device]\n\n", pName);
     printf("Run without arguments to pick a device from your account and connect.\n");
-    printf("A device may also be given by id, exact name or unique name prefix.\n\n");
+    printf("A device may also be given by id, name or unique name prefix; case does not matter.\n\n");
     printf("Commands are:\n");
     printf("  login                # Sign in through the browser\n");
     printf("  logout               # Forget the stored session\n");

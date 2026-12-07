@@ -79,13 +79,13 @@ static int test_find(void)
     CHECK(DirectGate_Devices_Find(&list, "SERV") == 2,
         "a unique name prefix ignores case");
 
-    /* "laptop" prefixes two devices, and guessing between them would connect
-     * to a machine the operator did not name. The exact-name pass is
-     * case-sensitive, so a differently-cased "LAPTOP" is a prefix too. */
+    /* "lap" prefixes two devices, and guessing between them would connect to
+     * a machine the operator did not name. "laptop" prefixes both too, but it
+     * is the whole of one name, in whatever case it is typed. */
     CHECK(DirectGate_Devices_Find(&list, "lap") == DIRECTGATE_DEVICE_NO_PICK,
         "an ambiguous name prefix resolves to nothing rather than guessing");
-    CHECK(DirectGate_Devices_Find(&list, "LAPTOP") == DIRECTGATE_DEVICE_NO_PICK,
-        "a differently-cased name that prefixes two devices resolves to nothing");
+    CHECK(DirectGate_Devices_Find(&list, "LAPTOP") == 0,
+        "a differently-cased whole name wins over the devices it also prefixes");
     CHECK(DirectGate_Devices_Find(&list, "laptop") == 0,
         "an exactly matching name wins over the devices it also prefixes");
     CHECK(DirectGate_Devices_Find(&list, "nothing") == DIRECTGATE_DEVICE_NO_PICK,
@@ -101,6 +101,54 @@ static int test_find(void)
      * device can be in, including one with no reason text behind it. */
     DirectGate_Devices_Print(&list);
     DirectGate_Devices_Print(NULL);
+
+    return 0;
+}
+
+/* Names are typed in whatever case is at hand. The case of a query must never
+ * decide whether it resolves, yet it must not merge two devices whose names
+ * differ only in case, or pick one of several a query fits equally well. */
+static int test_find_case(void)
+{
+    directgate_device_list_t list;
+    memset(&list, 0, sizeof(list));
+
+    add_device(&list, "11111111-1111-1111-1111-111111111111", "HomeLab-Backup", XTRUE, XTRUE, NULL);
+    add_device(&list, "22222222-2222-2222-2222-222222222222", "HomeLab", XTRUE, XTRUE, NULL);
+    add_device(&list, "33333333-3333-3333-3333-333333333333", "Build", XTRUE, XTRUE, NULL);
+    add_device(&list, "44444444-4444-4444-4444-444444444444", "build", XTRUE, XTRUE, NULL);
+    add_device(&list, "55555555-5555-5555-5555-555555555555", "Mail-GW", XFALSE, XTRUE, NULL);
+
+    /* The reported failure: the whole name in another case also prefixes a longer name listed before it */
+    CHECK(DirectGate_Devices_Find(&list, "homelab") == 1,
+        "a lower-case whole name resolves although it also prefixes another device");
+    CHECK(DirectGate_Devices_Find(&list, "HOMELAB") == 1,
+        "an upper-case whole name resolves although it also prefixes another device");
+    CHECK(DirectGate_Devices_Find(&list, "HomeLab") == 1,
+        "the exact spelling resolves");
+    CHECK(DirectGate_Devices_Find(&list, "homelab-backup") == 0,
+        "the longer name resolves by its own whole name in another case");
+    CHECK(DirectGate_Devices_Find(&list, "HOMELAB-B") == 0,
+        "a unique prefix of the longer name resolves in another case");
+    CHECK(DirectGate_Devices_Find(&list, "home") == DIRECTGATE_DEVICE_NO_PICK,
+        "a prefix of both names still resolves to nothing");
+    CHECK(DirectGate_Devices_Find(&list, "homelab-backup-2") == DIRECTGATE_DEVICE_NO_PICK,
+        "a query longer than every name resolves to nothing");
+
+    /* Two devices named alike up to case: the exact spelling tells them apart, and any other spelling fits both */
+    CHECK(DirectGate_Devices_Find(&list, "Build") == 2,
+        "the exact spelling picks its own device of two that differ only in case");
+    CHECK(DirectGate_Devices_Find(&list, "build") == 3,
+        "the other exact spelling picks the other device");
+    CHECK(DirectGate_Devices_Find(&list, "BUILD") == DIRECTGATE_DEVICE_NO_PICK,
+        "a spelling that is the whole of two names resolves to nothing rather than guessing");
+    CHECK(DirectGate_Devices_Find(&list, "bUi") == DIRECTGATE_DEVICE_NO_PICK,
+        "a prefix of two names that differ only in case resolves to nothing");
+
+    CHECK(DirectGate_Devices_Find(&list, "mail-gw") == 4,
+        "a whole name in another case resolves when nothing else shares it");
+    CHECK(DirectGate_Devices_Find(&list, "MAIL") == 4,
+        "a unique prefix in another case resolves");
 
     return 0;
 }
@@ -181,6 +229,7 @@ int main(void)
     snprintf(g_sInput, sizeof(g_sInput), "%s/answer", g_sRoot);
 
     int nStatus = test_find();
+    if (!nStatus) nStatus = test_find_case();
     if (!nStatus) nStatus = test_select();
 
     unlink(g_sInput);

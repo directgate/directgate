@@ -342,22 +342,36 @@ int DirectGate_Devices_Find(const directgate_device_list_t *pList, const char *p
     for (size_t i = 0; i < pList->nCount; i++)
         if (!strcmp(pList->devices[i].sId, pQuery)) return (int)i;
 
+    /* The exact spelling first, so two devices whose names differ only in case can each still be named */
     for (size_t i = 0; i < pList->nCount; i++)
         if (!strcmp(pList->devices[i].sName, pQuery)) return (int)i;
 
     size_t nQueryLen = strlen(pQuery);
-    int nMatch = DIRECTGATE_DEVICE_NO_PICK;
+    int nWhole = DIRECTGATE_DEVICE_NO_PICK;
+    int nPrefix = DIRECTGATE_DEVICE_NO_PICK;
+    size_t nWholeHits = 0;
+    size_t nPrefixHits = 0;
 
+    /* Otherwise case does not matter. A whole name outranks the longer names it also prefixes: "homelab" is HomeLab,
+       not ambiguous with HomeLab-Backup. Either has to name exactly one device, an ambiguous query must not silently
+       pick the first hit. Two whole-name hits are two prefix hits too, so they end as no pick. */
     for (size_t i = 0; i < pList->nCount; i++)
     {
-        if (!xstrncasecmp(pList->devices[i].sName, pQuery, nQueryLen)) continue;
+        const char *pName = pList->devices[i].sName;
+        if (!xstrncasecmp(pName, pQuery, nQueryLen)) continue;
 
-        /* An ambiguous prefix must not silently pick the first hit */
-        if (nMatch != DIRECTGATE_DEVICE_NO_PICK) return DIRECTGATE_DEVICE_NO_PICK;
-        nMatch = (int)i;
+        if (pName[nQueryLen] == XSTR_NUL)
+        {
+            nWhole = (int)i;
+            nWholeHits++;
+        }
+
+        nPrefix = (int)i;
+        nPrefixHits++;
     }
 
-    return nMatch;
+    if (nWholeHits == 1) return nWhole;
+    return nPrefixHits == 1 ? nPrefix : DIRECTGATE_DEVICE_NO_PICK;
 }
 
 static const char* DirectGate_Devices_StateText(const directgate_device_t *pDevice)

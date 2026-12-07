@@ -209,10 +209,12 @@ On a machine with no browser (a box you reached over SSH, for example) the CLI d
 
 ```sh
 dg                # pick a device with the arrow keys, then connect
-dg homelab        # connect by device name, exact or unique prefix
+dg homelab        # connect by device name or unique prefix, in any case
 dg -d <device-id> # connect by device id
 dg devices        # just list the account's devices (dg ls does the same)
 ```
+
+Device names match in any case. The exact spelling is tried first, then a whole name in any case, then a prefix in any case, so `dg homelab` connects to `HomeLab` even when `HomeLab-Backup` exists too. A query that fits more than one device at that step connects to none of them rather than guessing.
 
 The picker marks each device online (green), offline (yellow) or unavailable (red) and refuses to connect to devices the backend would reject anyway - unpaired, expired enrollment, or a share invitation you have not accepted. When stdin is not a terminal it falls back to a numbered prompt.
 
