@@ -3,6 +3,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <getopt.h>
+#include <fcntl.h>
 
 #include "src/client/config.h"
 
@@ -28,6 +29,7 @@ static int write_text(const char *pPath, const char *pText)
 #define RC_F 1  /* -f */
 #define RC_R 2  /* -r */
 #define RC_J 4  /* -j */
+#define RC_M 8  /* mv between the two sides: a copy whose source goes */
 
 typedef struct {
     const char *pWords[10];     /* the verb, then whatever follows "-c <config>" */
@@ -82,6 +84,7 @@ static int remote_case(const char *pConfig, const remote_case_t *pCase)
             pReq->bForce == ((pCase->nFlags & RC_F) ? XTRUE : XFALSE) &&
             pReq->bRecursive == ((pCase->nFlags & RC_R) ? XTRUE : XFALSE) &&
             pReq->bJson == ((pCase->nFlags & RC_J) ? XTRUE : XFALSE) &&
+            pReq->bMove == ((pCase->nFlags & RC_M) ? XTRUE : XFALSE) &&
             pReq->nTimeoutMs == pCase->nTimeoutMs &&
             strcmp(pReq->sCwd, pCase->pCwd != NULL ? pCase->pCwd : "") == 0 &&
             !pReq->bOutputMax && !pReq->nOutputMax;
@@ -119,8 +122,19 @@ static int remote_cases(const char *pConfig)
         { { "rm", "box:/x" }, XSTDOK, DIRECTGATE_REMOTE_REMOVE, "box", "/x", NULL, 0, 0, NULL, "rm" },
         { { "rm", "-r", "box:/x" }, XSTDOK, DIRECTGATE_REMOTE_REMOVE, "box", "/x", NULL, RC_R, 0, NULL, "rm -r" },
         { { "mkdir", "box:/x" }, XSTDOK, DIRECTGATE_REMOTE_MKDIR, "box", "/x", NULL, 0, 0, NULL, "mkdir" },
-        { { "mv", "box:/a", "/b" }, XSTDOK, DIRECTGATE_REMOTE_MOVE, "box", "/a", "/b", 0, 0, NULL, "mv to a path" },
-        { { "mv", "box:/a", "box:/b" }, XSTDOK, DIRECTGATE_REMOTE_MOVE, "box", "/a", "/b", 0, 0, NULL, "mv to a spec" },
+        { { "mv", "box:/a", "box:/b" }, XSTDOK, DIRECTGATE_REMOTE_MOVE, "box", "/a", "/b", 0, 0, NULL,
+            "mv with the device on both sides renames there" },
+        { { "mv", "box:/a", "/b" }, XSTDOK, DIRECTGATE_REMOTE_GET, "box", "/a", "/b", RC_M, 0, NULL,
+            "mv with a bare destination moves to this machine, as cp copies" },
+        { { "mv", "box:/a", "b" }, XSTDOK, DIRECTGATE_REMOTE_GET, "box", "/a", "b", RC_M, 0, NULL,
+            "a relative destination is a local path" },
+        { { "mv", "./a", "box:/b/" }, XSTDOK, DIRECTGATE_REMOTE_PUT, "box", "/b/", "./a", RC_M, 0, NULL,
+            "mv to the device" },
+        { { "mv", "-f", "box:/a", "/b" }, XSTDOK, DIRECTGATE_REMOTE_GET, "box", "/a", "/b", RC_M | RC_F, 0, NULL,
+            "mv -f replaces what is at the destination" },
+        { { "cp", "-r", "box:/a", "." }, XSTDOK, DIRECTGATE_REMOTE_GET, "box", "/a", ".", RC_R, 0, NULL, "cp -r down" },
+        { { "cp", "-r", "-f", "./a", "box:/b" }, XSTDOK, DIRECTGATE_REMOTE_PUT, "box", "/b", "./a", RC_R | RC_F, 0, NULL,
+            "cp -r -f up" },
         { { "exec", "box", "ls", "-la" }, XSTDOK, DIRECTGATE_REMOTE_EXEC, "box", NULL, "ls -la", 0, 0, NULL,
             "exec: what follows the device is the command" },
         { { "exec", "box", "--", "ls" }, XSTDOK, DIRECTGATE_REMOTE_EXEC, "box", NULL, "ls", 0, 0, NULL, "exec --" },
@@ -143,7 +157,14 @@ static int remote_cases(const char *pConfig)
         { { "cp", "box:/a" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "cp with one argument" },
         { { "cp", "box:/a", ".", "x" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "cp with three arguments" },
         { { "cp", sLongSpec, "." }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "a device name too long" },
-        { { "cp", "-r", "box:/a", "." }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "cp -r is refused, not ignored" },
+        { { "cp", "-r", "box:/a", "-" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "cp -r to stdout" },
+        { { "cp", "-r", "-", "box:/a" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "cp -r from stdin" },
+        { { "mv", "box:/a", "-" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "mv to stdout" },
+        { { "mv", "-", "box:/a" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "mv from stdin" },
+        { { "mv", "a", "b" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "mv with no device" },
+        { { "mv", "-f", "box:/a", "box:/b" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "a rename on the device refuses -f" },
+        { { "mv", "-r", "box:/a", "/b" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "mv -r is refused: mv takes trees anyway" },
+        { { "mv", "box:/a" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "mv with one argument" },
         { { "cp", "-j", "box:/a", "." }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "cp -j is refused" },
         { { "cp", "-t", "5", "box:/a", "." }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "cp -t is refused" },
         { { "rm", "-f", "box:/x" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "rm -f is refused" },
@@ -152,8 +173,7 @@ static int remote_cases(const char *pConfig)
         { { "rm", "-d", "box", "box:/x" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "-d with a file operation" },
         { { "mkdir", "-r", "box:/x" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "mkdir -r is refused" },
         { { "mv", "box:/a", "other:/b" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "mv across devices" },
-        { { "mv", "box:/a", "b" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "mv to a relative target" },
-        { { "mv", "-f", "box:/a", "/b" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "mv -f is refused" },
+        { { "mv", "box:rel", "box:/b" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "a rename from a relative path" },
         { { "ls", "-r", "box:/x" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "ls -r is refused" },
         { { "ls", "-f" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "the device list refuses -f" },
         { { "ls", "-C", "/x" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "the device list refuses -C" },
@@ -290,8 +310,12 @@ static int request_cases(void)
             "/tmp/x", "data", DIRECTGATE_REMOTE_CAPTURE_MAX, NULL },
         { "{\"argv\":[\"rm\",\"-r\",\"box:/tmp/d\"]}", XSTDOK, DIRECTGATE_REMOTE_REMOVE, "/tmp/d", "",
             DIRECTGATE_REMOTE_CAPTURE_MAX, NULL },
-        { "{\"argv\":[\"mv\",\"box:/a\",\"/b\"]}", XSTDOK, DIRECTGATE_REMOTE_MOVE, "/a", "", DIRECTGATE_REMOTE_CAPTURE_MAX,
+        { "{\"argv\":[\"mv\",\"box:/a\",\"box:/b\"]}", XSTDOK, DIRECTGATE_REMOTE_MOVE, "/a", "",
+            DIRECTGATE_REMOTE_CAPTURE_MAX, NULL },
+        { "{\"argv\":[\"mv\",\"box:/a\",\"/b\"]}", XSTDOK, DIRECTGATE_REMOTE_GET, "/a", "", DIRECTGATE_REMOTE_CAPTURE_MAX,
             NULL },
+        { "{\"argv\":[\"cp\",\"-r\",\"/a\",\"box:/b\"]}", XSTDOK, DIRECTGATE_REMOTE_PUT, "/b", "",
+            DIRECTGATE_REMOTE_CAPTURE_MAX, NULL },
 
         { "not json", XSTDERR, 0, NULL, NULL, 0, "a request is one line of JSON" },
         { "{}", XSTDERR, 0, NULL, NULL, 0, "argv is a list" },
@@ -415,6 +439,137 @@ static int response_cases(void)
     XByteBuffer_Clear(&out);
     XByteBuffer_Clear(&err);
     return bOk;
+}
+
+/* What runs with stdout somewhere else: a file, when pPath is given, or nowhere. -1 when stdout could not be moved. */
+static int with_stdout(const char *pPath, XSTATUS (*pFn)(void *), void *pCtx)
+{
+    int nFd = open(pPath != NULL ? pPath : "/dev/null", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (nFd < 0) return -1;
+
+    fflush(stdout);
+    int nSaved = dup(STDOUT_FILENO);
+    if (nSaved < 0 || dup2(nFd, STDOUT_FILENO) < 0)
+    {
+        if (nSaved >= 0) close(nSaved);
+        close(nFd);
+        return -1;
+    }
+
+    int nStatus = pFn(pCtx);
+    fflush(stdout);
+    dup2(nSaved, STDOUT_FILENO);
+    close(nSaved);
+    close(nFd);
+    return nStatus;
+}
+
+static XSTATUS show_help(void *pCtx)
+{
+    (void)pCtx;
+    DirectGate_DisplayUsage();
+    return XSTDOK;
+}
+
+typedef struct {
+    directgate_cfg_t *pCfg;
+    int argc;
+    char **argv;
+} parse_call_t;
+
+static XSTATUS parse_quietly(void *pCtx)
+{
+    parse_call_t *pCall = (parse_call_t*)pCtx;
+    return DirectGate_ParseArgs(pCall->pCfg, pCall->argc, pCall->argv);
+}
+
+/* The help is all an AI agent is told to read: every option, command, tool and rule has to be in it, as plain text */
+static int help_cases(const char *pRoot)
+{
+    char *helpWords[][4] = {
+        { (char*)"dg", (char*)"-h", NULL, NULL },
+        { (char*)"dg", (char*)"--help", NULL, NULL },
+        { (char*)"dg", (char*)"help", NULL, NULL },
+        { (char*)"dg", (char*)"cp", (char*)"-h", NULL },
+        { (char*)"dg", (char*)"login", (char*)"--help", NULL },
+        { (char*)"dg", (char*)"ls", (char*)"-h", NULL },
+        { (char*)"dg", (char*)"mcp", (char*)"--help", NULL },
+        { (char*)"dg", (char*)"session", (char*)"-h", NULL }
+    };
+
+    for (size_t i = 0; i < sizeof(helpWords) / sizeof(helpWords[0]); i++)
+    {
+        int argc = helpWords[i][3] != NULL ? 4 : helpWords[i][2] != NULL ? 3 : 2;
+        CHECK(DirectGate_IsHelp(argc, helpWords[i]), "a request for the help is one");
+    }
+
+    char *otherWords[][4] = {
+        { (char*)"dg", NULL, NULL, NULL },
+        { (char*)"dg", (char*)"homelab", NULL, NULL },
+        { (char*)"dg", (char*)"homelab", (char*)"-h", NULL },
+        { (char*)"dg", (char*)"exec", (char*)"homelab", (char*)"-h" },
+        { (char*)"dg", (char*)"-hv", NULL, NULL },
+        { (char*)"dg", (char*)"--helpful", NULL, NULL },
+        { (char*)"dg", (char*)"cp", (char*)"-f", NULL }
+    };
+
+    for (size_t i = 0; i < sizeof(otherWords) / sizeof(otherWords[0]); i++)
+    {
+        int argc = otherWords[i][3] != NULL ? 4 : otherWords[i][2] != NULL ? 3 : otherWords[i][1] != NULL ? 2 : 1;
+        CHECK(!DirectGate_IsHelp(argc, otherWords[i]), "only a request for the help is one: a command's -h is its own");
+    }
+
+    CHECK(!DirectGate_IsHelp(2, NULL), "no words ask for nothing");
+
+    char sPath[XPATH_MAX];
+    snprintf(sPath, sizeof(sPath), "%s/help.txt", pRoot);
+    CHECK(with_stdout(sPath, show_help, NULL) == XSTDOK, "write the help to a file");
+
+    static char sHelp[32768];
+    FILE *pFile = fopen(sPath, "rb");
+    size_t nHelp = pFile != NULL ? fread(sHelp, 1, sizeof(sHelp) - 1, pFile) : 0;
+    if (pFile != NULL) fclose(pFile);
+    sHelp[nHelp] = '\0';
+    unlink(sPath);
+
+    CHECK(nHelp > 1000 && nHelp < sizeof(sHelp) - 1 && sHelp[nHelp - 1] == '\n', "the help is written whole");
+    CHECK(strchr(sHelp, '\x1B') == NULL, "with no terminal to color it is plain text");
+
+    /* A line no wider than a terminal is: what an item does is wrapped by hand */
+    for (const char *pLine = sHelp; *pLine; )
+    {
+        const char *pEnd = strchr(pLine, '\n');
+        size_t nLine = pEnd != NULL ? (size_t)(pEnd - pLine) : strlen(pLine);
+        if (nLine > 92) fprintf(stderr, "client_config_smoke: too wide: %.*s\n", (int)nLine, pLine);
+        CHECK(nLine <= 92, "every line of the help fits 92 columns");
+        pLine += nLine + (pEnd != NULL ? 1 : 0);
+    }
+
+    /* Every option letter of both option strings */
+    const char *pLetters = "ndacplvwkASLfgsijBhtCor";
+    for (const char *pLetter = pLetters; *pLetter; pLetter++)
+    {
+        char sOption[3] = { '-', *pLetter, '\0' };
+        if (strstr(sHelp, sOption) == NULL) fprintf(stderr, "client_config_smoke: the help leaves out %s\n", sOption);
+        CHECK(strstr(sHelp, sOption) != NULL, "the help names every option");
+    }
+
+    const char *pWords[] = {
+        "USAGE", "login", "logout", "whoami", "devices", "exec ", "cp ", "cp -r", "ls ", "rm ", "mkdir ", "mv ",
+        "session ", "mcp ", "--root", "--help", "dg help", "<device>:<path>", "list_devices", "list_directory",
+        "read_file", "write_file", "upload", "download", "remove", "make_directory", "move", "disconnect", "keep_open",
+        "{\"ready\":true}", "\"argv\"", "\"stdin\"", "\"max\"", "\"exitCode\"", "\"truncated\"", "255", "137",
+        "128+N", "stderr", "SHA-256", "DIRECTGATE_API_URL", "DIRECTGATE_WEB_URL", "NO_COLOR", "EXAMPLES",
+        "~/.config/directgate/client.json", "~/.config/directgate/auth/key.json", "~/.config/directgate/devices"
+    };
+
+    for (size_t i = 0; i < sizeof(pWords) / sizeof(pWords[0]); i++)
+    {
+        if (strstr(sHelp, pWords[i]) == NULL) fprintf(stderr, "client_config_smoke: the help leaves out %s\n", pWords[i]);
+        CHECK(strstr(sHelp, pWords[i]) != NULL, "the help names every command, tool and rule");
+    }
+
+    return 0;
 }
 
 int main(void)
@@ -585,8 +740,17 @@ int main(void)
     CHECK(DirectGate_ParseArgs(&cfg, 6, positionalArgs) == XSTDOK, "parse a named device and a positional one");
     CHECK(strcmp(cfg.sDeviceQuery, "other") == 0, "a device given after the options wins over -n");
 
-    char *helpArgs[] = { (char*)"directgate", (char*)"-h" };
-    CHECK(DirectGate_ParseArgs(&cfg, 2, helpArgs) == XSTDERR, "CLI help status");
+    /* -h among the options shows the help, and that is all the command does */
+    char *helpArgs[] = { (char*)"directgate", (char*)"-v", (char*)"0", (char*)"-h" };
+    parse_call_t helpCall = { &cfg, 4, helpArgs };
+    CHECK(with_stdout(NULL, parse_quietly, &helpCall) == XSTDNON, "-h is the help, done in the parser");
+
+    char *badArgs[] = { (char*)"directgate", (char*)"-Z" };
+    opterr = 0;
+    CHECK(DirectGate_ParseArgs(&cfg, 2, badArgs) == XSTDERR, "an unknown option is bad arguments");
+    opterr = 1;
+
+    CHECK(help_cases(sRoot) == 0, "the help");
 
     /* A config that does not load is a failure the caller exits on, not a
        finished command: it used to come back as XSTDNON and dg exited 0. */

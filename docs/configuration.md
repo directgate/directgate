@@ -184,6 +184,12 @@ As with any remote access software, the appropriate hardening profile depends on
 `dg` signs in to your DirectGate account, lists the devices on it and connects
 to the one you pick - the same path the workspace UI takes.
 
+`dg -h` (also `dg --help`, `dg help` and `dg <command> -h`) prints the whole usage and exits `0`: every command and
+option, the exit codes, the `dg session` and `dg mcp` protocols, the environment and examples - enough on its own for
+an AI agent told to run `dg -h` first. It needs no configuration or sign-in. On a terminal headings are bold and hints
+dim; piped, with `NO_COLOR` set or with `TERM=dumb` it is plain text. Arguments `dg` does not understand print a
+one-line pointer to `dg -h` on stderr and exit `255`.
+
 ### Signing in
 
 ```sh
@@ -301,21 +307,25 @@ dg cp homelab:/etc/hostname -                 # download to stdout
 dg cp ./build.tar homelab:/tmp/               # upload; a remote path ending in / keeps the local name
 tar c src | dg cp - homelab:/tmp/src.tar      # upload from stdin
 dg cp -f notes.txt homelab:/tmp/notes.txt     # -f replaces an existing file, in either direction
+dg cp -r ./site homelab:/srv/                 # -r: a directory and all in it, either way; links stay links
 dg ls homelab:/var/log                        # a listing; -j prints it as JSON
 dg rm homelab:/tmp/old.log                    # a file or an empty directory
 dg rm -r homelab:/tmp/old-build               # -r: a directory with everything in it
 dg mkdir homelab:/tmp/new
-dg mv homelab:/tmp/a /tmp/b                   # an existing target is refused, never replaced
+dg mv homelab:/tmp/a homelab:/tmp/b           # rename on the device; an existing target is refused
+dg mv homelab:/tmp/build ./build              # move here: copied, verified, then removed there
+dg mv ./logs homelab:/srv/archive/            # and the other way; a file or a directory
 dg ls -j                                      # the account's devices, as JSON (as does devices -j)
 dg session -t 120 homelab                     # many of the above on one connection, requests on stdin
 ```
 
 Each of these connects, authenticates and sets up its data channel for one operation. `dg session <device>` does
 that once and then runs operations one after another for as long as its caller keeps it: it writes `{"ready":true}`
-on its first line, then reads one JSON request per line - `{"argv":["exec","df -h /"]}`, with an optional `"stdin"`
+on its first line, then reads one JSON request per line - `{"argv":["exec","homelab","df -h /"]}`, with an optional `"stdin"`
 (text for the command) and `"max"` (bytes kept of each stream, 16 MB at most) - and answers each with a JSON line,
 `{"exitCode":0,"stdout":12,"stderr":0,"truncated":false}`, followed by exactly that many bytes of stdout and then of
-stderr. `argv` is any of the operations above, without the device. The session ends at end of input, after 10 minutes
+stderr. `argv` is any of the operations above, written as on the command line without `dg`; it names the device
+exactly as `dg session` was given it (`homelab:/etc/hostname` for a path), and any other device is refused. The session ends at end of input, after 10 minutes
 with no request (`-t` sets fewer seconds), and once it has lived 30 minutes - never in the middle of an operation - so
 what the account may reach is checked again on the next connection. Errors that end it exit 255.
 
@@ -323,13 +333,17 @@ Data - file contents and command output - moves over WebRTC, direct or through T
 no data channel opens within 10 s, or WebRTC fails outright, `dg` tells the device so and the relay carries it,
 kept below the relay's per-session limit.
 
-The operation comes first, then its options, then its operands. Each option belongs to the operations it means something to - `-f` to `cp`, `-r` to `rm`, `-j` to `ls`, `-t`, `-C` and `-o` to `exec` - and is refused anywhere else rather than ignored (`rm -rf` asks you to drop the `f`; nothing ever asks before removing). `exec` takes the device and then the command; whatever follows the device belongs to the command (`dg exec host ls -la` runs `ls -la`, and `--` may separate them). The file operations name the remote side the way `scp` does, as `<device>:<path>`: `cp` copies whichever way that points, so exactly one of its two arguments is remote, and `mv` moves within one device (its target may be written `/b` or `homelab:/b`). Anything with no `<device>:` in front is local; a single letter before the colon is a Windows drive (`C:\dir`), and `./name:with:colons` is how to name a local file whose name holds a colon. Remote paths must be absolute.
+The operation comes first, then its options, then its operands. Each option belongs to the operations it means something to - `-f` to `cp` and `mv`, `-r` to `rm` and `cp`, `-j` to `ls`, `-t`, `-C` and `-o` to `exec` - and is refused anywhere else rather than ignored (`rm -rf` asks you to drop the `f`; nothing ever asks before removing). `exec` takes the device and then the command; whatever follows the device belongs to the command (`dg exec host ls -la` runs `ls -la`, and `--` may separate them). The file operations name the remote side the way `scp` does, as `<device>:<path>`: `cp` copies whichever way that points, so exactly one of its two arguments is remote. `mv` moves the same way across, or, with both of its arguments on one device (`homelab:/a homelab:/b`), renames there. Anything with no `<device>:` in front is local; a single letter before the colon is a Windows drive (`C:\dir`), and `./name:with:colons` is how to name a local file whose name holds a colon. Remote paths must be absolute.
 
 Nothing is replaced without `-f`: not an existing local file a download would land on, and not an existing remote file an upload would land on. The local check happens before anything is fetched and again when the finished download is moved into place, so a file that appears in the meantime is not replaced either - the download fails and leaves it alone.
 
 Ctrl-C (or SIGTERM) is forwarded to a running command, whose exit is still waited for; a second one ends `dg`. A command still running when its session ends - `dg` gone, the connection lost - is hung up and then killed, with its process group. Should the agent itself die, Linux kills the command's shell with it and Windows its whole job; on macOS it runs on until it ends.
 
 Exit codes: `exec` exits with the command's own status - 128 + the signal for one ended by a signal, 137 for one killed for its timeout. `dg` itself failing - bad arguments, signing in, connecting, a device that does not match, an agent too old to run commands (it says so) - exits 255, as ssh does. The file operations exit 0 on success and 1 when the device refuses or a local file is in the way (the reason is on stderr).
+
+`cp -r` copies a directory and everything in it, one entry at a time, in either direction. A link is copied as a link and never followed, and files and directories keep their `rwx` permission bits - less the umask on this machine, while a directory made on a device stays open to its owner so it can be filled. As with a single file, a destination that is a directory, or ends in `/`, takes the copy under the source's own name. A copy already there is copied into only with `-f`: files are then replaced as `cp -f` replaces one and links are made again, but a directory is never replaced, nor gone into through a link that stands where it goes. An entry that fails is named on stderr and the rest is copied (exit code 1). Nesting deeper than 128 levels is refused. `dg` on Windows makes no links: a link in a tree it downloads is named and left out.
+
+`mv` between this machine and a device - of a file or of a whole directory - copies the same way, but stops at the first failure and removes nothing. Once the copy is complete it is checked again, every entry where it was put and as what it was: the device lists the copy again, and a local copy must still be the very file `dg` wrote. Only then does the source go, entry by entry and deepest first, never with a recursive delete: a file only if it is still as it was when it was copied (as far as the device's listing of its directory tells), a directory only once it is empty. So whatever changed or appeared in the source while it moved stays where it was, with the directories that hold it, and `dg` names each one (exit code 1). `mv` does not take `/`, `.` or `..` as its source.
 
 These never ask for a password without a terminal, so authenticate with a client key first (`dg -g`, then `dg -A -d <device>`, above). A download is written next to its destination, checked against its SHA-256 and only then moved into place; an upload is reserved on the device first and only replaces anything once it is verified there.
 

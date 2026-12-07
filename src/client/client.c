@@ -2047,7 +2047,7 @@ static int DirectGate_Client_ServiceSession(directgate_ctx_t *pCli)
 static int DirectGate_Client_GetWaitMs(const directgate_ctx_t *pCli)
 {
     xbool_t bChannelUpload = (pCli != NULL && pCli->pRemote != NULL && pCli->bChannelUsed &&
-        pCli->pRemote->transfer.eState == XTRANSFER_STATE_SENDING) ? XTRUE : XFALSE;
+        DirectGate_Remote_IsSending(pCli->pRemote)) ? XTRUE : XFALSE;
 
     return bChannelUpload ? DIRECTGATE_CLIENT_TRANSFER_WAIT_MS : DIRECTGATE_CLIENT_LOOP_WAIT_MS;
 }
@@ -2793,6 +2793,14 @@ int main(int argc, char* argv[])
     xlog_indent(XTRUE);
     xlog_setfl(XLOG_FATAL | XLOG_ERROR | XLOG_WARN);
 
+    /* The help needs nothing - no config, no account, no connection - and is there whatever else is wrong */
+    if (DirectGate_IsHelp(argc, argv))
+    {
+        DirectGate_DisplayUsage();
+        XLog_Destroy();
+        return XSTDNON;
+    }
+
     /*
         SIGWINCH is deliberately left alone until the PTY session exists.
         The sign-in and device-picker loops below block in poll()/read()
@@ -2837,9 +2845,8 @@ int main(int argc, char* argv[])
     int nStatus = DirectGate_ParseArgs(&args, argc, argv);
     if (nStatus < 0)
     {
-        /* A failure has already said what went wrong; only bad arguments get the usage. */
-        if (nStatus != XSTDEXC && !bRemote) DirectGate_DisplayUsage(argv[0]);
-        if (nStatus != XSTDEXC && bRemote) fprintf(stderr, "dg: invalid arguments; 'dg -h' shows the usage\n");
+        /* A failure has already said what went wrong; bad arguments get pointed at the help, which is long */
+        if (nStatus != XSTDEXC) fprintf(stderr, "dg: invalid arguments; 'dg -h' shows the usage\n");
         DirectGate_Remote_ReqClear(&args.remote);
         DirectGate_Client_Release(&client);
         XLog_Destroy();
@@ -2847,7 +2854,7 @@ int main(int argc, char* argv[])
     }
     else if (!nStatus)
     {
-        /* -i and -s finish their work inside the parser */
+        /* -i, -s and -h finish their work inside the parser */
         DirectGate_Client_Release(&client);
         XLog_Destroy();
         return XSTDNON;

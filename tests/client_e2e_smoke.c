@@ -2335,6 +2335,14 @@ static int scenario_mcp(tty_t *pTty, const char *pCfg)
             "\"arguments\":{}}}", sReply, sizeof(sReply), 30000) && strstr(sReply, "device is required") != NULL;
         if (!nOk) { fprintf(stderr, "client_e2e_smoke: disconnect needs its device\n"); break; }
 
+        /* move is a rename on the device: both paths are the device's, never a download to this machine */
+        reset_outputs();
+        nOk = mcp_call(&mcp, "{\"jsonrpc\":\"2.0\",\"id\":29,\"method\":\"tools/call\",\"params\":{\"name\":\"move\","
+            "\"arguments\":{\"device\":\"" CLI_DEVICE_ID "\",\"from\":\"/srv/a\",\"to\":\"/srv/b\"}}}",
+            sReply, sizeof(sReply), 30000) && strstr(sReply, "moved /srv/a to /srv/b") != NULL &&
+            strcmp(g_cli.sManagerLast, "rename /srv/a /srv/b") == 0;
+        if (!nOk) { fprintf(stderr, "client_e2e_smoke: move renames on the device\n"); break; }
+
         /* An agent that keeps no sessions: the call runs on a connection of its own instead */
         reset_outputs();
         XSYNC_ATOMIC_SET(&g_cli.bNoRemote, 1);
@@ -2782,16 +2790,44 @@ static int scenario_remote(tty_t *pTty, const char *pCfg, const char *pRoot)
     XExec_ResultClear(&res);
 
     reset_outputs();
-    const char *mv[] = { "mv", "-c", pCfg, CLI_DEVICE_ID ":/srv/a", "/srv/b", NULL };
+    const char *mv[] = { "mv", "-c", pCfg, CLI_DEVICE_ID ":/srv/a", CLI_DEVICE_ID ":/srv/b", NULL };
     CHECK(cli_run(pTty, mv, NULL, 0, &res) == 0 && strcmp(g_cli.sManagerLast, "rename /srv/a /srv/b") == 0,
-        "mv renames, never moving aside into a made-up name");
+        "mv with the device on both sides renames, never moving aside into a made-up name");
     XExec_ResultClear(&res);
 
+    /* mv with one side local moves across: copied, verified, and only then removed on the device */
     reset_outputs();
-    const char *mvSpec[] = { "mv", "-c", pCfg, CLI_DEVICE_ID ":/srv/a", CLI_DEVICE_ID ":/srv/c", NULL };
-    CHECK(cli_run(pTty, mvSpec, NULL, 0, &res) == 0 && strcmp(g_cli.sManagerLast, "rename /srv/a /srv/c") == 0,
-        "mv takes its target as <device>:<path> too");
+    char sMoved[XPATH_MAX];
+    snprintf(sMoved, sizeof(sMoved), "%s/moved.txt", pRoot);
+    unlink(sMoved);
+    const char *mvDown[] = { "mv", "-c", pCfg, CLI_DEVICE_ID ":/srv/hello.txt", "moved.txt", NULL };
+    nCode = cli_run(pTty, mvDown, NULL, 0, &res);
+    char sMovedText[64] = { 0 };
+    pFile = fopen(sMoved, "rb");
+    size_t nMovedText = pFile != NULL ? fread(sMovedText, 1, sizeof(sMovedText) - 1, pFile) : 0;
+    if (pFile != NULL) fclose(pFile);
+    CHECK(nCode == 0 && nMovedText == strlen(CLI_REMOTE_FILE_TEXT) && strcmp(sMovedText, CLI_REMOTE_FILE_TEXT) == 0,
+        "mv <device>:<file> <local> downloads the file");
+    CHECK(strcmp(g_cli.sManagerLast, "delete /srv/hello.txt") == 0, "and then removes it on the device, never recursively");
     XExec_ResultClear(&res);
+    unlink(sMoved);
+
+    /* cp -r uploads a directory as a directory */
+    reset_outputs();
+    char sTree[XPATH_MAX];
+    snprintf(sTree, sizeof(sTree), "%s/uptree", pRoot);
+    snprintf(sLocal, sizeof(sLocal), "%s/uptree/only.txt", pRoot);
+    CHECK(mkdir(sTree, 0755) == 0 || errno == EEXIST, "make a local directory");
+    pFile = fopen(sLocal, "wb");
+    CHECK(pFile != NULL && fputs(pNotes, pFile) >= 0, "with a file in it");
+    fclose(pFile);
+    const char *putTree[] = { "cp", "-c", pCfg, "-r", "uptree", CLI_DEVICE_ID ":/srv/up", NULL };
+    nCode = cli_run(pTty, putTree, NULL, 0, &res);
+    CHECK(nCode == 0 && strcmp(g_cli.sManagerLast, "save /srv/up/only.txt") == 0 && g_cli.upload.nUsed == strlen(pNotes) &&
+        memcmp(g_cli.upload.pData, pNotes, strlen(pNotes)) == 0, "cp -r uploads a directory and what is in it");
+    XExec_ResultClear(&res);
+    unlink(sLocal);
+    rmdir(sTree);
 
     reset_outputs();
     const char *mvOther[] = { "mv", "-c", pCfg, CLI_DEVICE_ID ":/srv/a", "other-box:/srv/c", NULL };
@@ -2801,7 +2837,7 @@ static int scenario_remote(tty_t *pTty, const char *pCfg, const char *pRoot)
     XExec_ResultClear(&res);
 
     reset_outputs();
-    const char *mvTaken[] = { "mv", "-c", pCfg, CLI_DEVICE_ID ":/srv/a", "/srv/taken", NULL };
+    const char *mvTaken[] = { "mv", "-c", pCfg, CLI_DEVICE_ID ":/srv/a", CLI_DEVICE_ID ":/srv/taken", NULL };
     nCode = cli_run(pTty, mvTaken, NULL, 0, &res);
     CHECK(nCode == 1 && strstr(out_of(&res.errors), "target already exists") != NULL, "mv onto an existing target fails");
     XExec_ResultClear(&res);
@@ -3133,10 +3169,55 @@ static int scenario_login(tty_t *pTty, const char *pCfg, const char *pRoot)
 
 static int scenario_failures(tty_t *pTty, const char *pCfg, const char *pRoot)
 {
-    /* Usage, and an unknown option. */
+    /* The help: in color at a terminal, as plain text anywhere else and with NO_COLOR, and a success */
+    char sTermWas[64] = { 0 }, sNoColorWas[64] = { 0 };
+    const char *pTermWas = getenv("TERM"), *pNoColorWas = getenv("NO_COLOR");
+    if (pTermWas != NULL) snprintf(sTermWas, sizeof(sTermWas), "%s", pTermWas);
+    if (pNoColorWas != NULL) snprintf(sNoColorWas, sizeof(sNoColorWas), "%s", pNoColorWas);
+    setenv("TERM", "xterm-256color", 1);
+    unsetenv("NO_COLOR");
+
     const char *help[] = { "-h", NULL };
     CHECK(tty_start(pTty, help, XFALSE), "start with -h");
-    CHECK(tty_finish(pTty, 10000) != 0 && strstr(pTty->sScreen, "Usage:") != NULL, "-h prints the usage");
+    CHECK(tty_finish(pTty, 10000) == 0 && strstr(pTty->sScreen, "USAGE") != NULL &&
+        strstr(pTty->sScreen, "EXAMPLES") != NULL && strstr(pTty->sScreen, "\x1B[1m") != NULL &&
+        strstr(pTty->sScreen, "\x1B[2m") != NULL, "-h prints the help, colored at a terminal, and exits 0");
+
+    setenv("NO_COLOR", "1", 1);
+    CHECK(tty_start(pTty, help, XFALSE), "start with -h and NO_COLOR");
+    CHECK(tty_finish(pTty, 10000) == 0 && strstr(pTty->sScreen, "USAGE") != NULL && strchr(pTty->sScreen, '\x1B') == NULL,
+        "NO_COLOR keeps the help plain at a terminal too");
+
+    if (pTermWas != NULL) setenv("TERM", sTermWas, 1);
+    else unsetenv("TERM");
+    if (pNoColorWas != NULL) setenv("NO_COLOR", sNoColorWas, 1);
+    else unsetenv("NO_COLOR");
+
+    /* An AI agent reads it through a pipe: plain text on stdout, nothing on stderr, nothing connected */
+    static const char *pHelpWords[][3] = {
+        { "--help", NULL, NULL }, { "help", NULL, NULL }, { "cp", "-h", NULL }, { "mcp", "--help", NULL },
+        { "-h", "-c", "/nonexistent/dg.json" }
+    };
+
+    for (size_t i = 0; i < sizeof(pHelpWords) / sizeof(pHelpWords[0]); i++)
+    {
+        const char *helpArgs[4] = { pHelpWords[i][0], pHelpWords[i][1], pHelpWords[i][2], NULL };
+        xexec_result_t helpRes;
+        reset_outputs();
+        int nHelp = cli_run(pTty, helpArgs, NULL, 0, &helpRes);
+        int bPlain = strstr(out_of(&helpRes.output), "USAGE") != NULL && strchr(out_of(&helpRes.output), '\x1B') == NULL;
+        CHECK(nHelp == 0 && bPlain && helpRes.errors.nUsed == 0 && XSYNC_ATOMIC_GET(&g_cli.nConnects) == 0,
+            "the help through a pipe is plain text on stdout, whatever asks for it and whatever config is named");
+        XExec_ResultClear(&helpRes);
+    }
+
+    /* An option dg does not know points at the help, on stderr, rather than printing all of it */
+    const char *unknownOption[] = { "-Z", NULL };
+    xexec_result_t badRes;
+    int nBad = cli_run(pTty, unknownOption, NULL, 0, &badRes);
+    CHECK(nBad == 255 && badRes.output.nUsed == 0 && strstr(out_of(&badRes.errors), "'dg -h' shows the usage") != NULL,
+        "an unknown option fails with a pointer to the help");
+    XExec_ResultClear(&badRes);
 
     /* A device query nobody matches, and a device that cannot be connected. */
     const char *nomatch[] = { "-c", pCfg, "-d", "no-such-device", NULL };

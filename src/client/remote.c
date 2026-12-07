@@ -21,6 +21,7 @@
 
 #include "remote.h"
 #include "common.h"
+#include "tree.h"
 
 #ifdef _WIN32
 #include <io.h>
@@ -69,6 +70,12 @@ const char* DirectGate_Remote_OpName(directgate_remote_op_t eOp)
     return "remote";
 }
 
+const char* DirectGate_Remote_ReqName(const directgate_remote_req_t *pReq)
+{
+    XCHECK_NL((pReq != NULL), "remote");
+    return pReq->bMove ? "mv" : DirectGate_Remote_OpName(pReq->eOp);
+}
+
 static xbool_t DirectGate_Remote_WriteAll(int nFd, const uint8_t *pData, size_t nLength)
 {
     while (nLength > 0)
@@ -87,7 +94,7 @@ static xbool_t DirectGate_Remote_WriteAll(int nFd, const uint8_t *pData, size_t 
 }
 
 /* Output of the operation: to its stream, or into a session's capture, of which at most nCaptureMax is kept */
-static xbool_t DirectGate_Remote_Emit(directgate_remote_t *pRemote, xbool_t bStdErr, const uint8_t *pData, size_t nLength)
+xbool_t DirectGate_Remote_Emit(directgate_remote_t *pRemote, xbool_t bStdErr, const uint8_t *pData, size_t nLength)
 {
     xbyte_buffer_t *pCapture = bStdErr ? pRemote->pErrCapture : pRemote->pOutCapture;
     if (pCapture == NULL) return DirectGate_Remote_WriteAll(bStdErr ? pRemote->nErrFd : pRemote->nOutFd, pData, nLength);
@@ -103,7 +110,7 @@ static xbool_t DirectGate_Remote_Emit(directgate_remote_t *pRemote, xbool_t bStd
 }
 
 /* dg's own word about the operation, where its stderr goes */
-static void DirectGate_Remote_Tell(directgate_remote_t *pRemote, const char *pFmt, ...)
+void DirectGate_Remote_Tell(directgate_remote_t *pRemote, const char *pFmt, ...)
 {
     char sMessage[XSTR_MID];
     va_list args;
@@ -115,6 +122,12 @@ static void DirectGate_Remote_Tell(directgate_remote_t *pRemote, const char *pFm
     if (nLength <= 0) return;
     size_t nUsed = (size_t)nLength < sizeof(sMessage) ? (size_t)nLength : sizeof(sMessage) - 1;
     DirectGate_Remote_Emit(pRemote, XTRUE, (const uint8_t*)sMessage, nUsed);
+}
+
+/* What dg's messages call the operation: a tree's step speaks for the tree */
+static const char* DirectGate_Remote_Name(const directgate_remote_t *pRemote)
+{
+    return pRemote->pName != NULL ? pRemote->pName : DirectGate_Remote_ReqName(pRemote->pReq);
 }
 
 static int DirectGate_Remote_FailCode(const directgate_remote_t *pRemote)
@@ -132,12 +145,25 @@ static int DirectGate_Remote_Fail(directgate_remote_t *pRemote, const char *pRea
     {
         char sSafe[XSTR_MID];
         DirectGate_CopyDisplaySafe(sSafe, sizeof(sSafe), xstrused(pReason) ? pReason : "failed");
-        DirectGate_Remote_Tell(pRemote, "dg: %s: %s\n", DirectGate_Remote_OpName(pRemote->pReq->eOp), sSafe);
+        DirectGate_Remote_Tell(pRemote, "dg: %s: %s\n", DirectGate_Remote_Name(pRemote), sSafe);
+
+        /* A move says what became of its source: whatever ended it, the source goes only once all of it is copied */
+        if (pRemote->pTree != NULL) DirectGate_Tree_OnFail(pRemote);
     }
 
     pRemote->nExitCode = DirectGate_Remote_FailCode(pRemote);
     pRemote->bDone = XTRUE;
     return XAPI_DISCONNECT;
+}
+
+/* A file a tree copies says which one a failure is about; an operation of its own is about what the command line
+   named. pOut holds the result when it needs room. */
+static const char* DirectGate_Remote_At(const directgate_remote_t *pRemote, const char *pPath,
+                                        const char *pReason, char *pOut, size_t nSize)
+{
+    if (pRemote->pName == NULL || !xstrused(pPath)) return pReason;
+    xstrncpyf(pOut, nSize, "%s: %s", pPath, pReason);
+    return pOut;
 }
 
 static int DirectGate_Remote_Succeed(directgate_remote_t *pRemote, int nExitCode)
@@ -147,16 +173,23 @@ static int DirectGate_Remote_Succeed(directgate_remote_t *pRemote, int nExitCode
     return XAPI_DISCONNECT;
 }
 
+void DirectGate_Remote_Finish(directgate_remote_t *pRemote, int nExitCode)
+{
+    XCHECK_VOID_NL((pRemote != NULL));
+    DirectGate_Remote_Succeed(pRemote, nExitCode);
+}
+
 static xbool_t DirectGate_Remote_IsAbsolute(const char *pPath)
 {
     XCHECK_NL((xstrused(pPath)), XFALSE);
     if (pPath[0] == '/' || pPath[0] == '\\') return XTRUE;
 
-    return (isalpha((unsigned char)pPath[0]) && pPath[1] == ':' && (pPath[2] == '/' || pPath[2] == '\\')) ? XTRUE : XFALSE;
+    return (isalpha((unsigned char)pPath[0]) && pPath[1] == ':' &&
+           (pPath[2] == '/' || pPath[2] == '\\')) ? XTRUE : XFALSE;
 }
 
 /* The last component of a path, either separator; empty when the path ends with one. */
-static const char* DirectGate_Remote_BaseName(const char *pPath)
+const char* DirectGate_Remote_BaseName(const char *pPath)
 {
     const char *pBase = pPath;
     for (const char *pChar = pPath; *pChar; pChar++)
@@ -165,12 +198,12 @@ static const char* DirectGate_Remote_BaseName(const char *pPath)
     return pBase;
 }
 
-static xbool_t DirectGate_Remote_IsUsableName(const char *pName)
+xbool_t DirectGate_Remote_IsUsableName(const char *pName)
 {
     return (xstrused(pName) && strcmp(pName, ".") && strcmp(pName, "..")) ? XTRUE : XFALSE;
 }
 
-static xbool_t DirectGate_Remote_EndsWithSeparator(const char *pPath)
+xbool_t DirectGate_Remote_EndsWithSeparator(const char *pPath)
 {
     size_t nLength = xstrused(pPath) ? strlen(pPath) : 0;
     return (nLength > 0 && (pPath[nLength - 1] == '/' || pPath[nLength - 1] == '\\')) ? XTRUE : XFALSE;
@@ -265,10 +298,12 @@ XSTATUS DirectGate_Remote_CheckOptions(const directgate_remote_req_t *pReq, dire
     XCHECK_NL((pReq != NULL), XSTDINV);
     const char *pOp = DirectGate_Remote_OpName(eOp);
 
-    if (pReq->bForce && eOp != DIRECTGATE_REMOTE_COPY)
-        return DirectGate_Remote_Usage(pOp, "-f belongs to cp (replace the destination)");
-    if (pReq->bRecursive && eOp != DIRECTGATE_REMOTE_REMOVE) return DirectGate_Remote_Usage(pOp, "-r belongs to rm");
-    if (pReq->bJson && eOp != DIRECTGATE_REMOTE_LIST) return DirectGate_Remote_Usage(pOp, "-j belongs to ls");
+    if (pReq->bForce && eOp != DIRECTGATE_REMOTE_COPY && eOp != DIRECTGATE_REMOTE_MOVE)
+        return DirectGate_Remote_Usage(pOp, "-f belongs to cp and mv (replace the destination)");
+    if (pReq->bRecursive && eOp != DIRECTGATE_REMOTE_REMOVE && eOp != DIRECTGATE_REMOTE_COPY)
+        return DirectGate_Remote_Usage(pOp, "-r belongs to rm and cp");
+    if (pReq->bJson && eOp != DIRECTGATE_REMOTE_LIST)
+        return DirectGate_Remote_Usage(pOp, "-j belongs to ls");
     if (pReq->nTimeoutMs && eOp != DIRECTGATE_REMOTE_EXEC && eOp != DIRECTGATE_REMOTE_SESSION)
         return DirectGate_Remote_Usage(pOp, "-t belongs to exec and session");
     if ((xstrused(pReq->sCwd) || pReq->bOutputMax) && eOp != DIRECTGATE_REMOTE_EXEC)
@@ -341,7 +376,9 @@ XSTATUS DirectGate_Remote_ParseArgs(directgate_remote_req_t *pReq, directgate_re
             if (nArgs != 1) return DirectGate_Remote_Usage(pOp, "expects one <device>:<path>");
             return DirectGate_Remote_TakeRemote(ppArgs[0], pReq->sPath, sizeof(pReq->sPath), pDevice, nDeviceSize, pOp);
         case DIRECTGATE_REMOTE_COPY:
+        case DIRECTGATE_REMOTE_MOVE:
         {
+            xbool_t bMove = eOp == DIRECTGATE_REMOTE_MOVE ? XTRUE : XFALSE;
             if (nArgs != 2)
                 return DirectGate_Remote_Usage(pOp, "expects a source and a destination, one of them <device>:<path>");
 
@@ -350,30 +387,33 @@ XSTATUS DirectGate_Remote_ParseArgs(directgate_remote_req_t *pReq, directgate_re
             xbool_t bFromRemote = DirectGate_Remote_SplitSpec(ppArgs[0], sProbe, sizeof(sProbe), &pProbe) != XSTDNON;
             xbool_t bToRemote = DirectGate_Remote_SplitSpec(ppArgs[1], sProbe, sizeof(sProbe), &pProbe) != XSTDNON;
 
+            /* mv with the device on both sides renames there, as it always has; across the two sides it moves the way
+               cp copies - the side without a device is local, so "mv <device>:/a /b" brings /a here */
+            if (bMove && bFromRemote && bToRemote)
+            {
+                if (pReq->bForce) return DirectGate_Remote_Usage(pOp, "-f does not apply to a rename on the device");
+                if (DirectGate_Remote_TakeRemote(ppArgs[0], pReq->sPath, sizeof(pReq->sPath),
+                    pDevice, nDeviceSize, pOp) != XSTDOK) return XSTDERR;
+
+                return DirectGate_Remote_TakeRemote(ppArgs[1], pReq->sTarget, sizeof(pReq->sTarget), pDevice, nDeviceSize, pOp);
+            }
+
             if (bFromRemote == bToRemote)
-                return DirectGate_Remote_Usage(pOp, "exactly one side is <device>:<path>, the other a local path or -");
+                return DirectGate_Remote_Usage(pOp, bMove ? "one side is <device>:<path>, or both are, on the same device" :
+                    "exactly one side is <device>:<path>, the other a local path or -");
 
             /* Which way the copy goes is which side names the device */
             pReq->eOp = bFromRemote ? DIRECTGATE_REMOTE_GET : DIRECTGATE_REMOTE_PUT;
+            pReq->bMove = bMove;
             const char *pLocal = bFromRemote ? ppArgs[1] : ppArgs[0];
             const char *pRemote = bFromRemote ? ppArgs[0] : ppArgs[1];
 
+            /* A stream has no tree to walk, and nothing to remove once it is copied */
+            if (!strcmp(pLocal, "-") && bMove) return DirectGate_Remote_Usage(pOp, "moves files, not stdin or stdout");
+            if (!strcmp(pLocal, "-") && pReq->bRecursive) return DirectGate_Remote_Usage(pOp, "-r copies a directory, not -");
+
             if (DirectGate_Remote_CopyPath(pReq->sLocal, sizeof(pReq->sLocal), pLocal, pOp, XFALSE) != XSTDOK) return XSTDERR;
             return DirectGate_Remote_TakeRemote(pRemote, pReq->sPath, sizeof(pReq->sPath), pDevice, nDeviceSize, pOp);
-        }
-        case DIRECTGATE_REMOTE_MOVE:
-        {
-            if (nArgs != 2) return DirectGate_Remote_Usage(pOp, "expects <device>:<path> and where it goes");
-            if (DirectGate_Remote_TakeRemote(ppArgs[0], pReq->sPath, sizeof(pReq->sPath), pDevice, nDeviceSize, pOp) != XSTDOK)
-                return XSTDERR;
-
-            /* The target is on the same device: "<device>:/new" or just "/new" */
-            char sProbe[XSTR_MID];
-            const char *pProbe = NULL;
-            if (DirectGate_Remote_SplitSpec(ppArgs[1], sProbe, sizeof(sProbe), &pProbe) != XSTDNON)
-                return DirectGate_Remote_TakeRemote(ppArgs[1], pReq->sTarget, sizeof(pReq->sTarget), pDevice, nDeviceSize, pOp);
-
-            return DirectGate_Remote_CopyPath(pReq->sTarget, sizeof(pReq->sTarget), ppArgs[1], pOp, XTRUE);
         }
         default:
             break;
@@ -503,7 +543,7 @@ XSTATUS DirectGate_Remote_ParseRequest(directgate_remote_req_t *pReq, const char
         if (DirectGate_Remote_ParseArgs(pReq, eOp, (int)nWords, pWords, nArg, sDevice, sizeof(sDevice)) != XSTDOK) break;
         if (strcmp(sDevice, pDevice))
         {
-            DirectGate_Remote_Usage(DirectGate_Remote_OpName(pReq->eOp), "a session reaches its own device only");
+            DirectGate_Remote_Usage(DirectGate_Remote_ReqName(pReq), "a session reaches its own device only");
             break;
         }
 
@@ -515,14 +555,14 @@ XSTATUS DirectGate_Remote_ParseRequest(directgate_remote_req_t *pReq, const char
             const char *pText = pStdinObj->nType == XJSON_TYPE_STRING ? XJSON_GetString(pStdinObj) : NULL;
             if (pText == NULL || (pReq->eOp != DIRECTGATE_REMOTE_EXEC && !bFromStdin))
             {
-                DirectGate_Remote_Usage(DirectGate_Remote_OpName(pReq->eOp), "stdin is a string, for exec and cp -");
+                DirectGate_Remote_Usage(DirectGate_Remote_ReqName(pReq), "stdin is a string, for exec and cp -");
                 break;
             }
 
             size_t nText = strlen(pText);
             if (nText && XByteBuffer_Add(pStdin, (const uint8_t*)pText, nText) <= 0)
             {
-                DirectGate_Remote_Usage(DirectGate_Remote_OpName(pReq->eOp), "out of memory");
+                DirectGate_Remote_Usage(DirectGate_Remote_ReqName(pReq), "out of memory");
                 break;
             }
 
@@ -614,12 +654,13 @@ void DirectGate_Remote_Clear(directgate_remote_t *pRemote)
     XCHECK_VOID_NL((pRemote != NULL));
 
     /* An inbound transfer that never verified removes its own partial file */
+    DirectGate_Tree_Clear(pRemote);
     DirectGate_Transfer_Destroy(&pRemote->transfer);
     DirectGate_Remote_RemoveFile(pRemote->sTempPath, sizeof(pRemote->sTempPath));
     DirectGate_Remote_RemoveFile(pRemote->sSpoolPath, sizeof(pRemote->sSpoolPath));
 }
 
-static void DirectGate_Remote_RandomHex(char *pOut, size_t nSize)
+void DirectGate_Remote_RandomHex(char *pOut, size_t nSize)
 {
     uint8_t sRandom[8];
     if (RAND_bytes(sRandom, sizeof(sRandom)) != 1)
@@ -734,7 +775,8 @@ static XSTATUS DirectGate_Remote_PrepareGet(directgate_remote_t *pRemote)
 {
     const directgate_remote_req_t *pReq = pRemote->pReq;
     const char *pName = DirectGate_Remote_BaseName(pReq->sPath);
-    char sRandom[32];
+    const char *pOp = DirectGate_Remote_Name(pRemote);
+    char sRandom[32], sShown[XPATH_MAX];
     DirectGate_Remote_RandomHex(sRandom, sizeof(sRandom));
 
     if (xstrcmp(pReq->sLocal, "-"))
@@ -746,13 +788,15 @@ static XSTATUS DirectGate_Remote_PrepareGet(directgate_remote_t *pRemote)
         return XSTDOK;
     }
 
-    if (!xstrused(pReq->sLocal) || DirectGate_Remote_EndsWithSeparator(pReq->sLocal) ||
-        DirectGate_Remote_IsDirectory(pReq->sLocal))
+    /* A file a tree copies has its exact place: a directory there is in the way, not somewhere to put it */
+    if (pRemote->pName == NULL && (!xstrused(pReq->sLocal) || DirectGate_Remote_EndsWithSeparator(pReq->sLocal) ||
+        DirectGate_Remote_IsDirectory(pReq->sLocal)))
     {
         /* The remote file's own name, as the user typed it - never the name the host announces */
         if (!DirectGate_Remote_IsUsableName(pName))
         {
-            DirectGate_Remote_Tell(pRemote, "dg: cp: %s does not name a file; give a local name\n", pReq->sPath);
+            DirectGate_CopyDisplaySafe(sShown, sizeof(sShown), pReq->sPath);
+            DirectGate_Remote_Tell(pRemote, "dg: %s: %s does not name a file; give a local name\n", pOp, sShown);
             return XSTDERR;
         }
 
@@ -769,7 +813,7 @@ static XSTATUS DirectGate_Remote_PrepareGet(directgate_remote_t *pRemote)
     if ((size_t)xstrncpyf(pRemote->sTempPath, sizeof(pRemote->sTempPath), "%s.dgpart-%s",
         pRemote->sFinalPath, sRandom) + 1 >= sizeof(pRemote->sTempPath))
     {
-        DirectGate_Remote_Tell(pRemote, "dg: cp: the local path is too long\n");
+        DirectGate_Remote_Tell(pRemote, "dg: %s: the local path is too long\n", pOp);
         return XSTDERR;
     }
 
@@ -783,7 +827,8 @@ static XSTATUS DirectGate_Remote_PrepareGet(directgate_remote_t *pRemote)
 
     if (bExists && !pReq->bForce)
     {
-        DirectGate_Remote_Tell(pRemote, "dg: cp: %s exists; give -f to replace it\n", pRemote->sFinalPath);
+        DirectGate_CopyDisplaySafe(sShown, sizeof(sShown), pRemote->sFinalPath);
+        DirectGate_Remote_Tell(pRemote, "dg: %s: %s exists; give -f to replace it\n", pOp, sShown);
         return XSTDERR;
     }
 
@@ -793,6 +838,7 @@ static XSTATUS DirectGate_Remote_PrepareGet(directgate_remote_t *pRemote)
 static XSTATUS DirectGate_Remote_PreparePut(directgate_remote_t *pRemote)
 {
     const directgate_remote_req_t *pReq = pRemote->pReq;
+    const char *pOp = DirectGate_Remote_Name(pRemote);
     xbool_t bStdin = xstrcmp(pReq->sLocal, "-");
 
     if (DirectGate_Remote_EndsWithSeparator(pReq->sPath))
@@ -800,7 +846,7 @@ static XSTATUS DirectGate_Remote_PreparePut(directgate_remote_t *pRemote)
         const char *pName = DirectGate_Remote_BaseName(pReq->sLocal);
         if (bStdin || !DirectGate_Remote_IsUsableName(pName))
         {
-            DirectGate_Remote_Tell(pRemote, "dg: cp: give the remote file a name, not only a directory\n");
+            DirectGate_Remote_Tell(pRemote, "dg: %s: give the remote file a name, not only a directory\n", pOp);
             return XSTDERR;
         }
     }
@@ -809,7 +855,7 @@ static XSTATUS DirectGate_Remote_PreparePut(directgate_remote_t *pRemote)
     {
         if (DirectGate_Remote_SpoolStdin(pRemote) != XSTDOK)
         {
-            DirectGate_Remote_Tell(pRemote, "dg: cp: cannot read stdin: %s\n", strerror(errno));
+            DirectGate_Remote_Tell(pRemote, "dg: %s: cannot read stdin: %s\n", pOp, strerror(errno));
             return XSTDERR;
         }
 
@@ -817,9 +863,18 @@ static XSTATUS DirectGate_Remote_PreparePut(directgate_remote_t *pRemote)
     }
 
     struct stat st;
-    if (stat(pReq->sLocal, &st) != 0 || !S_ISREG(st.st_mode))
+    int nStat = stat(pReq->sLocal, &st);
+    if (nStat != 0 || !S_ISREG(st.st_mode))
     {
-        DirectGate_Remote_Tell(pRemote, "dg: cp: %s is not a readable regular file\n", pReq->sLocal);
+        char sShown[XPATH_MAX];
+        DirectGate_CopyDisplaySafe(sShown, sizeof(sShown), pReq->sLocal);
+
+        /* A file a tree copies is never a directory: only a cp typed without -r is given one */
+        if (nStat == 0 && S_ISDIR(st.st_mode) && pRemote->pName == NULL)
+            DirectGate_Remote_Tell(pRemote, "dg: %s: %s is a directory; give -r to copy it\n", pOp, sShown);
+        else
+            DirectGate_Remote_Tell(pRemote, "dg: %s: %s is not a readable regular file\n", pOp, sShown);
+
         return XSTDERR;
     }
 
@@ -829,6 +884,10 @@ static XSTATUS DirectGate_Remote_PreparePut(directgate_remote_t *pRemote)
 XSTATUS DirectGate_Remote_Prepare(directgate_remote_t *pRemote)
 {
     XCHECK_NL((pRemote != NULL && pRemote->pReq != NULL), XSTDINV);
+
+    /* cp -r and every move across the two sides walk a tree, even when it is a single file */
+    if (DirectGate_Tree_IsWanted(pRemote->pReq)) return DirectGate_Tree_Prepare(pRemote);
+
     if (pRemote->pReq->eOp == DIRECTGATE_REMOTE_GET) return DirectGate_Remote_PrepareGet(pRemote);
     if (pRemote->pReq->eOp == DIRECTGATE_REMOTE_PUT) return DirectGate_Remote_PreparePut(pRemote);
     return XSTDOK;
@@ -909,6 +968,8 @@ static xjson_obj_t* DirectGate_Remote_BuildRequest(const directgate_remote_t *pR
     /* "force" is the protocol's word for both: replace on save, recurse on delete */
     if ((pReq->eOp == DIRECTGATE_REMOTE_PUT && pReq->bForce) || (pReq->eOp == DIRECTGATE_REMOTE_REMOVE && pReq->bRecursive))
         XJSON_AddBool(pHeader, "force", XTRUE);
+    /* A tree keeps the source's permissions; the host gives them to a file it creates */
+    if (pReq->eOp == DIRECTGATE_REMOTE_PUT) XJSON_AddStrIfUsed(pHeader, "permissions", pReq->sPermissions);
 
     return pHeader;
 }
@@ -946,6 +1007,12 @@ XSTATUS DirectGate_Remote_OpenMode(directgate_remote_t *pRemote, uint32_t nSessi
 XSTATUS DirectGate_Remote_Start(directgate_remote_t *pRemote)
 {
     XCHECK_NL((pRemote != NULL && pRemote->pReq != NULL && pRemote->sendFn != NULL), XSTDINV);
+
+    if (pRemote->pTree != NULL)
+    {
+        pRemote->bStarted = XTRUE;
+        return DirectGate_Tree_Start(pRemote);
+    }
 
     if (DirectGate_Remote_Send(pRemote, DirectGate_Remote_BuildRequest(pRemote), NULL, 0) != XSTDOK)
     {
@@ -1108,12 +1175,14 @@ static int DirectGate_Remote_HandleFile(directgate_remote_t *pRemote, const dire
     const directgate_pkg_file_t *pFile = (const directgate_pkg_file_t*)pMsg->pPackage;
     const directgate_remote_req_t *pReq = pRemote->pReq;
     const char *pAction = pFile->pAction;
+    char sAt[XSTR_MID];
 
     if (xstrcmp(pAction, "cancel"))
     {
         const char *pReason = XJSON_GetString(XJSON_GetObject(pMsg->jsonHeader.pRootObj, "reason"));
         DirectGate_Transfer_HandleCancel(&pRemote->transfer);
-        return DirectGate_Remote_Fail(pRemote, xstrused(pReason) ? pReason : "the host cancelled the transfer");
+        return DirectGate_Remote_Fail(pRemote, DirectGate_Remote_At(pRemote, pReq->sPath,
+            xstrused(pReason) ? pReason : "the host cancelled the transfer", sAt, sizeof(sAt)));
     }
 
     if (pReq->eOp == DIRECTGATE_REMOTE_PUT)
@@ -1144,7 +1213,10 @@ static int DirectGate_Remote_HandleFile(directgate_remote_t *pRemote, const dire
     if (xstrcmp(pAction, "chunk"))
     {
         if (DirectGate_Transfer_HandleChunk(&pRemote->transfer, pMsg) != XSTDOK)
-            return DirectGate_Remote_CancelTransfer(pRemote, "the download could not be written");
+        {
+            return DirectGate_Remote_CancelTransfer(pRemote, DirectGate_Remote_At(pRemote, pReq->sPath,
+                "the download could not be written", sAt, sizeof(sAt)));
+        }
 
         return XAPI_CONTINUE;
     }
@@ -1152,14 +1224,17 @@ static int DirectGate_Remote_HandleFile(directgate_remote_t *pRemote, const dire
     if (xstrcmp(pAction, "end"))
     {
         if (DirectGate_Transfer_HandleEnd(&pRemote->transfer, pMsg, pRemote->sendFn, pRemote->pSendCtx) != XSTDOK)
-            return DirectGate_Remote_CancelTransfer(pRemote, "the download failed its integrity check");
+        {
+            return DirectGate_Remote_CancelTransfer(pRemote, DirectGate_Remote_At(pRemote, pReq->sPath,
+                "the download failed its integrity check", sAt, sizeof(sAt)));
+        }
 
         if (!DirectGate_Remote_Commit(pRemote))
         {
             char sReason[XPATH_MAX + 64];
             if (errno == EEXIST) xstrncpyf(sReason, sizeof(sReason), "%s exists; give -f to replace it", pRemote->sFinalPath);
             else xstrncpyf(sReason, sizeof(sReason), "cannot put the download in place: %s", strerror(errno));
-            return DirectGate_Remote_Fail(pRemote, sReason);
+            return DirectGate_Remote_Fail(pRemote, DirectGate_Remote_At(pRemote, pRemote->sFinalPath, sReason, sAt, sizeof(sAt)));
         }
 
         pRemote->bTransferDone = XTRUE;
@@ -1195,8 +1270,13 @@ static int DirectGate_Remote_HandleManager(directgate_remote_t *pRemote, const d
         case DIRECTGATE_REMOTE_PUT:
         {
             if (!xstrcmp(pMgr->pAction, "save")) return XAPI_CONTINUE;
+            char sAt[XSTR_MID];
+
             if (xstrcmp(pStatus, "exists"))
-                return DirectGate_Remote_Fail(pRemote, "the remote file exists; give -f to replace it");
+            {
+                return DirectGate_Remote_Fail(pRemote, DirectGate_Remote_At(pRemote, pReq->sPath,
+                    "the remote file exists; give -f to replace it", sAt, sizeof(sAt)));
+            }
 
             /* The host has reserved the destination: the upload itself goes out as the link drains */
             const char *pSource = xstrused(pRemote->sSpoolPath) ? pRemote->sSpoolPath : pReq->sLocal;
@@ -1308,9 +1388,11 @@ int DirectGate_Remote_HandleMessage(directgate_remote_t *pRemote, const directga
             return DirectGate_Remote_HandleExec(pRemote, pMsg);
         case DIRECTGATE_PKG_MANAGER:
             if (pRemote->pReq->eOp == DIRECTGATE_REMOTE_EXEC) return XAPI_CONTINUE;
+            if (pRemote->pTree != NULL) return DirectGate_Tree_HandleMessage(pRemote, pMsg);
             return DirectGate_Remote_HandleManager(pRemote, pMsg);
         case DIRECTGATE_PKG_FILE:
             if (pRemote->pReq->eOp == DIRECTGATE_REMOTE_EXEC) return XAPI_CONTINUE;
+            if (pRemote->pTree != NULL) return DirectGate_Tree_HandleMessage(pRemote, pMsg);
             return DirectGate_Remote_HandleFile(pRemote, pMsg);
         case DIRECTGATE_PKG_ERROR:
         {
@@ -1368,6 +1450,7 @@ int DirectGate_Remote_Interrupt(directgate_remote_t *pRemote, xbool_t bTerminate
 {
     XCHECK_NL((pRemote != NULL && pRemote->pReq != NULL), XAPI_DISCONNECT);
     if (pRemote->bDone) return XAPI_DISCONNECT;
+    if (pRemote->pTree != NULL) return DirectGate_Tree_Interrupt(pRemote, bTerminate);
 
     if (pRemote->pReq->eOp == DIRECTGATE_REMOTE_EXEC && pRemote->bRunning)
     {
@@ -1389,7 +1472,14 @@ int DirectGate_Remote_Interrupt(directgate_remote_t *pRemote, xbool_t bTerminate
 
 void DirectGate_Remote_Pump(directgate_remote_t *pRemote, size_t nQueued)
 {
-    XCHECK_VOID_NL((pRemote != NULL && !pRemote->bDone));
+    XCHECK_VOID_NL((pRemote != NULL));
+    XCHECK_VOID_NL((!pRemote->bDone));
+
+    if (pRemote->pTree != NULL)
+    {
+        DirectGate_Tree_Pump(pRemote, nQueued);
+        return;
+    }
 
     /* Chunks are encrypted as they are sent, so keeping the queue short keeps memory flat for any file size */
     for (int nRound = 0; nRound < 64 && pRemote->transfer.eState == XTRANSFER_STATE_SENDING; nRound++)
@@ -1398,7 +1488,9 @@ void DirectGate_Remote_Pump(directgate_remote_t *pRemote, size_t nQueued)
 
         if (DirectGate_Transfer_SendNext(&pRemote->transfer, pRemote->sendFn, pRemote->pSendCtx) < 0)
         {
-            DirectGate_Remote_CancelTransfer(pRemote, "the upload could not be read or sent");
+            char sAt[XSTR_MID];
+            DirectGate_Remote_CancelTransfer(pRemote, DirectGate_Remote_At(pRemote, pRemote->pReq->sLocal,
+                "the upload could not be read or sent", sAt, sizeof(sAt)));
             return;
         }
 
@@ -1415,4 +1507,11 @@ int DirectGate_Remote_ExitCode(const directgate_remote_t *pRemote)
 {
     XCHECK_NL((pRemote != NULL), DIRECTGATE_REMOTE_EXIT_FAILED);
     return pRemote->nExitCode;
+}
+
+xbool_t DirectGate_Remote_IsSending(const directgate_remote_t *pRemote)
+{
+    XCHECK_NL((pRemote != NULL), XFALSE);
+    if (pRemote->pTree != NULL) return DirectGate_Tree_IsSending(pRemote);
+    return pRemote->transfer.eState == XTRANSFER_STATE_SENDING ? XTRUE : XFALSE;
 }

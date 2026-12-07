@@ -1159,13 +1159,17 @@ static void DirectGate_Mcp_CallTool(const char *pSelf, char *const *ppGlobals, i
     {
         const char *pFrom = DirectGate_Mcp_Arg(pArgs, "from");
         const char *pTo = DirectGate_Mcp_Arg(pArgs, "to");
-        if (pFrom == NULL || pTo == NULL || !DirectGate_Mcp_Spec(sSpec, sizeof(sSpec), pDevice, pFrom))
+        char sTarget[XPATH_MAX + XSTR_MID];
+
+        /* Both on the device: mv with one side bare moves across to this machine, outside --root */
+        if (pFrom == NULL || pTo == NULL || !DirectGate_Mcp_Spec(sSpec, sizeof(sSpec), pDevice, pFrom) ||
+            !DirectGate_Mcp_Spec(sTarget, sizeof(sTarget), pDevice, pTo))
         {
             DirectGate_Mcp_ToolError(pOut, pId, "from and to are required");
             return;
         }
 
-        const char *pChildArgs[] = { sSpec, pTo, NULL };
+        const char *pChildArgs[] = { sSpec, sTarget, NULL };
         xstrncpyf(sDone, sizeof(sDone), "moved %s to %s", pFrom, pTo);
         DirectGate_Mcp_SimpleCall(pSelf, ppGlobals, nGlobals, "mv", pChildArgs, NULL, 0, sDone, pId, pOut);
         return;

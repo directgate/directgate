@@ -647,6 +647,7 @@ add_executable(dg
     ${CLIENT_DIR}/relay.c
     ${CLIENT_DIR}/mcp.c
     ${CLIENT_DIR}/remote.c
+    ${CLIENT_DIR}/tree.c
     ${CLIENT_DIR}/webapi.c)
 target_include_directories(dg PRIVATE ${CLIENT_DIR})
 target_link_libraries(dg PRIVATE xcommon)

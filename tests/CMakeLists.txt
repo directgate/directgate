@@ -462,7 +462,8 @@ target_compile_definitions(session_smoke PRIVATE DIRECTGATE_TESTING)
 # Client utility tests that compile the client-only implementation files.
 directgate_smoke(client_devices_smoke ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_pick_smoke    ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/webapi.c)
-directgate_smoke(client_config_smoke  ${CLIENT_DIR}/config.c ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/webapi.c)
+directgate_smoke(client_config_smoke  ${CLIENT_DIR}/config.c ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/remote.c
+    ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_login_smoke   ${CLIENT_DIR}/login.c ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_login_guards_smoke ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_relay_smoke   ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/webapi.c)
@@ -473,9 +474,14 @@ directgate_smoke(client_mcp_smoke     ${CLIENT_DIR}/mcp.c)
 # and everything dg refuses.
 if(NOT WIN32)
     directgate_smoke(client_io_smoke ${CLIENT_DIR}/config.c ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/login.c
-        ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/mcp.c ${CLIENT_DIR}/webapi.c)
+        ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/mcp.c ${CLIENT_DIR}/webapi.c)
     directgate_smoke(client_guards_smoke ${CLIENT_DIR}/config.c ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/login.c
-        ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/mcp.c ${CLIENT_DIR}/webapi.c)
+        ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/mcp.c ${CLIENT_DIR}/webapi.c)
+endif()
+
+# cp -r and mv between the two sides, against a stand-in device acting on a real directory
+if(NOT WIN32)
+    directgate_smoke(client_tree_smoke ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/tree.c)
 endif()
 
 # The client sources include their neighbour headers by bare name

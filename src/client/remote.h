@@ -56,7 +56,8 @@ typedef enum directgate_remote_op_ {
     DIRECTGATE_REMOTE_PUT,                  /* cp <local|-> <device>:<path> */
     DIRECTGATE_REMOTE_REMOVE,               /* rm [-r] <device>:<path> */
     DIRECTGATE_REMOTE_MKDIR,                /* mkdir <device>:<path> */
-    DIRECTGATE_REMOTE_MOVE,                 /* mv <device>:<path> <path> */
+    DIRECTGATE_REMOTE_MOVE,                 /* mv <device>:<path> <device>:<path>: a rename on the device; mv across
+                                               the two sides is parsed into GET or PUT with bMove */
     DIRECTGATE_REMOTE_SESSION               /* session <device>: the others, one after another on one connection */
 } directgate_remote_op_t;
 
@@ -78,25 +79,35 @@ typedef struct directgate_remote_req_ {
     char *pCommand;                         /* exec: the words after the device, joined by spaces; owned */
     char sCwd[XPATH_MAX];                   /* exec -C: directory to run in */
     char sPath[XPATH_MAX];                  /* The remote path: listed, fetched, written, removed, created, moved */
-    char sTarget[XPATH_MAX];                /* mv: where it goes */
+    char sTarget[XPATH_MAX];                /* mv on the device: where it goes */
     char sLocal[XPATH_MAX];                 /* cp: the local side, "-" for stdout / stdin */
+    char sPermissions[16];                  /* A tree's upload: "rwxr-xr-x" for the host to give a file it creates */
     uint32_t nTimeoutMs;                    /* exec -t, 0 for none */
     uint32_t nOutputMax;                    /* exec -o, with bOutputMax: bytes of each output stream to keep */
     xbool_t bOutputMax;
     xbool_t bStdin;                         /* exec: local stdin is forwarded (it is not a terminal) */
-    xbool_t bForce;                         /* cp -f: replace what is at the destination, either side */
-    xbool_t bRecursive;                     /* rm -r: a directory with everything in it */
+    xbool_t bForce;                         /* cp -f, mv -f: replace what is at the destination, either side */
+    xbool_t bRecursive;                     /* rm -r: a directory with everything in it; cp -r: a directory tree */
+    xbool_t bMove;                          /* mv across the two sides: the source goes once all of it is verified */
     xbool_t bJson;                          /* ls -j: the listing as JSON */
 } directgate_remote_req_t;
 
 /* Sends one protocol message on the session: the caller adds the counter, encrypts and routes it. */
 typedef directgate_file_send_fn directgate_remote_send_fn;
 
+typedef struct directgate_tree_ directgate_tree_t;
+
 typedef struct directgate_remote_ {
     const directgate_remote_req_t *pReq;
     directgate_remote_send_fn sendFn;
     void *pSendCtx;
     uint32_t nSessionId;
+
+    /* cp -r and mv across the two sides: the walk that runs the operation as one step after another (tree.c) */
+    directgate_tree_t *pTree;
+    const char *pName;                      /* A file a tree copies: what dg's messages call the operation. Its
+                                               paths are exact - never completed with a name - and its errors name
+                                               the path they are about. */
 
     directgate_transfer_t transfer;
     char sFinalPath[XPATH_MAX];             /* get: where the verified download goes */
@@ -203,6 +214,33 @@ void DirectGate_Remote_Pump(directgate_remote_t *pRemote, size_t nQueued);
 
 xbool_t DirectGate_Remote_IsDone(const directgate_remote_t *pRemote);
 int DirectGate_Remote_ExitCode(const directgate_remote_t *pRemote);
+
+/* An upload is on its way: the loop paces the data channel for it */
+xbool_t DirectGate_Remote_IsSending(const directgate_remote_t *pRemote);
+
+/* "mv" for a move across the two sides, else the operation's own name */
+const char* DirectGate_Remote_ReqName(const directgate_remote_req_t *pReq);
+
+/* For the tree walk, which runs its steps as operations of their own and speaks for the whole: */
+
+/* Output of the operation, to its stream or into a session's capture */
+xbool_t DirectGate_Remote_Emit(directgate_remote_t *pRemote, xbool_t bStdErr, const uint8_t *pData, size_t nLength);
+
+/* dg's own word on the operation's stderr. The caller makes any text from the device safe for a terminal. */
+void DirectGate_Remote_Tell(directgate_remote_t *pRemote, const char *pFmt, ...);
+
+/* Ends the operation with this exit code */
+void DirectGate_Remote_Finish(directgate_remote_t *pRemote, int nExitCode);
+
+/* The last component of a path, either separator; empty when the path ends with one. */
+const char* DirectGate_Remote_BaseName(const char *pPath);
+xbool_t DirectGate_Remote_EndsWithSeparator(const char *pPath);
+
+/* A name that can be joined to a directory: not empty, "." or ".." */
+xbool_t DirectGate_Remote_IsUsableName(const char *pName);
+
+/* 16 hex digits from the system's random source, for a private file name: at most nSize - 1 of them */
+void DirectGate_Remote_RandomHex(char *pOut, size_t nSize);
 
 #ifdef __cplusplus
 }

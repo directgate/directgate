@@ -78,7 +78,11 @@ typedef struct directgate_cfg_ {
     xbool_t bJson;
 } directgate_cfg_t;
 
-void DirectGate_DisplayUsage(const char *pName);
+/* The help, on stdout: colored at a terminal, plain text anywhere else */
+void DirectGate_DisplayUsage(void);
+
+/* Asks for the help and nothing else: -h, --help or help, first or right after a command */
+xbool_t DirectGate_IsHelp(int argc, char *argv[]);
 void DirectGate_InitConfig(directgate_cfg_t *pCfg);
 
 xbool_t DirectGate_LoadConfig(directgate_cfg_t *pCfg, const char *pPath);

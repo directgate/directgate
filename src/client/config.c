@@ -23,6 +23,7 @@
 #include "devices.h"
 #include "common.h"
 #include "config.h"
+#include "version.h"
 
 extern char *optarg;
 extern int optind;
@@ -47,56 +48,264 @@ extern int optind;
 #define DIRECTGATE_WEB_URL          "https://directgate.io"
 #endif
 
-void DirectGate_DisplayUsage(const char *pName)
+/* Where dg keeps its files, as the help shows them */
+#ifdef _WIN32
+#define DIRECTGATE_HELP_FILES       "%APPDATA%\\directgate\\"
+#define DIRECTGATE_HELP_SEP         "\\"
+#else
+#define DIRECTGATE_HELP_FILES       "~/.config/directgate/"
+#define DIRECTGATE_HELP_SEP         "/"
+#endif
+
+/* The help is read by people and AI agents alike: in sections, what to type on the left and what it does on the right,
+   with hints dimmed - colored only on a terminal, so that a pipe gets plain text */
+typedef enum directgate_help_kind_ {
+    DIRECTGATE_HELP_HEAD = 0,               /* A section's title */
+    DIRECTGATE_HELP_ITEM,                   /* What to type, what it does, and a default dimmed after it */
+    DIRECTGATE_HELP_MORE,                   /* More of what the item above does */
+    DIRECTGATE_HELP_TEXT,                   /* A line of prose */
+    DIRECTGATE_HELP_HINT,                   /* A line of prose worth knowing rather than typing: dimmed */
+    DIRECTGATE_HELP_CODE                    /* A command line, and a comment on it dimmed */
+} directgate_help_kind_t;
+
+typedef struct directgate_help_line_ {
+    directgate_help_kind_t eKind;
+    const char *pText;                      /* What to type, or the line itself; "" when there is none */
+    const char *pNote;                      /* What it does, or a comment on a command line; "" when there is none */
+    const char *pDefault;                   /* An item's default; "" when there is none */
+} directgate_help_line_t;
+
+#define DIRECTGATE_HELP_INDENT      2
+#define DIRECTGATE_HELP_COLUMN      36      /* Where what an item does starts */
+#define DIRECTGATE_HELP_NOTE        14      /* How much of that a default comes after */
+#define DIRECTGATE_HELP_COMMENT     50      /* Where a comment on a command line starts */
+
+#define HELP_HEAD(text)                  { DIRECTGATE_HELP_HEAD, text, "", "" }
+#define HELP_ITEM(text, note)            { DIRECTGATE_HELP_ITEM, text, note, "" }
+#define HELP_ITEMD(text, note, value)    { DIRECTGATE_HELP_ITEM, text, note, value }
+#define HELP_MORE(note)                  { DIRECTGATE_HELP_MORE, "", note, "" }
+#define HELP_TEXT(text)                  { DIRECTGATE_HELP_TEXT, text, "", "" }
+#define HELP_HINT(text)                  { DIRECTGATE_HELP_HINT, text, "", "" }
+#define HELP_CODE(text, note)            { DIRECTGATE_HELP_CODE, text, note, "" }
+
+static const directgate_help_line_t g_helpLines[] = {
+    HELP_HEAD("USAGE"),
+    HELP_ITEM("dg [<device>]", "Open a terminal on a device; without one, pick it"),
+    HELP_ITEM("dg <command> [<args>]", "Do one of the commands below, then exit"),
+    HELP_HINT("A device is its id, its name or a unique start of its name; case does not matter."),
+
+    HELP_HEAD("ACCOUNT"),
+    HELP_ITEM("login [-B]", "Sign in through the browser. -B only prints the"),
+    HELP_MORE("link and takes the code back: for a shell over SSH"),
+    HELP_ITEM("logout", "Forget the stored sign-in"),
+    HELP_ITEM("whoami", "Show the signed-in account"),
+    HELP_ITEM("devices [-j]", "List the account's devices, -j as JSON (or: ls)"),
+
+    HELP_HEAD("KEYS - DEVICES WITHOUT A PASSWORD"),
+    HELP_ITEM("-g [-k <file>]", "Make a client key, then exit"),
+    HELP_ITEM("-A -d <device> [-k <file>]", "Authorize the key on a device, then exit; the"),
+    HELP_MORE("device's password is asked this once"),
+    HELP_ITEM("   -S <scope>", "with -A: only exec, files, terminal or desktop,"),
+    HELP_MORE("comma separated; full, the default, is all of them"),
+    HELP_ITEM("   -L <label>", "with -A: what the device lists the key as"),
+    HELP_ITEM("-k <file>", "Use this key, and never a password. Without -k the"),
+    HELP_MORE("default key is tried first, when there is one"),
+    HELP_HINT("Without a terminal dg never asks for a password: scripts and AI agents need a key."),
+
+    HELP_HEAD("REMOTE OPERATIONS - ONE, THEN EXIT, AS SSH AND SCP DO"),
+    HELP_ITEM("exec [-t <sec>] [-C <dir>] [-o <size>] <device> <command...>", "Run a command. Its stdout and stderr stay apart,"),
+    HELP_MORE("piped stdin goes to it, and dg exits with its code."),
+    HELP_MORE("The words after the device are the command's own;"),
+    HELP_MORE("-- may separate them"),
+    HELP_ITEM("   -t <sec>", "kill the command after this many seconds"),
+    HELP_ITEM("   -C <dir>", "run it in this directory"),
+    HELP_ITEM("   -o <size>", "keep at most this much of each stream (K, M, G);"),
+    HELP_MORE("the rest is dropped on the device"),
+    HELP_ITEM("cp [-f] <device>:<path> <local>", "Download a file. <local> may be a directory, or -"),
+    HELP_MORE("for stdout"),
+    HELP_ITEM("cp [-f] <local> <device>:<path>", "Upload a file. <local> may be - for stdin; a path"),
+    HELP_MORE("that ends in / is a directory: the file keeps its name"),
+    HELP_ITEM("cp -r [-f] <from> <to>", "Copy a directory and all in it, either way; links"),
+    HELP_MORE("are copied as links"),
+    HELP_ITEM("ls [-j] <device>:<path>", "List a directory, -j as JSON"),
+    HELP_ITEM("rm [-r] <device>:<path>", "Remove a file or an empty directory; -r: a"),
+    HELP_MORE("directory and everything in it"),
+    HELP_ITEM("mkdir <device>:<path>", "Make a directory, and its missing parents"),
+    HELP_ITEM("mv [-f] <from> <to>", "Move a file or a directory, either way. The source"),
+    HELP_MORE("goes only once its copy is verified, and whatever"),
+    HELP_MORE("changed in it meanwhile stays"),
+    HELP_ITEM("mv <device>:<path> <device>:<path>", "Rename on the device; an existing target is refused"),
+    HELP_ITEM("session [-t <sec>] <device>", "Many operations on one connection: see SESSION"),
+    HELP_ITEM("mcp [--root <dir>]", "Serve these operations to an AI agent: see MCP"),
+    HELP_HINT("<device>:<path> is on the device, and absolute. Any other path is local, C:\\dir too;"),
+    HELP_HINT("./a:b names a local file whose name holds a colon."),
+    HELP_HINT("Nothing is replaced without -f, on either side. Every file is checked against its"),
+    HELP_HINT("SHA-256 before it is put in place."),
+
+    HELP_HEAD("EXIT CODES AND OUTPUT"),
+    HELP_ITEM("0", "Done"),
+    HELP_ITEM("1", "A file operation was refused, by the device or by a"),
+    HELP_MORE("local file in the way"),
+    HELP_ITEM("255", "dg failed: arguments, sign-in, connection, device"),
+    HELP_ITEM("exec", "The command's own code; 128+N when signal N ended"),
+    HELP_MORE("it, 137 when -t did"),
+    HELP_HINT("stdout carries only the result - output, a file, a listing; dg's own words go to stderr."),
+
+    HELP_HEAD("SESSION - dg session [-t <sec>] <device>"),
+    HELP_TEXT("dg writes {\"ready\":true}, then reads one JSON request per line (>). It answers each with"),
+    HELP_TEXT("one JSON line (<), and then exactly as many bytes of stdout and of stderr as that says:"),
+    HELP_CODE("  > {\"argv\":[\"exec\",\"homelab\",\"uname -a\"]}", ""),
+    HELP_CODE("  < {\"exitCode\":0,\"stdout\":64,\"stderr\":0,\"truncated\":false}", ""),
+    HELP_TEXT("argv is an operation above that names the device as dg session was given it. \"stdin\""),
+    HELP_TEXT("(text, for exec and cp -) and \"max\" (bytes kept of each stream, 16M at most) may be"),
+    HELP_TEXT("added. It ends at end of input, after 10 minutes idle (-t: fewer seconds) or after 30"),
+    HELP_TEXT("minutes in all."),
+
+    HELP_HEAD("MCP - dg mcp [--root <dir>] [-c <file>] [-k <file>] [-a <url>] [-w <url>]"),
+    HELP_TEXT("Serves list_devices, exec, list_directory, read_file, write_file, upload, download,"),
+    HELP_TEXT("remove, make_directory, move and disconnect as MCP tools over stdio. Each call runs dg"),
+    HELP_TEXT("once, with these options; keep_open: true keeps the device's connection for its next"),
+    HELP_TEXT("calls. upload and download reach local files only inside --root, and are off without it."),
+    HELP_CODE("claude mcp add directgate -- dg mcp --root \"$PWD\"", "for Claude Code"),
+
+    HELP_HEAD("OPTIONS"),
+    HELP_ITEM("-d <device>", "The device, when no word after the options names it"),
+    HELP_ITEMD("-c <file>", "Config file", DIRECTGATE_HELP_FILES "client.json"),
+    HELP_ITEMD("-k <file>", "Client key", DIRECTGATE_HELP_FILES "auth" DIRECTGATE_HELP_SEP "key.json"),
+    HELP_ITEMD("-a <url>", "API", DIRECTGATE_API_URL),
+    HELP_ITEMD("-w <url>", "Relay", DIRECTGATE_SIGNALING_URL),
+    HELP_ITEM("-l <dir>", "Log directory"),
+    HELP_ITEM("-v <1-5>", "Log to stderr: 1 errors and warnings ... 5 all"),
+    HELP_ITEM("-i", "Write a config file, asking for each value"),
+    HELP_ITEM("-h, --help", "This help; dg help and dg <command> -h too"),
+
+    HELP_HEAD("SAVED NAMES"),
+    HELP_ITEM("-s -n <name> -d <id> [-f]", "Save a name for a device id; -f replaces one"),
+    HELP_ITEM("-n <name>", "Connect to the device saved under that name"),
+    HELP_ITEMD("-p <file>", "Saved names", DIRECTGATE_HELP_FILES "devices"),
+
+    HELP_HEAD("ENVIRONMENT"),
+    HELP_ITEM("DIRECTGATE_API_URL", "API, over the config's; -a goes over it"),
+    HELP_ITEM("DIRECTGATE_WEB_URL", "Where login sends the browser"),
+    HELP_ITEM("NO_COLOR", "No colors in this help"),
+
+    HELP_HEAD("EXAMPLES"),
+    HELP_CODE("dg login", "once, where there is a browser"),
+    HELP_CODE("dg homelab", "a terminal on homelab"),
+    HELP_CODE("dg exec homelab 'df -h /'", "run a command"),
+    HELP_CODE("echo hi | dg exec homelab 'cat > /tmp/x'", "piped stdin goes to the command"),
+    HELP_CODE("dg exec -t 30 -C /srv/app homelab -- make test", "in /srv/app, 30 s at most"),
+    HELP_CODE("dg cp homelab:/var/log/syslog .", "download into this directory"),
+    HELP_CODE("dg cp -r ./site homelab:/srv/", "upload a directory into /srv"),
+    HELP_CODE("dg mv homelab:/tmp/build ./build", "move it here, once it is verified"),
+    HELP_CODE("dg ls -j homelab:/etc", "a listing, as JSON"),
+    HELP_CODE("dg -g && dg -A -d homelab -S exec,files", "a key for scripts: commands and files")
+};
+
+#undef HELP_HEAD
+#undef HELP_ITEM
+#undef HELP_ITEMD
+#undef HELP_MORE
+#undef HELP_TEXT
+#undef HELP_HINT
+#undef HELP_CODE
+
+/* Colors for a person at a terminal, as long as NO_COLOR does not say otherwise; a pipe gets none */
+static xbool_t DirectGate_Help_UseColor(void)
 {
-    printf("Usage: %s [command] [options] [device]\n\n", pName);
-    printf("Run without arguments to pick a device from your account and connect.\n");
-    printf("A device may also be given by id, name or unique name prefix; case does not matter.\n\n");
-    printf("Commands are:\n");
-    printf("  login                # Sign in through the browser\n");
-    printf("  logout               # Forget the stored session\n");
-    printf("  devices, ls          # List the devices on your account\n");
-    printf("  whoami               # Show the signed in account\n\n");
+    const char *pTerm = getenv("TERM");
+    if (xstrused(getenv("NO_COLOR")) || (pTerm != NULL && !strcmp(pTerm, "dumb"))) return XFALSE;
+#ifdef _WIN32
+    return _isatty(_fileno(stdout)) ? XTRUE : XFALSE;
+#else
+    return isatty(STDOUT_FILENO) ? XTRUE : XFALSE;
+#endif
+}
 
-    printf("One operation and exit, as ssh and scp do - for scripts and AI agents:\n");
-    printf("  exec [-t <s>] [-C <dir>] <device> <command...>  # Run a command; dg exits with its code\n");
-    printf("  cp [-f] <device>:<path> <local|->               # Download (- writes it to stdout)\n");
-    printf("  cp [-f] <local|-> <device>:<path>               # Upload (- reads stdin; a path ending in / keeps the name)\n");
-    printf("  ls [-j] <device>:<path>                         # List a directory (plain ls lists the devices)\n");
-    printf("  rm [-r] <device>:<path>                         # Remove a file (-r: a directory and all in it)\n");
-    printf("  mkdir <device>:<path>                           # Create a directory\n");
-    printf("  mv <device>:<path> <path>                       # Move or rename; an existing target is refused\n");
-    printf("  session [-t <s>] <device>                       # Run many of these on one connection: requests on stdin\n");
-    printf("  mcp [-c <config>] [-k <key>] [--root <dir>]     # Serve all of these to an AI agent over MCP; upload and\n");
-    printf("                                                  # download only inside <dir>, off without it\n");
-    printf("  Remote paths are absolute. Nothing is replaced without -f. Authenticate with a\n");
-    printf("  client key (-g, then -A) so nothing asks for a password.\n\n");
+static void DirectGate_Help_Print(const directgate_help_line_t *pLine, xbool_t bColor)
+{
+    const char *pBold = bColor ? XSTR_FMT_BOLD : "";
+    const char *pDim = bColor ? XSTR_FMT_DIM : "";
+    const char *pReset = bColor ? XSTR_FMT_RESET : "";
+    int nUsed = DIRECTGATE_HELP_INDENT + (int)strlen(pLine->pText);
 
-    printf("Options are:\n");
-    printf("  -d <id|name>         # Device to connect to\n");
-    printf("  -a <url>             # API base URL\n");
-    printf("  -w <url>             # WebSocket signaling URL\n");
-    printf("  -c <path>            # Config JSON path\n");
-    printf("  -l <path>            # Log directory path\n");
-    printf("  -v <level>           # Verbose level (0-5)\n");
-    printf("  -p <path>            # Device list file path\n");
-    printf("  -n <name>            # Device name for the local device list\n");
-    printf("  -k <path>            # Client key file, tried before the password\n");
-    printf("  -t <seconds>         # exec: kill the command after this long; session: end it after this long idle\n");
-    printf("  -C <path>            # exec: remote directory to run in\n");
-    printf("  -o <bytes>           # exec: keep at most this much of each output stream (K, M, G); the rest is\n");
-    printf("                       #       dropped on the device, and the command still runs to its end\n");
-    printf("  -j                   # devices, ls: print JSON\n");
-    printf("  -r                   # rm: a directory with everything in it\n");
-    printf("  -A                   # Authorize the client key on a device and exit\n");
-    printf("  -S <scope>           # With -A: only exec, files, terminal, desktop (comma separated), or full\n");
-    printf("  -L <label>           # With -A: what the device lists the key as\n");
-    printf("  -B                   # Sign in without opening a browser\n");
-    printf("  -g                   # Generate a client key and exit\n");
-    printf("  -f                   # Force overwrite device in list; cp: replace the destination\n");
-    printf("  -s                   # Save device in the list file\n");
-    printf("  -i                   # Init config and exit\n");
-    printf("  -h                   # Version and usage\n\n");
+    switch (pLine->eKind)
+    {
+        case DIRECTGATE_HELP_HEAD:
+            printf("\n%s%s%s\n", pBold, pLine->pText, pReset);
+            break;
+        case DIRECTGATE_HELP_ITEM:
+            /* What does not fit before the column has what it does on the next line */
+            printf("%*s%s", DIRECTGATE_HELP_INDENT, "", pLine->pText);
+            if (nUsed + 2 > DIRECTGATE_HELP_COLUMN)
+            {
+                printf("\n");
+                nUsed = 0;
+            }
+
+            /* Defaults line up after what their items do */
+            if (!*pLine->pDefault) printf("%*s%s\n", DIRECTGATE_HELP_COLUMN - nUsed, "", pLine->pNote);
+            else printf("%*s%-*s%s%s%s\n", DIRECTGATE_HELP_COLUMN - nUsed, "", DIRECTGATE_HELP_NOTE, pLine->pNote, pDim,
+                pLine->pDefault, pReset);
+            break;
+        case DIRECTGATE_HELP_MORE:
+            printf("%*s%s\n", DIRECTGATE_HELP_COLUMN, "", pLine->pNote);
+            break;
+        case DIRECTGATE_HELP_TEXT:
+            printf("%*s%s\n", DIRECTGATE_HELP_INDENT, "", pLine->pText);
+            break;
+        case DIRECTGATE_HELP_HINT:
+            printf("%*s%s%s%s\n", DIRECTGATE_HELP_INDENT, "", pDim, pLine->pText, pReset);
+            break;
+        case DIRECTGATE_HELP_CODE:
+            printf("%*s%s", DIRECTGATE_HELP_INDENT, "", pLine->pText);
+            if (*pLine->pNote)
+            {
+                int nPad = nUsed + 2 > DIRECTGATE_HELP_COMMENT ? 2 : DIRECTGATE_HELP_COMMENT - nUsed;
+                printf("%*s%s# %s%s", nPad, "", pDim, pLine->pNote, pReset);
+            }
+
+            printf("\n");
+            break;
+    }
+}
+
+void DirectGate_DisplayUsage(void)
+{
+    xbool_t bColor = DirectGate_Help_UseColor();
+
+#ifdef _WIN32
+    /* A Windows console shows escapes only once it is asked to; it is put back as it was */
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD nMode = 0;
+    xbool_t bMode = (bColor && GetConsoleMode(hOut, &nMode)) ? XTRUE : XFALSE;
+    if (bColor && (!bMode || !SetConsoleMode(hOut, nMode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING)))
+        bColor = XFALSE;
+#endif
+
+    printf("%sdg%s v%s %s- the DirectGate client%s\n", bColor ? XSTR_FMT_BOLD : "", bColor ? XSTR_FMT_RESET : "",
+        DirectGate_GetVersionShort(), bColor ? XSTR_FMT_DIM : "", bColor ? XSTR_FMT_RESET : "");
+    printf("Terminals, commands and files on your devices - from a shell, a script or an AI agent.\n");
+
+    for (size_t i = 0; i < XARR_SIZE(g_helpLines); i++) DirectGate_Help_Print(&g_helpLines[i], bColor);
+    printf("\n");
+    fflush(stdout);
+
+#ifdef _WIN32
+    if (bMode) SetConsoleMode(hOut, nMode);
+#endif
+}
+
+/* "dg -h", "dg --help", "dg help" - and after a command, "dg cp -h", "dg mcp --help". After a device it is the
+   command's: "dg exec host -h" runs "-h" there. */
+xbool_t DirectGate_IsHelp(int argc, char *argv[])
+{
+    XCHECK_NL((argc > 1 && argv != NULL && argv[1] != NULL), XFALSE);
+    if (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help") || !strcmp(argv[1], "help")) return XTRUE;
+    if (argc < 3 || argv[2] == NULL || (strcmp(argv[2], "-h") && strcmp(argv[2], "--help"))) return XFALSE;
+
+    directgate_cmd_t eCommand;
+    return (DirectGate_ParseCommand(argv[1], &eCommand) || !strcmp(argv[1], "mcp")) ? XTRUE : XFALSE;
 }
 
 xbool_t DirectGate_ParseCommand(const char *pArg, directgate_cmd_t *pCommand)
@@ -404,10 +613,10 @@ static xbool_t DirectGate_ArgsInitConfig(int argc, char *argv[])
     return XFALSE;
 }
 
-/* XSTDOK: go on and connect. XSTDNON: the command finished its work here (-i, -s).
+/* XSTDOK: go on and connect. XSTDNON: the command finished its work here (-i, -s, -h).
    XSTDEXC: it failed, and the caller has to exit with an error. XSTDERR: the
-   arguments were wrong (or -h), so the usage is what to show. A failure used
-   to come back as XSTDNON, and a config that did not load exited 0. */
+   arguments were wrong, which the caller says. A failure used to come back as
+   XSTDNON, and a config that did not load exited 0. */
 XSTATUS DirectGate_ParseArgs(directgate_cfg_t *pCfg, int argc, char *argv[])
 {
     DirectGate_InitConfig(pCfg);
@@ -561,6 +770,8 @@ XSTATUS DirectGate_ParseArgs(directgate_cfg_t *pCfg, int argc, char *argv[])
 
                 break;
             case 'h':
+                DirectGate_DisplayUsage();
+                return XSTDNON;
             default:
                 return XSTDERR;
         }
