@@ -852,8 +852,8 @@ int DirectGate_CMD_Check(directgate_session_t *pSession, uint64_t nNowMs)
 
     xexec_t *pExec = &pCmd->exec;
 
-    /* Held by the transport, the limit, or both: read again once neither holds it, polled meanwhile only while the
-       transport does */
+    /* Held by the transport, the limit, or both: read again once neither holds it,
+       polled meanwhile only while the transport does */
     xbool_t bBacklogged = pCmd->bReadPaused ? DirectGate_CMD_IsBacklogged(pSession, DIRECTGATE_COMMAND_TX_LOW_WATER) : XFALSE;
     if (pCmd->bReadPaused) pCmd->bPaced = bBacklogged ? XFALSE : XTRUE;
 
@@ -864,7 +864,8 @@ int DirectGate_CMD_Check(directgate_session_t *pSession, uint64_t nNowMs)
         if (pCmd->pOutSession != NULL) XAPI_EnableEvent(pCmd->pOutSession, XPOLLIN);
         if (pCmd->pErrSession != NULL) XAPI_EnableEvent(pCmd->pErrSession, XPOLLIN);
 
-        /* The exit grace counts from when the output can be read again, not from an exit that came while paused */
+        /* The exit grace counts from when the output can be read again,
+           not from an exit that came while paused */
         if (pExec->bExited) pCmd->nExitMs = nNowMs;
     }
 
@@ -878,8 +879,8 @@ int DirectGate_CMD_Check(directgate_session_t *pSession, uint64_t nNowMs)
         }
         else if (nWait == XSTDERR)
         {
-            /* Collected by someone else, or no longer ours to wait for: reported as an unknown exit rather
-               than waited for forever */
+            /* Collected by someone else, or no longer ours to wait for:
+               reported as an unknown exit rather than waited for forever */
             xlogw("Command exit could not be collected: sid(%u), pid(%d), errno(%d)",
                 pSession->nSessionId, (int)pExec->nPid, errno);
 
@@ -897,8 +898,8 @@ int DirectGate_CMD_Check(directgate_session_t *pSession, uint64_t nNowMs)
         }
     }
 
-    /* The backoff counts from the pass that found nothing left to announce the exit. Nothing comes back - a stream or
-       the exit endpoint, once gone, stays gone - so it is set once. */
+    /* The backoff counts from the pass that found nothing left to announce the exit.
+       Nothing comes back - a stream or the exit endpoint, once gone, stays gone so it is set once. */
     if (!pCmd->nPollMs && DirectGate_CMD_NeedsPoll(pCmd)) pCmd->nPollMs = nNowMs;
 
     if (!pExec->bExited) return XAPI_CONTINUE;

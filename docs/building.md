@@ -2,69 +2,70 @@
 
 # Building from source
 
-If your platform is not covered by the [package repositories](../README.md#installation), or you want to audit and build the agent yourself, build it from source. The dependency set is small and the project builds on most Unix-like systems.
+If your platform is not covered by the [package repositories](../README.md#installation), or you want to audit and build the agent yourself, build it from source: install the dependencies, build, install.
 
 > **Windows:** see [Building for Windows](windows.md) - MinGW-w64 cross-compilation from Linux/macOS or a native MSYS2 build, plus service installation and Windows-specific notes.
 
-## Requirements
+## 1. Install the dependencies
 
-- Linux or macOS
-- A C/C++ toolchain (GCC or Clang)
-- CMake ≥ 3.21
-- OpenSSL development headers (`libssl-dev` / `openssl-devel`, or `brew install openssl`)
-- On Linux: X11 development headers for desktop streaming - `libx11-dev`, `libxrandr-dev`, `libxext-dev` (Debian/Ubuntu) or `libX11-devel`, `libXrandr-devel`, `libXext-devel` (Fedora/RHEL)
-- `git` (the build pulls two submodules)
+One command installs what every feature needs: terminal and files, X11 and Wayland desktop streaming, GPU and software H.264, and system audio.
 
-For H.264 desktop streaming on Linux the agent loads `libopenh264.so` at runtime (it is not a build dependency - only the vendored API headers are compiled in). Install the [Cisco OpenH264](https://github.com/cisco/openh264) binary through your distribution (`openh264` on Fedora via the `fedora-cisco-openh264` repository) or point `DIRECTGATE_OPENH264_LIB` at the library path. Without it, desktop sessions fall back to the raw RGBA pipeline.
+Not every machine needs all of it. Leave out the packages of a feature you don't use, and the agent builds and runs without that feature:
 
-Linux desktop sessions prefer the **GPU** encoder when one is usable (NVENC, VAAPI, QSV, AMF or V4L2 M2M), reached through libavcodec. If the `libavcodec`/`libavutil` development headers are present at configure time - `ffmpeg-devel` on Fedora, `libavcodec-dev libavutil-dev` on Debian/Ubuntu - CMake reports `GPU desktop encoding: enabled` and compiles the support in; the libraries themselves are dlopen'd at runtime and never linked, so they stay optional and add no package dependency. Building without those headers, or running on a host with no libavcodec, no GPU or no usable encoder, simply keeps the OpenH264 software path. Set `DIRECTGATE_HWENC=0` to force software encoding, or `DIRECTGATE_HWENC_ENCODER=h264_vaapi` to pin one.
+| Feature                 | Debian / Ubuntu                                                                                   | Fedora                                                                                  |
+|-------------------------|---------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------|
+| Wayland desktop         | `libpipewire-0.3-dev libdbus-1-dev pipewire xdg-desktop-portal libwayland-client0 libxkbcommon0` | `pipewire-devel dbus-devel pipewire xdg-desktop-portal libwayland-client libxkbcommon` |
+| X11 mouse and keyboard  | `libxtst6`                                                                                        | `libXtst`                                                                               |
+| GPU encoding            | `libavcodec-dev libavutil-dev libavfilter-dev`                                                    | the three `pkgconfig(...)` names                                                        |
+| Software H.264          | `libopenh264-dev`                                                                                 | `openh264`                                                                              |
+| System audio            | `libopus0 libpulse0`                                                                              | `opus pulseaudio-libs`                                                                  |
 
-`libavfilter`'s headers (`libavfilter-dev`, part of `ffmpeg-devel`) are looked for alongside and are equally optional: they add the GPU post-processor that the Wayland zero-copy path needs to convert an imported DMA-BUF into something the encoder takes, and CMake reports `Wayland zero-copy encoding: enabled` when they are there. Without them everything else builds and runs unchanged and the compositor is simply never asked to export its frames - see [Desktop streaming on Linux](linux.md#wayland-sessions). `DIRECTGATE_HWENC_ZEROCOPY=0` turns it off at run time.
+Keep the rest. The compiler, CMake, git, pkg-config, OpenSSL and the X11 headers are always needed, even on a Wayland-only machine; on their own they give a headless server the terminal and files.
 
-### Talking to more than one libavcodec
+**Debian 12+ / Ubuntu 22.04+**
 
-The struct layouts come from the build-time headers, so one compiled encoder only accepts a runtime libavcodec with the *same major soname* - a mismatch is treated like "not installed" and falls back to software, silently. A single build would therefore reach the GPU only on hosts running the same FFmpeg generation as the machine that built it.
-
-A binary meant to run on machines other than the one that built it can carry several instead. [`misc/ffmpeg-headers.sh`](../misc/ffmpeg-headers.sh) populates a directory with one FFmpeg public-header tree per major, and `DIRECTGATE_HWENC_HEADERS` points CMake at it:
-
-```
-<dir>/58/libavcodec/*.h   <dir>/58/libavutil/*.h   <dir>/58/libavfilter/*.h
-<dir>/59/...              <dir>/60/...   <dir>/61/...   <dir>/62/...
-```
-
-`desktop/hwenc.c` is then compiled once against each tree and `desktop/hwenc_abi.c` selects the variant matching whatever the host has, newest first. Nothing is linked or redistributed - the host's own FFmpeg is still what gets loaded, so VAAPI and QSV keep using the drivers that distribution configured, and the binary grows by a few tens of kilobytes per major.
-
-| libavcodec | libavutil | FFmpeg | Covers                               |
-|------------|-----------|--------|--------------------------------------|
-| 58         | 56        | 4.4    | Debian 11, Ubuntu 20.04 / 22.04, EL8 |
-| 59         | 57        | 5.1    | Debian 12, EL9                       |
-| 60         | 58        | 6.1    | Ubuntu 24.04                         |
-| 61         | 59        | 7.1    | Debian 13, current Fedora            |
-| 62         | 60        | 8.0    | rolling releases moving to FFmpeg 8  |
-
-```sh
-./misc/ffmpeg-headers.sh /tmp/ffmpeg-headers
-cmake -B build -DDIRECTGATE_HWENC_HEADERS=/tmp/ffmpeg-headers
+```bash
+sudo apt install build-essential cmake git pkg-config libssl-dev \
+    libx11-dev libxext-dev libxrandr-dev libxtst6 \
+    libavcodec-dev libavutil-dev libavfilter-dev libopenh264-dev \
+    libpipewire-0.3-dev libdbus-1-dev pipewire xdg-desktop-portal \
+    libwayland-client0 libxkbcommon0 libopus0 libpulse0
 ```
 
-The trees are ordinary `libavcodec/`, `libavutil/` and `libavfilter/` directories from an FFmpeg release tarball, plus a `libavutil/avconfig.h` (two macros, which FFmpeg's `configure` normally generates) - so a distribution's own `-dev` package works just as well if you symlink it in. CMake takes whatever majors it finds, so adding one as distributions move on means another release line in that script plus the matching pair of `#if` blocks in `hwenc_abi.c`.
+On Ubuntu, OpenH264 is in the `universe` component, which desktop installs have on by default.
 
-A plain `cmake -B build` passes no header trees and keeps the single-variant behaviour, compiled against whatever FFmpeg is installed - which is what you want on a machine that only has to run its own build.
+**Fedora**
 
-Two switches guard this for release builds, and the `hwenc-abi` CI job exercises both on every push. `-DDIRECTGATE_REQUIRE_HWENC=ON` fails at configure time when no FFmpeg headers are found at all, instead of quietly producing a permanently software-only binary - the decision is baked in at compile time and no user can repair it afterwards. And the `hwenc_abi_smoke` test loads the build machine's own libavcodec through the dispatcher, so a variant that compiles but cannot be selected fails too; on a machine with a usable GPU it goes on to build the whole Wayland zero-copy chain - libavfilter, the post-processor graph and an encoder opened on its frame pool - which is the part with the most that can differ between hosts.
+```bash
+sudo dnf install gcc gcc-c++ cmake git pkgconf-pkg-config openssl-devel \
+    libX11-devel libXext-devel libXrandr-devel libXtst \
+    'pkgconfig(libavcodec)' 'pkgconfig(libavutil)' 'pkgconfig(libavfilter)' openh264 \
+    pipewire-devel dbus-devel pipewire xdg-desktop-portal \
+    libwayland-client libxkbcommon opus pulseaudio-libs
+```
 
-On macOS and Windows desktop streaming uses only OS components (ScreenCaptureKit + VideoToolbox, and DXGI Desktop Duplication + Media Foundation respectively) - nothing extra to install; see [Building for Windows](windows.md#desktop-streaming) for the Windows specifics.
+The `pkgconfig(...)` names let dnf take Fedora's own FFmpeg headers, or RPM Fusion's if you already use its `ffmpeg`. `openh264` comes from the `fedora-cisco-openh264` repository, which Fedora enables by default. On RHEL, Rocky and AlmaLinux, enable EPEL and RPM Fusion first: FFmpeg is not in their base repositories.
 
-Desktop **system-audio** streaming encodes with `libopus`. On Linux and macOS it is loaded at runtime (`DIRECTGATE_OPUS_LIB` overrides the search; `libopus.so`/`libopus.dylib`) and is optional - a missing library just reports audio `unavailable`. On Windows there is no package manager, so libopus is **linked statically** into the exe (see [Building for Windows](windows.md#opus-for-windows-one-time)) and is always present. Capture uses the OS output loopback: `libpulse` for the PulseAudio / PipeWire default-sink monitor on Linux (`DIRECTGATE_AUDIO_SOURCE` overrides the source), WASAPI on Windows, and ScreenCaptureKit on macOS (13+, sharing the screen-recording permission the video path already needs) - nothing extra to install for the Windows or macOS capture side. When the capture source is missing the session still streams video and audio just reports `unavailable`. On a headless Linux host install your distribution's `libopus` and `pulseaudio-libs` / `libpulse` packages to enable it.
+**macOS**
 
-[libxutils](https://github.com/kala13x/libxutils) and [libdatachannel](https://github.com/paullouisageneau/libdatachannel) are included as git submodules and built automatically - there is no separate system-wide WebRTC dependency to install. libdatachannel is linked **statically**, so the resulting binaries are self-contained.
+```bash
+xcode-select --install
+brew install cmake openssl opus
+```
 
-## Build
+**Other systems.** Install your distribution's packages for:
+
+- **Building:** a C/C++ compiler, CMake 3.21 or newer, git, pkg-config, and the development headers of OpenSSL, X11 (with Xext and Xrandr), FFmpeg (libavcodec, libavutil, libavfilter), PipeWire 0.3 and D-Bus.
+- **Running:** libXtst (mouse and keyboard on X11), OpenH264 (software H.264), libopus and libpulse (system audio). On Wayland, also the PipeWire daemon, xdg-desktop-portal with your desktop's portal backend, libwayland-client and libxkbcommon.
+
+**GPU encoding** also needs your GPU's video driver: VA-API on Intel and AMD (`intel-media-va-driver` or `mesa-va-drivers` on Debian and Ubuntu; `libva-intel-media-driver` on Fedora, and for AMD RPM Fusion's `mesa-va-drivers-freeworld`), or the proprietary driver on NVIDIA. Without one, the agent encodes on the CPU with OpenH264.
+
+## 2. Build
 
 ```bash
 # Clone with submodules (or run the submodule command after a plain clone)
 git clone --recurse-submodules https://github.com/directgate/directgate.git
-cd directgate-agent
+cd directgate
 git submodule update --init --recursive   # only needed if you cloned without --recurse-submodules
 
 # Configure and build
@@ -79,7 +80,17 @@ This produces:
 | Agent  | `build/directgate` | PTY agent                        |
 | Client | `build/dg`         | CLI terminal client              |
 
-## Install from source
+With every dependency in place, the `cmake -B build` output includes:
+
+```
+-- GPU desktop encoding: enabled (...)
+-- Wayland zero-copy encoding: enabled (...)
+-- Wayland desktop streaming: enabled (...)
+```
+
+A `disabled` line names what is missing.
+
+## 3. Install
 
 ```bash
 sudo make -C build install
@@ -125,6 +136,52 @@ cmake -B build -DDIRECTGATE_INSTALL_BINDIR=/opt/homebrew/bin -DDIRECTGATE_LAUNCH
 
 > On macOS, installing via [Homebrew](../README.md#installation) is the recommended path - the formula sets up the same launchd service automatically (`brew services start directgate`).
 
+## What each dependency does
+
+For H.264 desktop streaming on Linux the agent loads `libopenh264.so` at runtime (it is not a build dependency - only the vendored API headers are compiled in). Install the [Cisco OpenH264](https://github.com/cisco/openh264) binary through your distribution (`openh264` on Fedora via the `fedora-cisco-openh264` repository) or point `DIRECTGATE_OPENH264_LIB` at the library path. Without it, desktop sessions fall back to the raw RGBA pipeline.
+
+Linux desktop sessions prefer the **GPU** encoder when one is usable (NVENC, VAAPI, QSV, AMF or V4L2 M2M), reached through libavcodec. If the `libavcodec`/`libavutil` development headers are present at configure time - `ffmpeg-devel` on Fedora, `libavcodec-dev libavutil-dev` on Debian/Ubuntu - CMake reports `GPU desktop encoding: enabled` and compiles the support in; the libraries themselves are dlopen'd at runtime and never linked, so they stay optional and add no package dependency. Building without those headers, or running on a host with no libavcodec, no GPU or no usable encoder, simply keeps the OpenH264 software path. Set `DIRECTGATE_HWENC=0` to force software encoding, or `DIRECTGATE_HWENC_ENCODER=h264_vaapi` to pin one.
+
+`libavfilter`'s headers (`libavfilter-dev`, part of `ffmpeg-devel`) are looked for alongside and are equally optional: they add the GPU post-processor that the Wayland zero-copy path needs to convert an imported DMA-BUF into something the encoder takes, and CMake reports `Wayland zero-copy encoding: enabled` when they are there. Without them everything else builds and runs unchanged and the compositor is simply never asked to export its frames - see [Desktop streaming on Linux](linux.md#wayland-sessions). `DIRECTGATE_HWENC_ZEROCOPY=0` turns it off at run time.
+
+### Talking to more than one libavcodec
+
+The struct layouts come from the build-time headers, so one compiled encoder only accepts a runtime libavcodec with the *same major soname* - a mismatch is treated like "not installed" and falls back to software, silently. A single build would therefore reach the GPU only on hosts running the same FFmpeg generation as the machine that built it.
+
+A binary meant to run on machines other than the one that built it can carry several instead. [`misc/ffmpeg-headers.sh`](../misc/ffmpeg-headers.sh) populates a directory with one FFmpeg public-header tree per major, and `DIRECTGATE_HWENC_HEADERS` points CMake at it:
+
+```
+<dir>/58/libavcodec/*.h   <dir>/58/libavutil/*.h   <dir>/58/libavfilter/*.h
+<dir>/59/...              <dir>/60/...   <dir>/61/...   <dir>/62/...
+```
+
+`desktop/hwenc.c` is then compiled once against each tree and `desktop/hwenc_abi.c` selects the variant matching whatever the host has, newest first. Nothing is linked or redistributed - the host's own FFmpeg is still what gets loaded, so VAAPI and QSV keep using the drivers that distribution configured, and the binary grows by a few tens of kilobytes per major.
+
+| libavcodec | libavutil | FFmpeg | Covers                               |
+|------------|-----------|--------|--------------------------------------|
+| 58         | 56        | 4.4    | Debian 11, Ubuntu 20.04 / 22.04, EL8 |
+| 59         | 57        | 5.1    | Debian 12, EL9                       |
+| 60         | 58        | 6.1    | Ubuntu 24.04                         |
+| 61         | 59        | 7.1    | Debian 13, current Fedora            |
+| 62         | 60        | 8.0    | rolling releases moving to FFmpeg 8  |
+
+```sh
+./misc/ffmpeg-headers.sh /tmp/ffmpeg-headers
+cmake -B build -DDIRECTGATE_HWENC_HEADERS=/tmp/ffmpeg-headers
+```
+
+The trees are ordinary `libavcodec/`, `libavutil/` and `libavfilter/` directories from an FFmpeg release tarball, plus a `libavutil/avconfig.h` (two macros, which FFmpeg's `configure` normally generates) - so a distribution's own `-dev` package works just as well if you symlink it in. CMake takes whatever majors it finds, so adding one as distributions move on means another release line in that script plus the matching pair of `#if` blocks in `hwenc_abi.c`.
+
+A plain `cmake -B build` passes no header trees and keeps the single-variant behaviour, compiled against whatever FFmpeg is installed - which is what you want on a machine that only has to run its own build.
+
+Two switches guard this for release builds, and the `hwenc-abi` CI job exercises both on every push. `-DDIRECTGATE_REQUIRE_HWENC=ON` fails at configure time when no FFmpeg headers are found at all, instead of quietly producing a permanently software-only binary - the decision is baked in at compile time and no user can repair it afterwards. And the `hwenc_abi_smoke` test loads the build machine's own libavcodec through the dispatcher, so a variant that compiles but cannot be selected fails too; on a machine with a usable GPU it goes on to build the whole Wayland zero-copy chain - libavfilter, the post-processor graph and an encoder opened on its frame pool - which is the part with the most that can differ between hosts.
+
+On macOS and Windows desktop streaming uses only OS components (ScreenCaptureKit + VideoToolbox, and DXGI Desktop Duplication + Media Foundation respectively) - nothing extra to install; see [Building for Windows](windows.md#desktop-streaming) for the Windows specifics.
+
+Desktop **system-audio** streaming encodes with `libopus`. On Linux and macOS it is loaded at runtime (`DIRECTGATE_OPUS_LIB` overrides the search; `libopus.so`/`libopus.dylib`) and is optional - a missing library just reports audio `unavailable`. On Windows there is no package manager, so libopus is **linked statically** into the exe (see [Building for Windows](windows.md#opus-for-windows-one-time)) and is always present. Capture uses the OS output loopback: `libpulse` for the PulseAudio / PipeWire default-sink monitor on Linux (`DIRECTGATE_AUDIO_SOURCE` overrides the source), WASAPI on Windows, and ScreenCaptureKit on macOS (13+, sharing the screen-recording permission the video path already needs) - nothing extra to install for the Windows or macOS capture side. When the capture source is missing the session still streams video and audio just reports `unavailable`. On a headless Linux host install your distribution's `libopus` and `pulseaudio-libs` / `libpulse` packages to enable it.
+
+[libxutils](https://github.com/kala13x/libxutils) and [libdatachannel](https://github.com/paullouisageneau/libdatachannel) are included as git submodules and built automatically - there is no separate system-wide WebRTC dependency to install. libdatachannel is linked **statically**, so the resulting binaries are self-contained.
+
 ## Tests
 
 A set of smoke tests can be built and run with CTest:
@@ -166,7 +223,7 @@ The tests labeled `e2e` run the real `directgate` and `dg` binaries against an e
 
 `hwenc_smoke` drives whatever GPU encoders the machine has, and is labeled `gpu`. Valgrind cannot follow memory a GPU driver fills through its ioctls and reports reads inside the closed NVIDIA and Intel libraries as uninitialised, so the valgrind lane leaves `gpu` tests out; they run in the other lanes. Under the sanitizers the test keeps memory-error checking but not the leak report: NVIDIA's CUDA and VAAPI stack keeps frames and state for the life of the process from code without symbols. Run it with `LIBVA_DRIVER_NAME=iHD DIRECTGATE_HWENC_ENCODER=h264_vaapi` to see the agent's own encoder path leak-free on an Intel GPU.
 
-`webrtc_peer_smoke` creates two local peers and is labeled `external-webrtc`. It remains part of the default suite. At the pinned dependency revisions it exposes sanitizer defects in the unmodified `libdatachannel` dependency tree; see [the C audit](c-audit-2026-09-09.md). To report the other tests separately, use `ctest --test-dir build-sanitizers -LE external-webrtc --output-on-failure`. An excluded peer test is not evidence that the full transport is sanitizer clean.
+`webrtc_peer_smoke` creates two local peers and is labeled `external-webrtc`. It remains part of the default suite. At the pinned dependency revisions it exposes sanitizer defects in the unmodified `libdatachannel` dependency tree. To report the other tests separately, use `ctest --test-dir build-sanitizers -LE external-webrtc --output-on-failure`. An excluded peer test is not evidence that the full transport is sanitizer clean.
 
 For coverage-guided fuzzing of the JSON, protocol, WebSocket, RTCP and SDP parsers and of the replay counter check every decrypted message passes (`DirectGate_Proto_CheckCC`, whose in-place read of a flat header is checked against the parsed one), with log messages formatted and dropped so that a log argument pointing at freed memory is caught as well:
 
@@ -207,22 +264,3 @@ against an in-process HTTPS API that holds its answer.
 
 Where the D-Bus development headers are installed, add `wayland_portal_smoke` to both lists: it cancels a portal wait from a second thread.
 
-## Repository layout
-
-```
-directgate-agent/
-├── src/
-│   ├── common/          # Shared code (protocol, auth, e2e, hkdf, srp, webrtc, transfer)
-│   ├── agent/           # Agent source (config, enroll, files, search, session, term, directgate)
-│   └── client/          # CLI client source code
-├── tests/               # Smoke tests + run-smoke.sh
-├── docs/                # Detailed documentation
-├── misc/                # Screenshots and helper snippets
-├── libxutils/           # libxutils submodule (utility library)
-├── libdatachannel/      # libdatachannel submodule (WebRTC)
-├── build/               # Build output (created by CMake; git-ignored)
-├── cmake/               # CMake helper scripts
-├── CMakeLists.txt       # Single cross-platform build
-├── LICENSE              # GNU GPL v3
-└── README.md            # Project overview
-```
