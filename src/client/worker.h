@@ -72,6 +72,10 @@ extern "C" {
 #define DIRECTGATE_WORKER_HELLO_MS      5000U
 #define DIRECTGATE_WORKER_PEERS_MAX     16U
 
+/* Names a worker answers to beside its device's id and whole name. One more is
+   not remembered: the API is asked for it each time, as it was the first. */
+#define DIRECTGATE_WORKER_NAMES_MAX     8U
+
 /* Out of descriptors, whoever is at the door is looked at again after this long: it stays there, and the socket
    readable, so looking at once would never end */
 #define DIRECTGATE_WORKER_ACCEPT_MS     250U
@@ -99,14 +103,15 @@ XSTATUS DirectGate_Worker_AddFrame(xbyte_buffer_t *pBuffer, directgate_worker_ki
 XSTATUS DirectGate_Worker_NextFrame(directgate_worker_frame_t *pFrame, const uint8_t *pData, size_t nLength, size_t nMax);
 
 /* What a worker's connection is for. All of it goes into its socket's name, so an operation only ever finds the
-   connection it would have made itself: the same account, the same device as typed, the same key - a key let in for
-   files never rides the connection of another that opens everything, nor one the password opened when the device did
-   not know that other key. */
+   connection it would have made itself: the same account, the same device, the same key - a key let in for files
+   never rides the connection of another that opens everything, nor one the password opened when the device did not
+   know that other key. The socket is named by the device's id. Any other name an operation was given leads there by a
+   link, made by the worker once the API has said whose name it is, and gone when the worker is. */
 typedef struct directgate_worker_id_ {
     const char *pApiUrl;
     const char *pRelayUrl;
     const char *pAccount;
-    const char *pDevice;
+    const char *pDevice;                    /* Its id, or a name for it as typed */
     const char *pKey;                       /* The client key's public half; NULL when there is none */
     xbool_t bPassword;                      /* Signed in with the password: the device did not take the key, if any */
 } directgate_worker_id_t;
@@ -119,20 +124,30 @@ XSTATUS DirectGate_Worker_GetBase(char *pBase, size_t nSize, const directgate_wo
 /* The socket in one of those slots: "<base>-<slot>.sock" */
 XSTATUS DirectGate_Worker_GetPath(char *pPath, size_t nSize, const char *pBase, uint32_t nSlot);
 
+/* What a device is called on the command line, and what DirectGate_Worker_GetBase makes of that */
+typedef struct directgate_worker_name_ {
+    char sName[XSTR_TINY];
+    char sBase[DIRECTGATE_WORKER_PATH_MAX];
+} directgate_worker_name_t;
+
 typedef enum directgate_worker_attach_ {
     DIRECTGATE_WORKER_NONE = 0,             /* There is no worker for it */
     DIRECTGATE_WORKER_BUSY,                 /* There are some, and they are taken */
     DIRECTGATE_WORKER_ATTACHED              /* One is this operation's, on pFd */
 } directgate_worker_attach_t;
 
-directgate_worker_attach_t DirectGate_Worker_Attach(const char *pBase, XSOCKET *pFd, uint32_t *pSessionId);
+/* pName, unless it is NULL, is what the device was looked up by just now: the worker
+   answers to it from then on, so that the next operation does not have to look it up */
+directgate_worker_attach_t DirectGate_Worker_Attach(const char *pBase, const directgate_worker_name_t *pName,
+                                                    XSOCKET *pFd, uint32_t *pSessionId);
 
 /* Sees to it that there is room for one more worker among nCount, for all devices together: when there is none, the one
    that has waited longest for an operation ends. XSTDNON when every one of them is at work. */
 XSTATUS DirectGate_Worker_MakeRoom(uint32_t nCount);
 
-/* Ends what is kept for a device - by its id, its whole name, or as it was typed - or everything with NULL. A connection
-   with an operation on it ends when the operation does. Says what it did on stdout, unless bQuiet. How many it ended. */
+/* Ends what is kept for a device - by its id, its whole name, or any name an operation found it by - or everything with
+   NULL. A connection with an operation on it ends when the operation does. Says what it did on stdout, unless bQuiet.
+   How many it ended. */
 int DirectGate_Worker_Disconnect(const char *pDevice, xbool_t bQuiet);
 
 /* Names on stdout the devices that have a worker, when there are any, and how to end them all */
@@ -144,7 +159,7 @@ typedef struct directgate_worker_setup_ {
     uint32_t nMagic;
     uint32_t nSize;
     char sBase[DIRECTGATE_WORKER_PATH_MAX];
-    char sDeviceQuery[XSTR_MID];
+    directgate_worker_name_t name;          /* The device as it was typed */
     char sDeviceId[XSTR_MID];
     char sDeviceName[XSTR_MID];
     char sRelayUrl[XPATH_MAX];
@@ -200,9 +215,11 @@ typedef struct directgate_worker_ {
 
     char sBase[DIRECTGATE_WORKER_PATH_MAX]; /* What its socket is called, but for the slot */
     char sPath[DIRECTGATE_WORKER_PATH_MAX]; /* Its socket, once it listens */
-    char sDeviceQuery[XSTR_MID];
+    uint32_t nSlot;
     char sDeviceId[XSTR_MID];
     char sDeviceName[XSTR_MID];
+    directgate_worker_name_t names[DIRECTGATE_WORKER_NAMES_MAX]; /* What else it answers to, by links to its socket */
+    uint32_t nNames;
     uint32_t nSessionId;
     uint32_t nCount;                        /* How many there may be, this one included */
     uint64_t nIdleLimitMs;
@@ -260,8 +277,8 @@ xbool_t DirectGate_Worker_Service(directgate_worker_t *pWorker);
 /* How long the event loop may sleep */
 int DirectGate_Worker_GetWaitMs(const directgate_worker_t *pWorker);
 
-/* Gives the socket's name up; the event loop closes the socket itself. DirectGate_Worker_Destroy does the rest, for a
-   worker that never got as far as an event loop. */
+/* Gives the socket's name up, and the links to it; the event loop closes the socket itself.
+   DirectGate_Worker_Destroy does the rest, for a worker that never got as far as an event loop. */
 void DirectGate_Worker_Retire(directgate_worker_t *pWorker);
 void DirectGate_Worker_Destroy(directgate_worker_t *pWorker);
 

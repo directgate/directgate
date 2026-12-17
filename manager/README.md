@@ -62,7 +62,7 @@ manager/
 ## Prerequisites
 
 - **Node.js 20.19+** and **npm** (required by Vite 7)
-- **Rust toolchain** (`cargo`, install via <https://rustup.rs>)
+- **Rust 1.92+** (`cargo`, required by Tauri 2.13; install via <https://rustup.rs>)
 - Platform Tauri dependencies:
   - **Linux:** WebKitGTK 4.1 + GTK 3 dev packages and `pkg-config`
     (`apt install libwebkit2gtk-4.1-dev libgtk-3-dev pkg-config build-essential`).

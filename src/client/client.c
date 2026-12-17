@@ -2691,13 +2691,10 @@ static const directgate_device_t* DirectGate_Client_ResolveDevice(directgate_cfg
     return pDevice;
 }
 
-/*
- * Everything that has to happen before the relay socket is opened: sign in,
- * choose a device and collect its password. Returns XSTDNON when the command
- * was a standalone one (login / logout / devices / whoami) that is already
- * finished, XSTDERR on failure and XSTDOK when the client should connect.
- */
-static XSTATUS DirectGate_Client_Prepare(directgate_ctx_t *pCli, directgate_cfg_t *pCfg, directgate_account_t *pAccount)
+/* The first half of DirectGate_Client_Prepare: signs in and
+   chooses the device, with nothing yet to sign in to it with */
+static XSTATUS DirectGate_Client_PrepareDevice(directgate_ctx_t *pCli, directgate_cfg_t *pCfg,
+                                               directgate_account_t *pAccount, directgate_device_t *pChosen)
 {
     directgate_login_ctx_t login;
     DirectGate_Client_LoginContext(&login, pCfg);
@@ -2790,6 +2787,13 @@ static XSTATUS DirectGate_Client_Prepare(directgate_ctx_t *pCli, directgate_cfg_
     const directgate_device_t *pDevice = DirectGate_Client_ResolveDevice(pCfg, &devices, pCfg->bAddKey ? "authorize this key on" : "connect to");
     if (pDevice == NULL) return XSTDERR;
 
+    *pChosen = *pDevice;
+    return XSTDOK;
+}
+
+/* The second half: the client key, or the password */
+static XSTATUS DirectGate_Client_PrepareSecret(directgate_ctx_t *pCli, directgate_cfg_t *pCfg, const directgate_device_t *pDevice)
+{
     /*
         A key file holds a single identity, so in -a mode the key being added
         is the one that would authenticate - and it is not authorized yet.
@@ -2824,6 +2828,19 @@ static XSTATUS DirectGate_Client_Prepare(directgate_ctx_t *pCli, directgate_cfg_
     }
 
     return XSTDOK;
+}
+
+/*
+ * Everything that has to happen before the relay socket is opened: sign in,
+ * choose a device and collect its password. Returns XSTDNON when the command
+ * was a standalone one (login / logout / devices / whoami) that is already
+ * finished, XSTDERR on failure and XSTDOK when the client should connect.
+ */
+static XSTATUS DirectGate_Client_Prepare(directgate_ctx_t *pCli, directgate_cfg_t *pCfg, directgate_account_t *pAccount)
+{
+    directgate_device_t device;
+    XSTATUS nStatus = DirectGate_Client_PrepareDevice(pCli, pCfg, pAccount, &device);
+    return nStatus == XSTDOK ? DirectGate_Client_PrepareSecret(pCli, pCfg, &device) : nStatus;
 }
 
 static XSTATUS DirectGate_Client_OpenStdin(directgate_ctx_t *pCli, xapi_t *pApi)
@@ -3201,8 +3218,10 @@ typedef struct directgate_client_id_ {
     xbool_t bToken;                             /* The config's own API token is the account */
 } directgate_client_id_t;
 
-/* What the sockets of the workers signed in to this device with the key are called, or with the password in its place */
-static XSTATUS DirectGate_Client_GetWorkerBase(const directgate_client_id_t *pId, xbool_t bPassword, char *pBase, size_t nSize)
+/* What the sockets of the workers signed in to this device with the key are called,
+   or with the password in its place. The device is given by its id, or as it was typed. */
+static XSTATUS DirectGate_Client_GetWorkerBase(const directgate_client_id_t *pId, const char *pDevice,
+                                               xbool_t bPassword, char *pBase, size_t nSize)
 {
     const directgate_cfg_t *pCfg = pId->pCfg;
     char sAccount[XSTR_MID + XSTR_MICRO] = "";
@@ -3211,39 +3230,63 @@ static XSTATUS DirectGate_Client_GetWorkerBase(const directgate_client_id_t *pId
     else if (xstrused(pId->pAccount->sUserId)) xstrncpyf(sAccount, sizeof(sAccount), "user:%s", pId->pAccount->sUserId);
     else if (xstrused(pId->pAccount->sEmail)) xstrncpyf(sAccount, sizeof(sAccount), "email:%s", pId->pAccount->sEmail);
 
-    const directgate_worker_id_t worker = { pCfg->sApiUrl, pId->sRelayUrl, sAccount, pCfg->sDeviceQuery, pId->sKey, bPassword };
+    const directgate_worker_id_t worker = { pCfg->sApiUrl, pId->sRelayUrl, sAccount, pDevice, pId->sKey, bPassword };
     XSTATUS nStatus = DirectGate_Worker_GetBase(pBase, nSize, &worker);
     OPENSSL_cleanse(sAccount, sizeof(sAccount));
     return nStatus;
 }
 
-/* Looks for a worker whose connection this operation may use, the way it would sign in itself:
-   with the key, when there is one, and then with the password - unless -k ruled that out */
-static directgate_worker_attach_t DirectGate_Client_AttachWorker(directgate_client_id_t *pId, XSOCKET *pFd, uint32_t *pSessionId)
+/* What the device was typed as, and the name its worker's sockets have for that */
+static XSTATUS DirectGate_Client_GetWorkerName(const directgate_client_id_t *pId, xbool_t bPassword,
+                                               directgate_worker_name_t *pName)
+{
+    xstrncpy(pName->sName, sizeof(pName->sName), pId->pCfg->sDeviceQuery);
+    return DirectGate_Client_GetWorkerBase(pId, pId->pCfg->sDeviceQuery, bPassword, pName->sBase, sizeof(pName->sBase));
+}
+
+/* The client key's public half, when there is a key: it goes into the name of a worker's socket */
+static void DirectGate_Client_LoadWorkerKey(directgate_client_id_t *pId)
 {
     const directgate_cfg_t *pCfg = pId->pCfg;
-    directgate_worker_attach_t eAttach = DIRECTGATE_WORKER_NONE;
-    char sBase[DIRECTGATE_WORKER_PATH_MAX];
     directgate_client_key_t key;
 
-    if (xstrused(pCfg->sKeyPath) && XPath_Exists(pCfg->sKeyPath) && DirectGate_KeyAuth_KeyLoad(&key, pCfg->sKeyPath))
-    {
-        if (!DirectGate_KeyAuth_Base64Encode(key.clientPub, sizeof(key.clientPub), pId->sKey, sizeof(pId->sKey)))
-            pId->sKey[0] = XSTR_NUL;
+    if (!xstrused(pCfg->sKeyPath) || !XPath_Exists(pCfg->sKeyPath) || !DirectGate_KeyAuth_KeyLoad(&key, pCfg->sKeyPath)) return;
+    if (!DirectGate_KeyAuth_Base64Encode(key.clientPub, sizeof(key.clientPub), pId->sKey, sizeof(pId->sKey))) pId->sKey[0] = XSTR_NUL;
 
-        DirectGate_KeyAuth_KeyCleanse(&key);
-        if (xstrused(pId->sKey) && DirectGate_Client_GetWorkerBase(pId, XFALSE, sBase, sizeof(sBase)) == XSTDOK)
-            eAttach = DirectGate_Worker_Attach(sBase, pFd, pSessionId);
-    }
+    DirectGate_KeyAuth_KeyCleanse(&key);
+}
 
-    if (eAttach != DIRECTGATE_WORKER_NONE || pCfg->bKeyRequired) return eAttach;
-    if (DirectGate_Client_GetWorkerBase(pId, XTRUE, sBase, sizeof(sBase)) != XSTDOK) return DIRECTGATE_WORKER_NONE;
-    return DirectGate_Worker_Attach(sBase, pFd, pSessionId);
+/* Before the API is asked, the device is what was typed. With bChosen it is the one
+   PrepareDevice chose, and its worker learns that it goes by what was typed too. */
+static directgate_worker_attach_t DirectGate_Client_AttachWorkerAs(const directgate_client_id_t *pId, xbool_t bChosen,
+                                                                   xbool_t bPassword, XSOCKET *pFd, uint32_t *pSessionId)
+{
+    const char *pDevice = bChosen ? pId->pCfg->sDeviceId : pId->pCfg->sDeviceQuery;
+    char sBase[DIRECTGATE_WORKER_PATH_MAX];
+    directgate_worker_name_t name;
+
+    if (DirectGate_Client_GetWorkerBase(pId, pDevice, bPassword, sBase, sizeof(sBase)) != XSTDOK) return DIRECTGATE_WORKER_NONE;
+    if (!bChosen) return DirectGate_Worker_Attach(sBase, NULL, pFd, pSessionId);
+
+    if (DirectGate_Client_GetWorkerName(pId, bPassword, &name) != XSTDOK) return DIRECTGATE_WORKER_NONE;
+    return DirectGate_Worker_Attach(sBase, &name, pFd, pSessionId);
+}
+
+/* Looks for a worker whose connection this operation may use, the way it would sign in itself:
+   with the key, when there is one, and then with the password - unless -k ruled that out */
+static directgate_worker_attach_t DirectGate_Client_AttachWorker(const directgate_client_id_t *pId, xbool_t bChosen,
+                                                                 XSOCKET *pFd, uint32_t *pSessionId)
+{
+    directgate_worker_attach_t eAttach = DIRECTGATE_WORKER_NONE;
+    if (xstrused(pId->sKey)) eAttach = DirectGate_Client_AttachWorkerAs(pId, bChosen, XFALSE, pFd, pSessionId);
+    if (eAttach != DIRECTGATE_WORKER_NONE || pId->pCfg->bKeyRequired) return eAttach;
+    return DirectGate_Client_AttachWorkerAs(pId, bChosen, XTRUE, pFd, pSessionId);
 }
 
 /* Starts a worker for the device Prepare chose, with what it collected to sign in there */
 static directgate_worker_verdict_t DirectGate_Client_StartWorker(const directgate_ctx_t *pCli, const directgate_cfg_t *pCfg,
-                                                                 const char *pBase, char *pReason, size_t nReason)
+                                                                 const char *pBase, const directgate_worker_name_t *pName,
+                                                                 char *pReason, size_t nReason)
 {
     char sSelf[XPATH_MAX];
     if (!DirectGate_GetSelfPath(sSelf, sizeof(sSelf), NULL))
@@ -3255,7 +3298,7 @@ static directgate_worker_verdict_t DirectGate_Client_StartWorker(const directgat
     directgate_worker_setup_t setup;
     DirectGate_Worker_InitSetup(&setup);
     xstrncpy(setup.sBase, sizeof(setup.sBase), pBase);
-    xstrncpy(setup.sDeviceQuery, sizeof(setup.sDeviceQuery), pCfg->sDeviceQuery);
+    setup.name = *pName;
     xstrncpy(setup.sDeviceId, sizeof(setup.sDeviceId), pCfg->sDeviceId);
     xstrncpy(setup.sDeviceName, sizeof(setup.sDeviceName), pCfg->sDeviceName);
     xstrncpy(setup.sRelayUrl, sizeof(setup.sRelayUrl), pCfg->sSignalingUrl);
@@ -3288,28 +3331,44 @@ static XSTATUS DirectGate_Client_RunOnWorker(directgate_ctx_t *pCli, directgate_
     directgate_client_id_t id = { .pCfg = pCfg, .pAccount = pAccount, .bToken = xstrused(pCfg->sApiToken) ? XTRUE : XFALSE };
     xstrncpy(id.sRelayUrl, sizeof(id.sRelayUrl), pCfg->sSignalingUrl);
     if (!id.bToken) DirectGate_Account_Load(pAccount, pCfg->sAuthPath);
+    DirectGate_Client_LoadWorkerKey(&id);
 
     XSOCKET nFd = XSOCK_INVALID;
     uint32_t nSessionId = 0;
-    directgate_worker_attach_t eAttach = DirectGate_Client_AttachWorker(&id, &nFd, &nSessionId);
+    uint64_t nStartMs = XTime_GetMonoMs();
+    directgate_worker_attach_t eAttach = DirectGate_Client_AttachWorker(&id, XFALSE, &nFd, &nSessionId);
 
     if (eAttach == DIRECTGATE_WORKER_ATTACHED) return DirectGate_Client_RunLink(pCli, nFd, nSessionId);
     if (g_bFinish) return XSTDERR;
 
+    /* One that kept us waiting is not waited for again */
+    xbool_t bWaited = XTime_GetMonoMs() - nStartMs >= DIRECTGATE_WORKER_PONG_MS ? XTRUE : XFALSE;
+    directgate_device_t device;
+    if (DirectGate_Client_PrepareDevice(pCli, pCfg, pAccount, &device) != XSTDOK) return XSTDERR;
+
+    /* Now that it is known which device that is: it may have a worker under another name,
+       and then there is nothing to connect, and no password to ask for */
+    if (!bWaited) eAttach = DirectGate_Client_AttachWorker(&id, XTRUE, &nFd, &nSessionId);
+    if (eAttach == DIRECTGATE_WORKER_ATTACHED) return DirectGate_Client_RunLink(pCli, nFd, nSessionId);
+    if (g_bFinish) return XSTDERR;
+
     if (eAttach == DIRECTGATE_WORKER_BUSY) xlogn("Every worker for this device is busy, starting another");
-    if (DirectGate_Client_Prepare(pCli, pCfg, pAccount) != XSTDOK) return XSTDERR;
+    if (DirectGate_Client_PrepareSecret(pCli, pCfg, &device) != XSTDOK) return XSTDERR;
     *pPrepared = XTRUE;
 
     for (;;)
     {
         char sBase[DIRECTGATE_WORKER_PATH_MAX], sReason[XSTR_MIN];
+        directgate_worker_name_t name;
         const directgate_client_key_t *pKey = pCli->bUseKeyAuth ? &pCli->key : NULL;
 
         /* Named by the key it signs in with, or by the one the device did not take */
         if (pKey != NULL && !DirectGate_KeyAuth_Base64Encode(pKey->clientPub, sizeof(pKey->clientPub), id.sKey, sizeof(id.sKey)))
             return XSTDNON;
 
-        if (DirectGate_Client_GetWorkerBase(&id, pKey == NULL ? XTRUE : XFALSE, sBase, sizeof(sBase)) != XSTDOK) return XSTDNON;
+        xbool_t bPassword = pKey == NULL ? XTRUE : XFALSE;
+        if (DirectGate_Client_GetWorkerBase(&id, pCfg->sDeviceId, bPassword, sBase, sizeof(sBase)) != XSTDOK) return XSTDNON;
+        if (DirectGate_Client_GetWorkerName(&id, bPassword, &name) != XSTDOK) return XSTDNON;
 
         /* Before the account is asked for another session: the one that makes room is a session too */
         XSTATUS nRoom = DirectGate_Worker_MakeRoom(pCfg->workers.nCount);
@@ -3322,13 +3381,13 @@ static XSTATUS DirectGate_Client_RunOnWorker(directgate_ctx_t *pCli, directgate_
         }
 
         if (DirectGate_Client_FetchEnvelope(pCfg) != XSTDOK) return XSTDERR;
-        directgate_worker_verdict_t eVerdict = DirectGate_Client_StartWorker(pCli, pCfg, sBase, sReason, sizeof(sReason));
+        directgate_worker_verdict_t eVerdict = DirectGate_Client_StartWorker(pCli, pCfg, sBase, &name, sReason, sizeof(sReason));
         if (g_bFinish) return XSTDERR;
 
         switch (eVerdict)
         {
             case DIRECTGATE_WORKER_READY:
-                if (DirectGate_Worker_Attach(sBase, &nFd, &nSessionId) != DIRECTGATE_WORKER_ATTACHED) return XSTDNON;
+                if (DirectGate_Worker_Attach(sBase, NULL, &nFd, &nSessionId) != DIRECTGATE_WORKER_ATTACHED) return XSTDNON;
                 return DirectGate_Client_RunLink(pCli, nFd, nSessionId);
             case DIRECTGATE_WORKER_NO_PLACE:
                 pCli->bEnvelopeReady = XTRUE;
@@ -3537,13 +3596,15 @@ int main(int argc, char* argv[])
             break;
         }
 
-        /* Fresh transport state for the second attempt; the previous one
-         * tore its own down when the socket closed. */
+        /* Fresh transport state for the second attempt;
+         * the previous one tore its own down when the socket closed. */
         g_bFinish = XFALSE;
         directgate_remote_t *pRemote = client.pRemote;
         xbool_t bServe = client.bServe;
+
         DirectGate_Client_Release(&client);
         DirectGate_Client_Init(&client);
+
         client.pCfg = &args;
         client.pRemote = pRemote;
         client.bServe = bServe;
@@ -3551,9 +3612,10 @@ int main(int argc, char* argv[])
         xstrncpy(client.sServeDevice, sizeof(client.sServeDevice), args.sDeviceQuery);
     }
 
-    /* A key was let in, or its scope changed: what was kept open before - with the password, in that key's stead - is
-       not what it opens now */
-    if (args.bAddKey && client.bAddKeyDone) DirectGate_Worker_Disconnect(args.sDeviceId, XTRUE);
+    /* A key was let in, or its scope changed: what was kept open before
+       with the password, in that key's stead - is not what it opens now */
+    if (args.bAddKey && client.bAddKeyDone)
+        DirectGate_Worker_Disconnect(args.sDeviceId, XTRUE);
 
     /* A remote operation exits with its own result: the command's exit code, or how the operation went */
     if (client.pRemote != NULL)

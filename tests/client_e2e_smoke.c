@@ -3729,8 +3729,8 @@ static int scenario_direct(tty_t *pTty, const char *pCfg)
 
 /* ---- workers: connections kept open between commands ---------------------------------------------- */
 
-/* The sockets of the workers under this home, and the path of the last one seen */
-static int worker_sockets(const char *pRoot, char *pPath, size_t nSize)
+/* What workers have under this home, their sockets or the links to them, and the path of the last one seen */
+static int worker_entries(const char *pRoot, int bLinks, char *pPath, size_t nSize)
 {
     char sDir[256];
     snprintf(sDir, sizeof(sDir), "%s/.config/directgate/run", pRoot);
@@ -3744,12 +3744,27 @@ static int worker_sockets(const char *pRoot, char *pPath, size_t nSize)
     {
         const char *pDot = strrchr(pEntry->d_name, '.');
         if (pDot == NULL || strcmp(pDot, ".sock") != 0) continue;
+
+        struct stat st;
+        if (fstatat(dirfd(pDir), pEntry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if ((S_ISLNK(st.st_mode) ? 1 : 0) != bLinks) continue;
         if (pPath != NULL) snprintf(pPath, nSize, "%s/%s", sDir, pEntry->d_name);
         nFound++;
     }
 
     closedir(pDir);
     return nFound;
+}
+
+static int worker_sockets(const char *pRoot, char *pPath, size_t nSize)
+{
+    return worker_entries(pRoot, 0, pPath, nSize);
+}
+
+/* By how many names, beside the id, the devices are found that have a worker */
+static int worker_links(const char *pRoot)
+{
+    return worker_entries(pRoot, 1, NULL, 0);
 }
 
 static int worker_wait_gone(const char *pRoot, uint32_t nTimeoutMs)
@@ -3796,6 +3811,13 @@ static void worker_stop_all(const char *pRoot)
 static int worker_reused(void)
 {
     return XSYNC_ATOMIC_GET(&g_cli.nConnects) == 0 && XSYNC_ATOMIC_GET(&g_cli.nDeviceLists) == 0 &&
+        XSYNC_ATOMIC_GET(&g_cli.nRemoteModes) == 0 && !XSYNC_ATOMIC_GET(&g_cli.bRoleOk);
+}
+
+/* The API was asked which device that is, and nothing more: the connection was there under another name */
+static int worker_found(void)
+{
+    return XSYNC_ATOMIC_GET(&g_cli.nDeviceLists) == 1 && XSYNC_ATOMIC_GET(&g_cli.nConnects) == 0 &&
         XSYNC_ATOMIC_GET(&g_cli.nRemoteModes) == 0 && !XSYNC_ATOMIC_GET(&g_cli.bRoleOk);
 }
 
@@ -3860,6 +3882,7 @@ static int worker_asked(int nListener, char *pAsked, size_t nSize)
 typedef struct {
     const char *pPath;
     xbool_t bIdle;                  /* It can be asked to make room; else an operation is on it */
+    uint32_t nSlowMs;               /* How long the first operation waits to be told it is busy; the next are hung up on */
     xthread_t thread;
     int nListener;
     xatomic_t bStop;
@@ -3894,6 +3917,8 @@ static void stand_in_answer(stand_in_t *pStandIn, int nPeer)
     if (strstr(pOp, "\"attach\"") != NULL)
     {
         XSYNC_ATOMIC_ADD(&pStandIn->nAttaches, 1);
+        if (pStandIn->nSlowMs && XSYNC_ATOMIC_GET(&pStandIn->nAttaches) > 1) return;
+        if (pStandIn->nSlowMs) xusleep(pStandIn->nSlowMs * 1000U);
         pReply = sBusy;
     }
     else if (bYield)
@@ -4244,11 +4269,13 @@ static int worker_places(tty_t *pTty, const char *pCfg, const char *pSocket, con
     CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_reused(), "and is kept");
     XExec_ResultClear(&res);
 
-    /* As does a real one */
-    pid_t nWorker = worker_pid(pSocket);
-    const char *named[] = { "exec", "-c", pCfg, CLI_DEVICE_NAME, "fail", "3", NULL };
+    /* As does a real one, when the next is for something else: here the same device by way of another relay */
+    char sOtherCfg[300];
+    snprintf(sOtherCfg, sizeof(sOtherCfg), "%s/dg-workers-relay.json", pRoot);
+    worker_config(sOtherCfg, pRoot, "{\"count\":1,\"idleSec\":120,\"maxSec\":600},\"signalingUrl\":\"wss://elsewhere.test/ws\"");
+    const char *elsewhere[] = { "exec", "-c", sOtherCfg, CLI_DEVICE_ID, "fail", "3", NULL };
     reset_outputs();
-    CHECK(nWorker > 1 && cli_run(pTty, named, NULL, 0, &res) == 3 && worker_connected(), "the device is named another way");
+    CHECK(worker_pid(pSocket) > 1 && cli_run(pTty, elsewhere, NULL, 0, &res) == 3 && worker_connected(), "another relay is set");
     XExec_ResultClear(&res);
     CHECK(access(pSocket, F_OK) != 0 && worker_sockets(pRoot, NULL, 0) == 1, "one connection took the place of the other");
 
@@ -4300,12 +4327,6 @@ static int worker_limits(tty_t *pTty, const char *pCfg, const char *pOffCfg, con
     /* The same account, device and key: what one config opened another may use */
     reset_outputs();
     CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_reused(), "and the next operation uses it");
-    XExec_ResultClear(&res);
-
-    /* The device typed another way is looked up again: what it was called is all dg has to go by without asking the API */
-    reset_outputs();
-    const char *named[] = { "exec", "-c", pCfg, CLI_DEVICE_NAME, "fail", "3", NULL };
-    CHECK(cli_run(pTty, named, NULL, 0, &res) == 3 && worker_connected(), "a device named another way has one of its own");
     XExec_ResultClear(&res);
 
     /* dg disconnect takes any of its names */
@@ -4779,7 +4800,140 @@ static int worker_mcp(tty_t *pTty, const char *pCfg, const char *pRoot)
     return 0;
 }
 
-static int scenario_workers(tty_t *pTty, const char *pOffCfg, const char *pRoot, xbool_t bEnds)
+/* Opened with the password: under another name it is not asked for again, nor missed where nobody can be asked. So it
+   is when the device does not take the key, and when there is none, where dg would ask before it connects at all. */
+static int worker_names_password(tty_t *pTty, const char *pCfg, const char *pRoot)
+{
+    const char *byId[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "fail", "3", NULL };
+    const char *byPart[] = { "exec", "-c", pCfg, "test", "fail", "3", NULL };
+    const char *byName[] = { "exec", "-c", pCfg, CLI_DEVICE_NAME, "fail", "3", NULL };
+    const char *drop[] = { "disconnect", "-c", pCfg, "test", NULL };
+
+    char sKey[300], sAside[320];
+    snprintf(sKey, sizeof(sKey), "%s/.config/directgate/auth/key.json", pRoot);
+    snprintf(sAside, sizeof(sAside), "%s.aside", sKey);
+    g_cli.sAuthorizedKey[0] = '\0';
+
+    for (int bNoKey = 0; bNoKey < 2; bNoKey++)
+    {
+        xexec_result_t res;
+        if (bNoKey) CHECK(rename(sKey, sAside) == 0, "put the key aside");
+
+        reset_outputs();
+        CHECK(tty_start(pTty, byPart, XFALSE) && tty_answer(pTty, "Password for " CLI_DEVICE_NAME, CLI_SECRET) &&
+            tty_finish(pTty, 30000) == 3 && XSYNC_ATOMIC_GET(&g_cli.bAuthOk) && worker_sockets(pRoot, NULL, 0) == 1,
+            "the password opens a connection, which is kept");
+        reset_outputs();
+        CHECK(tty_start(pTty, byName, XFALSE) && tty_finish(pTty, 20000) == 3 && strstr(pTty->sScreen, "Password") == NULL &&
+            worker_found(), "by another name it is not asked for");
+        reset_outputs();
+        CHECK(cli_run(pTty, byId, NULL, 0, &res) == 3 && worker_reused(), "and a script that has the id needs none");
+        XExec_ResultClear(&res);
+        CHECK(cli_run(pTty, drop, NULL, 0, &res) == 0 && worker_wait_gone(pRoot, 20000), "end it");
+        XExec_ResultClear(&res);
+    }
+
+    CHECK(rename(sAside, sKey) == 0 && authorize_key(pRoot), "put the key back, and authorize it again");
+    return 0;
+}
+
+/* One device, whatever it is called: its worker serves it under every name, and a name is looked up once */
+static int worker_names(tty_t *pTty, const char *pCfg, const char *pRoot)
+{
+    const char *byId[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "fail", "3", NULL };
+    const char *byPart[] = { "exec", "-c", pCfg, "test", "fail", "3", NULL };
+    const char *byName[] = { "exec", "-c", pCfg, CLI_DEVICE_NAME, "fail", "3", NULL };
+    const char *drop[] = { "disconnect", "-c", pCfg, "test", NULL };
+    char sSocket[700];
+    xexec_result_t res;
+
+    reset_outputs();
+    CHECK(cli_run(pTty, byPart, NULL, 0, &res) == 3 && worker_connected(), "the start of a name makes a connection");
+    XExec_ResultClear(&res);
+    CHECK(worker_sockets(pRoot, sSocket, sizeof(sSocket)) == 1 && worker_links(pRoot) == 1, "which is kept, under that name too");
+    pid_t nWorker = worker_pid(sSocket);
+
+    const struct { const char *const *pArgs; int bLookedUp; const char *pSays; } runs[] = {
+        { byPart, 0, "the same again finds it without the API" },
+        { byName, 1, "the whole name is looked up, and finds the same connection" },
+        { byName, 0, "but looked up once" },
+        { byPart, 0, "the first name is as good as before" },
+        { byId, 0, "and the id was never in question" }
+    };
+
+    for (size_t i = 0; i < sizeof(runs) / sizeof(runs[0]); i++)
+    {
+        reset_outputs();
+        CHECK(cli_run(pTty, runs[i].pArgs, NULL, 0, &res) == 3 && (runs[i].bLookedUp ? worker_found() : worker_reused()),
+            runs[i].pSays);
+        XExec_ResultClear(&res);
+    }
+
+    CHECK(nWorker > 1 && worker_pid(sSocket) == nWorker && worker_sockets(pRoot, NULL, 0) == 1 && worker_links(pRoot) == 2,
+        "all of it on one worker, which has both names");
+
+    /* A name that is another device's, or nobody's, does not get there */
+    const char *other[] = { "exec", "-c", pCfg, "No Key Box", "fail", "3", NULL };
+    const char *nobody[] = { "exec", "-c", pCfg, "te-st", "fail", "3", NULL };
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.nExecStarts, 0);
+    CHECK(cli_run(pTty, other, NULL, 0, &res) == 255 && strstr(out_of(&res.errors), "'No Key Box'") != NULL,
+        "another device has no connection");
+    XExec_ResultClear(&res);
+    CHECK(cli_run(pTty, nobody, NULL, 0, &res) == 255 && strstr(out_of(&res.errors), "No device matches") != NULL,
+        "nor does a name that is nobody's");
+    XExec_ResultClear(&res);
+    CHECK(!XSYNC_ATOMIC_GET(&g_cli.nExecStarts) && worker_links(pRoot) == 2, "and nothing ran on this one's");
+
+    /* Killed, it leaves its names. They lead nowhere, and the next one has only its own. */
+    CHECK(kill(nWorker, SIGKILL) == 0, "kill the worker");
+    uint64_t nDeadlineMs = XTime_GetMonoMs() + 20000U;
+    while (worker_pid(sSocket) && XTime_GetMonoMs() < nDeadlineMs) usleep(20000);
+    reset_outputs();
+    CHECK(cli_run(pTty, byName, NULL, 0, &res) == 3 && worker_connected(), "by a name it left, the device is connected to anew");
+    XExec_ResultClear(&res);
+    CHECK(worker_sockets(pRoot, NULL, 0) == 1 && worker_links(pRoot) == 1, "the other name is gone with it");
+    reset_outputs();
+    CHECK(cli_run(pTty, byPart, NULL, 0, &res) == 3 && worker_found(), "so it is looked up, and finds the new one");
+    XExec_ResultClear(&res);
+
+    CHECK(cli_run(pTty, drop, NULL, 0, &res) == 0 &&
+        strcmp(out_of(&res.output), "  Disconnected from " CLI_DEVICE_NAME ".\n") == 0, "a name learnt later ends it as well");
+    XExec_ResultClear(&res);
+    CHECK(worker_wait_gone(pRoot, 20000) && !worker_links(pRoot), "with all its names");
+
+    CHECK(worker_names_password(pTty, pCfg, pRoot) == 0, "the same of a connection that a password opened");
+
+    /* One that takes long to say it is busy is waited for once, and not again when the API has been asked. It has the
+       socket the first connection here had: the one to this device that the key opens. */
+    stand_in_t slow;
+    CHECK(stand_in_start(&slow, sSocket, XFALSE), "a worker that is slow to answer");
+    slow.nSlowMs = DIRECTGATE_WORKER_PONG_MS + 200U;
+    reset_outputs();
+    CHECK(cli_run(pTty, byPart, NULL, 0, &res) == 3 && worker_connected(), "by a name it does not have, it is not waited for");
+    XExec_ResultClear(&res);
+    CHECK(XSYNC_ATOMIC_GET(&slow.nAttaches) > 0, "until the API has said whose name that is");
+    stand_in_stop(&slow);
+    CHECK(cli_run(pTty, drop, NULL, 0, &res) == 0 && worker_wait_gone(pRoot, 20000), "end the one that was started");
+    XExec_ResultClear(&res);
+
+    CHECK(stand_in_start(&slow, sSocket, XFALSE), "and again");
+    slow.nSlowMs = DIRECTGATE_WORKER_PONG_MS + 200U;
+    reset_outputs();
+    CHECK(cli_run(pTty, byId, NULL, 0, &res) == 3 && worker_connected(), "by the id it is waited for, and another is started");
+    XExec_ResultClear(&res);
+    CHECK(XSYNC_ATOMIC_GET(&slow.nAttaches) == 2, "it is asked then, and by the operation that looks for the one it started");
+    stand_in_stop(&slow);
+    return 0;
+}
+
+typedef enum {
+    WORKERS_USE,                    /* Operations on the connections that are kept */
+    WORKERS_ENDS,                   /* How those are opened, and lost */
+    WORKERS_NAMES                   /* And found, whatever the device is called */
+} workers_part_t;
+
+static int scenario_workers(tty_t *pTty, const char *pOffCfg, const char *pRoot, workers_part_t ePart)
 {
     char sCfg[300];
     snprintf(sCfg, sizeof(sCfg), "%s/dg-workers.json", pRoot);
@@ -4794,7 +4948,11 @@ static int scenario_workers(tty_t *pTty, const char *pOffCfg, const char *pRoot,
     XSYNC_ATOMIC_SET(&g_cli.bOfferExec, 1);
 
     int nResult = 0;
-    if (!bEnds)
+    if (ePart == WORKERS_NAMES)
+    {
+        nResult = worker_names(pTty, sCfg, pRoot);
+    }
+    else if (ePart == WORKERS_USE)
     {
         nResult = worker_mcp(pTty, sCfg, pRoot);
         if (!nResult) nResult = worker_operations(pTty, sCfg, pRoot);
@@ -4817,8 +4975,10 @@ static int scenario_workers(tty_t *pTty, const char *pOffCfg, const char *pRoot,
 int main(int argc, char *argv[])
 {
     const char *pMode = argc > 1 ? argv[1] : "";
-    xbool_t bWorkersEnds = strcmp(pMode, "workers-ends") == 0;
-    xbool_t bWorkers = bWorkersEnds || strcmp(pMode, "workers") == 0;
+    xbool_t bWorkers = strncmp(pMode, "workers", 7) == 0;
+    workers_part_t eWorkersPart = WORKERS_USE;
+    if (strcmp(pMode, "workers-ends") == 0) eWorkersPart = WORKERS_ENDS;
+    if (strcmp(pMode, "workers-names") == 0) eWorkersPart = WORKERS_NAMES;
     memset(&g_cli, 0, sizeof(g_cli));
     signal(SIGPIPE, SIG_IGN);
 
@@ -4887,7 +5047,7 @@ int main(int argc, char *argv[])
     if (!nResult && bWorkers)
     {
         XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 1);
-        nResult = scenario_workers(&tty, sCfg, sRoot, bWorkersEnds);
+        nResult = scenario_workers(&tty, sCfg, sRoot, eWorkersPart);
         XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 0);
     }
     if (!nResult && !bWorkers)

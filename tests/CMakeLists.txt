@@ -216,11 +216,12 @@ if(UNIX AND NOT APPLE)
     add_dependencies(client_e2e_smoke shim_no_hardlinks)
     set_tests_properties(client_e2e_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS "e2e")
 
-    # The same host and API, with workers: operations on the connections they keep open, and then how those are
-    # opened and lost
+    # The same host and API, with workers: operations on the connections they keep open, then how those are
+    # opened and lost, and how they are found whatever the device is called
     add_test(NAME client_workers_e2e_smoke COMMAND client_e2e_smoke workers)
     add_test(NAME client_workers_ends_e2e_smoke COMMAND client_e2e_smoke workers-ends)
-    set_tests_properties(client_workers_e2e_smoke client_workers_ends_e2e_smoke PROPERTIES
+    add_test(NAME client_workers_names_e2e_smoke COMMAND client_e2e_smoke workers-names)
+    set_tests_properties(client_workers_e2e_smoke client_workers_ends_e2e_smoke client_workers_names_e2e_smoke PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS "e2e")
 
     directgate_smoke(openh264_smoke ${AGENT_DIR}/desktop/openh264.c)

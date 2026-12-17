@@ -141,7 +141,8 @@ static void fill_setup(directgate_worker_setup_t *pSetup, const char *pBase)
 {
     DirectGate_Worker_InitSetup(pSetup);
     xstrncpy(pSetup->sBase, sizeof(pSetup->sBase), pBase);
-    xstrncpy(pSetup->sDeviceQuery, sizeof(pSetup->sDeviceQuery), "box");
+    xstrncpy(pSetup->name.sName, sizeof(pSetup->name.sName), "box");
+    xstrncpy(pSetup->name.sBase, sizeof(pSetup->name.sBase), pBase);
     xstrncpy(pSetup->sDeviceId, sizeof(pSetup->sDeviceId), "dev-0001");
     xstrncpy(pSetup->sDeviceName, sizeof(pSetup->sDeviceName), "Test Device");
     pSetup->workers.nCount = WORKER_COUNT;
@@ -194,7 +195,7 @@ static directgate_worker_t* fixture_add(const char *pDevice)
     fill_setup(&setup, sBase);
     if (strcmp(pDevice, "box") != 0)
     {
-        xstrncpy(setup.sDeviceQuery, sizeof(setup.sDeviceQuery), pDevice);
+        xstrncpy(setup.name.sName, sizeof(setup.name.sName), pDevice);
         xstrncpyf(setup.sDeviceId, sizeof(setup.sDeviceId), "dev-%s", pDevice);
         xstrncpy(setup.sDeviceName, sizeof(setup.sDeviceName), pDevice);
     }
@@ -220,10 +221,13 @@ static void fixture_stop(void)
     g_nMore = 0;
 }
 
-/* One pass of the worker's event loop, as client.c makes it */
+/* One pass of the worker's event loop, as client.c makes it. With no worker there is no loop to wait in, so it sleeps:
+   valgrind runs one thread at a time, and whoever spins here hardly ever lets the one it waits for have its turn. */
 static void serve(void)
 {
-    XAPI_Service(&g_fx.api, 5);
+    if (g_fx.api.bHaveEvents) XAPI_Service(&g_fx.api, 5);
+    else xusleep(5000);
+
     if (g_fx.worker.bOpen || g_fx.worker.bOver) g_fx.bRunning = DirectGate_Worker_Service(&g_fx.worker);
     for (size_t i = 0; i < g_nMore; i++) DirectGate_Worker_Service(&g_more[i]);
 }
@@ -245,6 +249,7 @@ static void serve_some(void)
 
 typedef struct {
     const char *pBase;
+    const directgate_worker_name_t *pName;
     XSOCKET nFd;
     uint32_t nSessionId;
     directgate_worker_attach_t eAttach;
@@ -259,7 +264,7 @@ typedef struct {
 static void* attach_thread(void *pArg)
 {
     caller_t *pCaller = (caller_t*)pArg;
-    pCaller->eAttach = DirectGate_Worker_Attach(pCaller->pBase, &pCaller->nFd, &pCaller->nSessionId);
+    pCaller->eAttach = DirectGate_Worker_Attach(pCaller->pBase, pCaller->pName, &pCaller->nFd, &pCaller->nSessionId);
     XSYNC_ATOMIC_SET(&pCaller->bDone, 1);
     return NULL;
 }
@@ -282,9 +287,9 @@ static void* room_thread(void *pArg)
 }
 
 /* Attaches as dg does. The connection, or -1 with *pAttach saying what came instead. */
-static XSOCKET attach(directgate_worker_attach_t *pAttach)
+static XSOCKET attach_to(const char *pBase, const directgate_worker_name_t *pName, directgate_worker_attach_t *pAttach)
 {
-    caller_t caller = { .pBase = g_fx.sBase, .nFd = XSOCK_INVALID };
+    caller_t caller = { .pBase = pBase, .pName = pName, .nFd = XSOCK_INVALID };
     xthread_t thread;
     if (XThread_Create(&thread, attach_thread, &caller, XFALSE) != XSTDOK) return XSOCK_INVALID;
 
@@ -293,6 +298,11 @@ static XSOCKET attach(directgate_worker_attach_t *pAttach)
 
     *pAttach = caller.eAttach;
     return caller.eAttach == DIRECTGATE_WORKER_ATTACHED && caller.nSessionId == WORKER_SID ? caller.nFd : XSOCK_INVALID;
+}
+
+static XSOCKET attach(directgate_worker_attach_t *pAttach)
+{
+    return attach_to(g_fx.sBase, NULL, pAttach);
 }
 
 static int disconnect_device(const char *pDevice)
@@ -707,17 +717,24 @@ static int test_setup(void)
     CHECK(setup_round_trip(&setup, sizeof(setup), &got) == XSTDERR, "more servers than there is room for");
     setup.nIceSrvCount = 0;
 
-    char *fields[] = { setup.sBase, setup.sDeviceQuery, setup.sDeviceId, setup.sDeviceName, setup.sRelayUrl,
-        setup.sAccessToken, setup.sRoutingKey, setup.sAgentPub, setup.sSecret };
-    const size_t sizes[] = { sizeof(setup.sBase), sizeof(setup.sDeviceQuery), sizeof(setup.sDeviceId), sizeof(setup.sDeviceName),
-        sizeof(setup.sRelayUrl), sizeof(setup.sAccessToken), sizeof(setup.sRoutingKey), sizeof(setup.sAgentPub),
-        sizeof(setup.sSecret) };
+    const struct { char *pField; size_t nSize; } fields[] = {
+        { setup.sBase, sizeof(setup.sBase) },
+        { setup.name.sName, sizeof(setup.name.sName) },
+        { setup.name.sBase, sizeof(setup.name.sBase) },
+        { setup.sDeviceId, sizeof(setup.sDeviceId) },
+        { setup.sDeviceName, sizeof(setup.sDeviceName) },
+        { setup.sRelayUrl, sizeof(setup.sRelayUrl) },
+        { setup.sAccessToken, sizeof(setup.sAccessToken) },
+        { setup.sRoutingKey, sizeof(setup.sRoutingKey) },
+        { setup.sAgentPub, sizeof(setup.sAgentPub) },
+        { setup.sSecret, sizeof(setup.sSecret) }
+    };
 
     for (size_t i = 0; i < XARR_SIZE(fields); i++)
     {
-        memset(fields[i], 'a', sizes[i]);
+        memset(fields[i].pField, 'a', fields[i].nSize);
         CHECK(setup_round_trip(&setup, sizeof(setup), &got) == XSTDERR, "a text that never ends is refused");
-        memset(fields[i], 0, sizes[i]);
+        memset(fields[i].pField, 0, fields[i].nSize);
     }
 
     CHECK(setup_round_trip(&setup, sizeof(setup), &got) == XSTDOK, "with its texts ended it is read");
@@ -1037,7 +1054,7 @@ static int test_slots(void)
     uint32_t nSessionId = 0;
     XSOCKET nNone = XSOCK_INVALID;
     uint64_t nStartMs = XTime_GetMonoMs();
-    CHECK(DirectGate_Worker_Attach(sBase, &nNone, &nSessionId) == DIRECTGATE_WORKER_BUSY && nNone == XSOCK_INVALID,
+    CHECK(DirectGate_Worker_Attach(sBase, NULL, &nNone, &nSessionId) == DIRECTGATE_WORKER_BUSY && nNone == XSOCK_INVALID,
         "a worker that does not answer is as good as busy");
     CHECK(XTime_GetMonoMs() - nStartMs >= DIRECTGATE_WORKER_REPLY_MS - 1000U, "once it has had its time to");
 
@@ -1045,6 +1062,300 @@ static int test_slots(void)
     CHECK(nFirst >= 0 && nSecond < 0, "and the one after it is not tried");
     close(nFirst);
     for (size_t i = 0; i < XARR_SIZE(silent); i++) DirectGate_Worker_Destroy(&silent[i]);
+    return 0;
+}
+
+/* ---- one device, whatever it is called ---- */
+
+/* What a device is found by when it is given this name, and where that leads: the link in the slot, if there is one */
+static int make_alias(directgate_worker_name_t *pName, char *pLink, const char *pTyped, uint32_t nSlot)
+{
+    xstrncpy(pName->sName, sizeof(pName->sName), pTyped);
+    return make_base(pName->sBase, sizeof(pName->sBase), pTyped) == XSTDOK &&
+        DirectGate_Worker_GetPath(pLink, DIRECTGATE_WORKER_PATH_MAX, pName->sBase, nSlot) == XSTDOK;
+}
+
+/* The link is there, and what it holds is that socket's name with no path before it */
+static int leads_to(const char *pLink, const char *pSocket)
+{
+    char sTarget[XPATH_MAX];
+    ssize_t nLength = readlink(pLink, sTarget, sizeof(sTarget) - 1);
+    if (nLength <= 0) return 0;
+
+    sTarget[nLength] = '\0';
+    return !strcmp(sTarget, strrchr(pSocket, '/') + 1);
+}
+
+static int count_links(void)
+{
+    char sDir[XPATH_MAX];
+    snprintf(sDir, sizeof(sDir), "%s/.config/directgate/run", g_sHome);
+    DIR *pDir = opendir(sDir);
+    if (pDir == NULL) return -1;
+
+    struct dirent *pEntry;
+    struct stat st;
+    int nLinks = 0;
+
+    while ((pEntry = readdir(pDir)) != NULL)
+        if (fstatat(dirfd(pDir), pEntry->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode)) nLinks++;
+
+    closedir(pDir);
+    return nLinks;
+}
+
+/* A worker for a device with this id, started by an operation that was given pTyped for it */
+static directgate_worker_t* fixture_named(const char *pId, const char *pTyped)
+{
+    directgate_worker_setup_t setup;
+    char sBase[DIRECTGATE_WORKER_PATH_MAX], sLink[DIRECTGATE_WORKER_PATH_MAX];
+    if (make_base(sBase, sizeof(sBase), pId) != XSTDOK) return NULL;
+
+    fill_setup(&setup, sBase);
+    xstrncpy(setup.sDeviceId, sizeof(setup.sDeviceId), pId);
+    if (!make_alias(&setup.name, sLink, pTyped, 0)) return NULL;
+
+    directgate_worker_t *pWorker = &g_more[g_nMore];
+    DirectGate_Worker_Init(pWorker, &setup, &g_route);
+    pWorker->clockFn = fake_clock;
+    if (DirectGate_Worker_Listen(pWorker) != XSTDOK) return NULL;
+
+    g_nMore++;
+    if (DirectGate_Worker_Register(pWorker, &g_fx.api) != XSTDOK) return NULL;
+    DirectGate_Worker_Open(pWorker, WORKER_SID);
+    return pWorker;
+}
+
+static int let_go(XSOCKET nFd)
+{
+    int nOk = raw_frame(nFd, DIRECTGATE_WORKER_DONE, "1", 1) && raw_is_closed(nFd);
+    close(nFd);
+    return nOk;
+}
+
+static int test_names(void)
+{
+    directgate_worker_attach_t eAttach;
+    directgate_worker_name_t part, whole, other;
+    char sPart[DIRECTGATE_WORKER_PATH_MAX], sWhole[DIRECTGATE_WORKER_PATH_MAX], sOther[DIRECTGATE_WORKER_PATH_MAX];
+    char sReply[512], sHello[1024];
+
+    CHECK(make_alias(&part, sPart, "relay1", 0) && make_alias(&whole, sWhole, "relay1-vps", 0) &&
+        make_alias(&other, sOther, "other", 0), "names for a device");
+
+    /* The name it was started under finds it, and so does its id */
+    CHECK(fixture_start(XTRUE) == 0 && count_links() == 0, "a worker for a device given by its id has no other name");
+    directgate_worker_t *pWorker = fixture_named("id-1", "relay1");
+    CHECK(pWorker != NULL && leads_to(sPart, pWorker->sPath) && count_links() == 1, "one given by a name answers to that too");
+    XSOCKET nFd = attach_to(part.sBase, NULL, &eAttach);
+    CHECK(nFd != XSOCK_INVALID && pWorker->pLink != NULL && let_go(nFd), "the same name finds it");
+    nFd = attach_to(pWorker->sBase, NULL, &eAttach);
+    CHECK(nFd != XSOCK_INVALID && pWorker->pLink != NULL && let_go(nFd), "and so does the id");
+
+    /* Another name does not, until an operation that looked it up has said so */
+    CHECK(attach_to(whole.sBase, NULL, &eAttach) == XSOCK_INVALID && eAttach == DIRECTGATE_WORKER_NONE, "another finds nothing");
+    nFd = attach_to(pWorker->sBase, &whole, &eAttach);
+    CHECK(nFd != XSOCK_INVALID && leads_to(sWhole, pWorker->sPath), "looked up, it is the worker's from then on");
+    CHECK(let_go(nFd), "that one is done");
+    nFd = attach_to(whole.sBase, NULL, &eAttach);
+    CHECK(nFd != XSOCK_INVALID && pWorker->pLink != NULL, "and finds it");
+
+    /* Taken, it cannot be had under any of them, and still learns what else it is called */
+    CHECK(attach_to(part.sBase, NULL, &eAttach) == XSOCK_INVALID && eAttach == DIRECTGATE_WORKER_BUSY,
+        "by the first name it is busy");
+    CHECK(attach_to(pWorker->sBase, &other, &eAttach) == XSOCK_INVALID && eAttach == DIRECTGATE_WORKER_BUSY &&
+        leads_to(sOther, pWorker->sPath), "as it is by a third, which is its name no less");
+    CHECK(attach_to(pWorker->sBase, &other, &eAttach) == XSOCK_INVALID && pWorker->nNames == 3 && count_links() == 3, "once");
+    CHECK(let_go(nFd), "free again");
+
+    /* However many names: it is one worker, and goes by any of them, with them all */
+    CHECK(make_room(3) == XSTDOK && !pWorker->bOver && !g_fx.worker.bOver, "names take no places");
+    CHECK(!strcmp(disconnect_says("RELAY1-VPS"), "  Disconnected from Test Device.\n"),
+        "the second name ends it, in any letters");
+    CHECK(pWorker->bOver && !g_fx.worker.bOver && count_links() == 0, "it alone, and none of its names is left");
+    CHECK(attach_to(part.sBase, &part, &eAttach) == XSOCK_INVALID && eAttach == DIRECTGATE_WORKER_NONE, "they find nothing now");
+
+    /* Given back, whatever an operation says: a worker that is going takes no more names */
+    pWorker = fixture_named("id-1", "relay1");
+    CHECK(pWorker != NULL, "another for the same device");
+    nFd = attach_to(pWorker->sBase, NULL, &eAttach);
+    int nRaw = raw_connect(pWorker->sPath);
+    CHECK(nFd != XSOCK_INVALID && nRaw >= 0, "an operation on it, and one at the door");
+    DirectGate_Worker_Retire(pWorker);
+    CHECK(count_links() == 0, "its names go with its socket's, before the operation is over");
+    snprintf(sHello, sizeof(sHello), "{\"op\":\"attach\",\"name\":\"relay1-vps\",\"base\":\"%s\"}", whole.sBase);
+    CHECK(raw_frame(nRaw, DIRECTGATE_WORKER_HELLO, sHello, strlen(sHello)) && raw_next(nRaw, sReply, sizeof(sReply)) &&
+        strstr(sReply, "\"busy\"") != NULL && count_links() == 0, "and it gets no new ones");
+    close(nRaw);
+    close(nFd);
+    fixture_stop();
+    return 0;
+}
+
+/* Two workers for one device, and a name that goes from one device to another */
+static int test_names_shared(void)
+{
+    directgate_worker_attach_t eAttach;
+    directgate_worker_name_t part, whole;
+    char sFirst[DIRECTGATE_WORKER_PATH_MAX], sSecond[DIRECTGATE_WORKER_PATH_MAX], sWhole[DIRECTGATE_WORKER_PATH_MAX];
+    CHECK(make_alias(&part, sFirst, "relay1", 0) && make_alias(&part, sSecond, "relay1", 1) &&
+        make_alias(&whole, sWhole, "relay1-vps", 1), "names for a device");
+
+    CHECK(fixture_start(XTRUE) == 0, "a worker for something else");
+    directgate_worker_t *pFirst = fixture_named("id-1", "relay1"), *pSecond = fixture_named("id-1", "relay1");
+    CHECK(pFirst != NULL && pSecond != NULL && leads_to(sFirst, pFirst->sPath) && leads_to(sSecond, pSecond->sPath),
+        "each of two has the name in a slot of its own");
+
+    XSOCKET nOne = attach_to(part.sBase, NULL, &eAttach), nTwo = attach_to(part.sBase, NULL, &eAttach);
+    CHECK(nOne != XSOCK_INVALID && nTwo != XSOCK_INVALID && pFirst->pLink != NULL && pSecond->pLink != NULL, "so it finds both");
+    CHECK(let_go(nTwo), "the second is done");
+
+    /* The first is taken; by the other name the device is looked up, and the second serves */
+    nTwo = attach_to(pFirst->sBase, &whole, &eAttach);
+    CHECK(nTwo != XSOCK_INVALID && pSecond->pLink != NULL && leads_to(sWhole, pSecond->sPath), "another name finds the free one");
+    CHECK(let_go(nOne) && let_go(nTwo), "both are done");
+
+    CHECK(!strcmp(disconnect_says("relay1"), "  Disconnected from Test Device: 2 connections.\n") && count_links() == 0,
+        "its name ends both, and is gone");
+    fixture_stop();
+
+    /* Renamed meanwhile: the API says the name is another device's now, and so it leads there. The one
+       that had it does not take it along when it goes. */
+    CHECK(fixture_start(XTRUE) == 0, "a worker for something else");
+    pFirst = fixture_named("id-1", "relay1");
+    pSecond = fixture_named("id-2", "relay2");
+    CHECK(pFirst != NULL && pSecond != NULL && leads_to(sFirst, pFirst->sPath), "a name, and the device it was looked up for");
+    nOne = attach_to(pSecond->sBase, &part, &eAttach);
+    CHECK(nOne != XSOCK_INVALID && pSecond->pLink != NULL && leads_to(sFirst, pSecond->sPath), "it is the other's now");
+    CHECK(let_go(nOne), "that one is done");
+    DirectGate_Worker_Retire(pFirst);
+    CHECK(leads_to(sFirst, pSecond->sPath), "and stays so when the one that had it ends");
+    nOne = attach_to(part.sBase, NULL, &eAttach);
+    CHECK(nOne != XSOCK_INVALID && pSecond->pLink != NULL && pFirst->pLink == NULL && let_go(nOne), "the name finds the other");
+    fixture_stop();
+    CHECK(count_links() == 0, "which takes it along");
+    return 0;
+}
+
+/* A name that is none, one too many, and what is in the way of one */
+static int test_names_refused(void)
+{
+    directgate_worker_attach_t eAttach;
+    directgate_worker_name_t name;
+    char sLink[DIRECTGATE_WORKER_PATH_MAX], sBase[DIRECTGATE_WORKER_PATH_MAX], sHello[1024], sReply[512];
+
+    CHECK(fixture_start(XTRUE) == 0, "a worker");
+    directgate_worker_t *pWorker = &g_fx.worker;
+    size_t nStem = (size_t)(strrchr(pWorker->sBase, '-') + 1 - pWorker->sBase);
+    CHECK(make_alias(&name, sLink, "bad", 0) && strlen(name.sBase) == nStem + 20, "a name");
+
+    /* Where a link goes is the worker's to say: in its own directory, under a name made as its own is */
+    char sBad[6][DIRECTGATE_WORKER_PATH_MAX];
+    snprintf(sBad[0], sizeof(sBad[0]), "%s", "");
+    snprintf(sBad[1], sizeof(sBad[1]), "%.*s", (int)strlen(name.sBase) - 1, name.sBase);
+    snprintf(sBad[2], sizeof(sBad[2]), "%s0", name.sBase);
+    snprintf(sBad[3], sizeof(sBad[3]), "%s", name.sBase);
+    sBad[3][nStem - 3] = '/';
+    snprintf(sBad[4], sizeof(sBad[4]), "%.*s../../../../../../up", (int)nStem, name.sBase);
+    snprintf(sBad[5], sizeof(sBad[5]), "%.*sABCDEF0123ABCDEF0123", (int)nStem, name.sBase);
+    CHECK(strlen(sBad[4]) == strlen(name.sBase) && strlen(sBad[5]) == strlen(name.sBase), "as long as they should be");
+
+    for (size_t i = 0; i < XARR_SIZE(sBad) + 2; i++)
+    {
+        /* The last two leave one of the halves out */
+        const char *pBase = i < XARR_SIZE(sBad) ? sBad[i] : name.sBase;
+        snprintf(sHello, sizeof(sHello), "{\"op\":\"attach\",\"name\":\"bad\",\"base\":\"%s\"}", pBase);
+        if (i == XARR_SIZE(sBad)) snprintf(sHello, sizeof(sHello), "{\"op\":\"attach\",\"base\":\"%s\"}", pBase);
+        if (i > XARR_SIZE(sBad)) snprintf(sHello, sizeof(sHello), "{\"op\":\"attach\",\"name\":\"bad\"}");
+
+        int nRaw = raw_connect(pWorker->sPath);
+        CHECK(raw_frame(nRaw, DIRECTGATE_WORKER_HELLO, sHello, strlen(sHello)) && raw_next(nRaw, sReply, sizeof(sReply)) &&
+            strstr(sReply, "\"ok\"") != NULL, "an operation is let in whatever it calls the device");
+        CHECK(pWorker->nNames == 1 && count_links() == 0, "but nothing is made of what is no name");
+        CHECK(let_go(nRaw), "that one is done");
+    }
+
+    /* The id is the socket's own name: there is nothing to link, or to remove but the socket */
+    xstrncpy(name.sName, sizeof(name.sName), "dev-0001");
+    xstrncpy(name.sBase, sizeof(name.sBase), pWorker->sBase);
+    XSOCKET nFd = attach_to(pWorker->sBase, &name, &eAttach);
+    struct stat st;
+    CHECK(nFd != XSOCK_INVALID && pWorker->nNames == 1 && count_links() == 0 && let_go(nFd), "the id is not another name");
+    CHECK(lstat(pWorker->sPath, &st) == 0 && S_ISSOCK(st.st_mode), "and the socket is where it was");
+
+    /* Something that is no link has the name: it is left alone, and the operation is let in all the same */
+    CHECK(make_alias(&name, sLink, "taken", 0) && mkdir(sLink, 0700) == 0, "a directory where a link goes");
+    nFd = attach_to(pWorker->sBase, &name, &eAttach);
+    CHECK(nFd != XSOCK_INVALID && let_go(nFd) && rmdir(sLink) == 0, "is not removed for it");
+    nFd = attach_to(pWorker->sBase, &name, &eAttach);
+    CHECK(nFd != XSOCK_INVALID && let_go(nFd) && leads_to(sLink, pWorker->sPath), "once it is gone the link is made");
+
+    /* As many names as there is room for, and then the operation goes on without */
+    for (uint32_t i = pWorker->nNames; i < DIRECTGATE_WORKER_NAMES_MAX + 2U; i++)
+    {
+        char sName[32];
+        snprintf(sName, sizeof(sName), "name-%u", (unsigned)i);
+        xbool_t bRoom = i < DIRECTGATE_WORKER_NAMES_MAX;
+        CHECK(make_alias(&name, sLink, sName, 0), "one more name");
+        nFd = attach_to(pWorker->sBase, &name, &eAttach);
+        CHECK(nFd != XSOCK_INVALID && let_go(nFd) && leads_to(sLink, pWorker->sPath) == (bRoom ? 1 : 0),
+            "is learnt while there is room");
+    }
+
+    CHECK(pWorker->nNames == DIRECTGATE_WORKER_NAMES_MAX, "and there is no more than that");
+    xstrncpy(sBase, sizeof(sBase), pWorker->sPath);
+    fixture_stop();
+    CHECK(count_links() == 0 && access(sBase, F_OK) != 0, "all of it goes with the worker");
+
+    /* A directory that takes no more links: the operation does not suffer for it */
+    char sDir[XPATH_MAX];
+    snprintf(sDir, sizeof(sDir), "%s/.config/directgate/run", g_sHome);
+    CHECK(fixture_start(XTRUE) == 0 && make_alias(&name, sLink, "shut", 0) && chmod(sDir, 0500) == 0, "nothing can be added");
+    nFd = attach_to(g_fx.worker.sBase, &name, &eAttach);
+    CHECK(nFd != XSOCK_INVALID && let_go(nFd), "and it is let in");
+    CHECK(geteuid() == 0 || count_links() == 0, "without the link");
+    CHECK(chmod(sDir, 0700) == 0, "open it again");
+    fixture_stop();
+    return 0;
+}
+
+/* What a killed worker leaves: a name must not lead to whoever has its slot next */
+static int test_names_left(void)
+{
+    directgate_worker_setup_t setup;
+    directgate_worker_t dead, next;
+    directgate_worker_name_t part, whole;
+    char sBase[DIRECTGATE_WORKER_PATH_MAX], sPart[DIRECTGATE_WORKER_PATH_MAX], sWhole[DIRECTGATE_WORKER_PATH_MAX];
+    XSOCKET nFd = XSOCK_INVALID;
+    uint32_t nSessionId = 0;
+
+    CHECK(make_base(sBase, sizeof(sBase), "id-1") == XSTDOK && make_alias(&part, sPart, "relay1", 0) &&
+        make_alias(&whole, sWhole, "relay1-vps", 0), "names for a device");
+    fill_setup(&setup, sBase);
+    setup.name = part;
+    DirectGate_Worker_Init(&dead, &setup, &g_route);
+    CHECK(DirectGate_Worker_Listen(&dead) == XSTDOK && leads_to(sPart, dead.sPath), "a worker with a name");
+    close(dead.nListenFd);
+    dead.nListenFd = XSOCK_INVALID;
+
+    CHECK(count_links() == 1 && DirectGate_Worker_Attach(part.sBase, NULL, &nFd, &nSessionId) == DIRECTGATE_WORKER_NONE,
+        "killed, it leaves the name, which finds nobody");
+
+    setup.name = whole;
+    DirectGate_Worker_Init(&next, &setup, &g_route);
+    CHECK(DirectGate_Worker_Listen(&next) == XSTDOK && !strcmp(next.sPath, dead.sPath), "the next one has its slot");
+    CHECK(leads_to(sWhole, next.sPath) && count_links() == 1 && access(sPart, F_OK) != 0, "and its own name, not the dead one's");
+
+    /* While a live one's stays where it is, whoever else starts */
+    directgate_worker_t other;
+    CHECK(make_base(sBase, sizeof(sBase), "id-2") == XSTDOK, "another device");
+    fill_setup(&setup, sBase);
+    DirectGate_Worker_Init(&other, &setup, &g_route);
+    CHECK(DirectGate_Worker_Listen(&other) == XSTDOK && leads_to(sWhole, next.sPath), "a live one's name is not cleared away");
+    DirectGate_Worker_Destroy(&other);
+    CHECK(leads_to(sWhole, next.sPath), "nor taken by another that ends");
+    DirectGate_Worker_Destroy(&next);
+    CHECK(count_links() == 0, "it goes with its own");
     return 0;
 }
 
@@ -1699,14 +2010,15 @@ static int test_attach(void)
     uint32_t nSessionId = 0;
 
     CHECK(make_base(sBase, sizeof(sBase), "impostor") == XSTDOK, "a name");
-    CHECK(DirectGate_Worker_Attach(sBase, &nFd, &nSessionId) == DIRECTGATE_WORKER_NONE && nFd == XSOCK_INVALID, "nobody there");
-    CHECK(DirectGate_Worker_Attach("", &nFd, &nSessionId) == DIRECTGATE_WORKER_NONE &&
-        DirectGate_Worker_Attach(sBase, NULL, &nSessionId) == DIRECTGATE_WORKER_NONE, "or nowhere to look");
+    CHECK(DirectGate_Worker_Attach(sBase, NULL, &nFd, &nSessionId) == DIRECTGATE_WORKER_NONE && nFd == XSOCK_INVALID,
+        "nobody there");
+    CHECK(DirectGate_Worker_Attach("", NULL, &nFd, &nSessionId) == DIRECTGATE_WORKER_NONE &&
+        DirectGate_Worker_Attach(sBase, NULL, NULL, &nSessionId) == DIRECTGATE_WORKER_NONE, "or nowhere to look");
 
     char sLong[200];
     memset(sLong, 'x', sizeof(sLong) - 1);
     sLong[sizeof(sLong) - 1] = '\0';
-    CHECK(DirectGate_Worker_Attach(sLong, &nFd, &nSessionId) == DIRECTGATE_WORKER_NONE, "or no path a socket can have");
+    CHECK(DirectGate_Worker_Attach(sLong, NULL, &nFd, &nSessionId) == DIRECTGATE_WORKER_NONE, "or no path a socket can have");
 
     static const struct { char cKind; const char *pBody; const char *pAfter; directgate_worker_attach_t eAttach; } replies[] = {
         { 'R', "{\"status\":\"ok\",\"sessionId\":9}", "", DIRECTGATE_WORKER_ATTACHED },
@@ -1736,7 +2048,7 @@ static int test_attach(void)
         impostor_t impostor = { .nFd = (int)listener.nListenFd, .pReply = reply.pData, .nReply = reply.nUsed };
         xthread_t thread;
         CHECK(XThread_Create(&thread, impostor_thread, &impostor, XFALSE) == XSTDOK, "and answers");
-        directgate_worker_attach_t eAttach = DirectGate_Worker_Attach(sBase, &nFd, &nSessionId);
+        directgate_worker_attach_t eAttach = DirectGate_Worker_Attach(sBase, NULL, &nFd, &nSessionId);
         XThread_Join(&thread);
         XByteBuffer_Clear(&reply);
         DirectGate_Worker_Destroy(&listener);
@@ -1797,7 +2109,7 @@ static int test_strangers(void)
     CHECK(DirectGate_Worker_Listen(&listener) == XSTDOK, "somebody listens there");
 
     g_nStranger = 1;
-    eAttach = DirectGate_Worker_Attach(sBase, &nFd, &nSessionId);
+    eAttach = DirectGate_Worker_Attach(sBase, NULL, &nFd, &nSessionId);
     DirectGate_Worker_Init(&other, &setup, &g_route);
     XSTATUS nStatus = DirectGate_Worker_Listen(&other);
     g_nStranger = 0;
@@ -2046,7 +2358,7 @@ int main(int argc, char *argv[])
     setenv("HOME", g_sHome, 1);
 
     int (*tests[])(void) = { test_frames, test_path, test_setup, test_listen, test_crowd, test_room, test_slots,
-        test_operations, test_refusals, test_peers,
+        test_names, test_names_shared, test_names_refused, test_names_left, test_operations, test_refusals, test_peers,
         test_liveness, test_limits, test_disconnect, test_end, test_flow, test_attach, test_start, test_report, test_self,
         test_descriptors, test_strangers, test_guards };
 
