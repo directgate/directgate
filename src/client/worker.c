@@ -414,9 +414,34 @@ static XSTATUS DirectGate_Worker_Ask(int nFd, const directgate_worker_ask_t *pAs
     return XSTDERR;
 }
 
-static directgate_worker_attach_t DirectGate_Worker_AttachTo(const char *pPath, const directgate_worker_name_t *pName,
-                                                             XSOCKET *pFd, uint32_t *pSessionId)
+static xbool_t DirectGate_Worker_IsSilent(const directgate_worker_silent_t *pSilent, const char *pPath)
 {
+    struct stat st;
+    if (pSilent == NULL || !pSilent->nCount || stat(pPath, &st) != 0) return XFALSE;
+
+    for (uint32_t i = 0; i < pSilent->nCount; i++)
+    {
+        if (pSilent->sockets[i].nDevice == (uint64_t)st.st_dev &&
+            pSilent->sockets[i].nInode == (uint64_t)st.st_ino) return XTRUE;
+    }
+
+    return XFALSE;
+}
+
+static void DirectGate_Worker_AddSilent(directgate_worker_silent_t *pSilent, const char *pPath)
+{
+    struct stat st;
+    if (pSilent == NULL || pSilent->nCount == DIRECTGATE_WORKERS_MAX || stat(pPath, &st) != 0) return;
+
+    pSilent->sockets[pSilent->nCount].nDevice = (uint64_t)st.st_dev;
+    pSilent->sockets[pSilent->nCount++].nInode = (uint64_t)st.st_ino;
+}
+
+static directgate_worker_attach_t DirectGate_Worker_AttachTo(const char *pPath, const directgate_worker_name_t *pName,
+                                                             directgate_worker_silent_t *pSilent, XSOCKET *pFd,
+                                                             uint32_t *pSessionId)
+{
+    if (DirectGate_Worker_IsSilent(pSilent, pPath)) return DIRECTGATE_WORKER_BUSY;
     int nFd = DirectGate_Worker_Connect(pPath);
     if (nFd < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? DIRECTGATE_WORKER_BUSY : DIRECTGATE_WORKER_NONE;
 
@@ -424,6 +449,7 @@ static directgate_worker_attach_t DirectGate_Worker_AttachTo(const char *pPath, 
     const directgate_worker_ask_t ask = { .pOp = "attach", .pName = pName };
     XSTATUS nStatus = DirectGate_Worker_Ask(nFd, &ask, &reply);
     directgate_worker_attach_t eAttach = nStatus == XSTDNON ? DIRECTGATE_WORKER_BUSY : DIRECTGATE_WORKER_NONE;
+    if (nStatus == XSTDNON) DirectGate_Worker_AddSilent(pSilent, pPath);
 
     if (nStatus == XSTDOK)
     {
@@ -440,7 +466,9 @@ static directgate_worker_attach_t DirectGate_Worker_AttachTo(const char *pPath, 
     return eAttach;
 }
 
-directgate_worker_attach_t DirectGate_Worker_Attach(const char *pBase, const directgate_worker_name_t *pName,
+directgate_worker_attach_t DirectGate_Worker_Attach(const char *pBase,
+                                                    const directgate_worker_name_t *pName,
+                                                    directgate_worker_silent_t *pSilent,
                                                     XSOCKET *pFd, uint32_t *pSessionId)
 {
     XCHECK_NL((xstrused(pBase) && pFd != NULL && pSessionId != NULL), DIRECTGATE_WORKER_NONE);
@@ -454,7 +482,7 @@ directgate_worker_attach_t DirectGate_Worker_Attach(const char *pBase, const dir
     for (uint32_t nSlot = 0; nSlot < DIRECTGATE_WORKERS_MAX; nSlot++)
     {
         if (DirectGate_Worker_GetPath(sPath, sizeof(sPath), pBase, nSlot) != XSTDOK) break;
-        directgate_worker_attach_t eSlot = DirectGate_Worker_AttachTo(sPath, pName, pFd, pSessionId);
+        directgate_worker_attach_t eSlot = DirectGate_Worker_AttachTo(sPath, pName, pSilent, pFd, pSessionId);
 
         if (eSlot == DIRECTGATE_WORKER_ATTACHED) return eSlot;
         if (eSlot == DIRECTGATE_WORKER_BUSY) eAttach = eSlot;
@@ -511,14 +539,18 @@ static void DirectGate_Worker_ForEach(const char *pDirPath, xbool_t bLinks, dire
 }
 
 /* Asks one thing of the worker at pPath. XTRUE and the reply, which the caller destroys, when its answer is "ok". */
-static xbool_t DirectGate_Worker_Request(const char *pPath, const char *pOp, const char *pDevice, xjson_t *pReply)
+static xbool_t DirectGate_Worker_Request(const char *pPath, const char *pOp, const char *pDevice,
+                                         directgate_worker_silent_t *pSilent, xjson_t *pReply)
 {
+    if (DirectGate_Worker_IsSilent(pSilent, pPath)) return XFALSE;
     int nFd = DirectGate_Worker_Connect(pPath);
     XCHECK_NL((nFd >= 0), XFALSE);
 
     const directgate_worker_ask_t ask = { .pOp = pOp, .pDevice = pDevice };
     XSTATUS nStatus = DirectGate_Worker_Ask(nFd, &ask, pReply);
     close(nFd);
+
+    if (nStatus == XSTDNON) DirectGate_Worker_AddSilent(pSilent, pPath);
     XCHECK_NL((nStatus == XSTDOK), XFALSE);
 
     if (xstrcmp(XJSON_GetString(XJSON_GetObject(pReply->pRootObj, "status")), "ok")) return XTRUE;
@@ -528,19 +560,21 @@ static xbool_t DirectGate_Worker_Request(const char *pPath, const char *pOp, con
 
 static void DirectGate_Worker_CountLive(const char *pPath, void *pCtx)
 {
+    XCHECK_VOID((pCtx != NULL));
     if (DirectGate_Worker_IsLive(pPath)) (*(uint32_t*)pCtx)++;
 }
 
 typedef struct directgate_worker_rest_ {
-    char sPath[DIRECTGATE_WORKER_PATH_MAX];
     uint64_t nIdleMs;
+    char sPath[DIRECTGATE_WORKER_PATH_MAX];
+    directgate_worker_silent_t *pSilent;
 } directgate_worker_rest_t;
 
 static void DirectGate_Worker_FindLongestIdle(const char *pPath, void *pCtx)
 {
     directgate_worker_rest_t *pRest = (directgate_worker_rest_t*)pCtx;
     xjson_t reply;
-    if (!DirectGate_Worker_Request(pPath, "state", NULL, &reply)) return;
+    if (!DirectGate_Worker_Request(pPath, "state", NULL, pRest->pSilent, &reply)) return;
 
     uint64_t nIdleMs = XJSON_GetU64(XJSON_GetObject(reply.pRootObj, "idleMs"));
     xbool_t bRunning = XJSON_GetBool(XJSON_GetObject(reply.pRootObj, "running")) ? XTRUE : XFALSE;
@@ -551,7 +585,7 @@ static void DirectGate_Worker_FindLongestIdle(const char *pPath, void *pCtx)
     pRest->nIdleMs = nIdleMs;
 }
 
-XSTATUS DirectGate_Worker_MakeRoom(uint32_t nCount)
+XSTATUS DirectGate_Worker_MakeRoom(uint32_t nCount, directgate_worker_silent_t *pSilent)
 {
     char sDir[XPATH_MAX];
     XCHECK_NL((DirectGate_Worker_GetDir(sDir, sizeof(sDir), XFALSE) == XSTDOK), XSTDOK);
@@ -564,12 +598,12 @@ XSTATUS DirectGate_Worker_MakeRoom(uint32_t nCount)
         DirectGate_Worker_ForEach(sDir, XFALSE, DirectGate_Worker_CountLive, &nLive);
         if (nLive < nCount) return XSTDOK;
 
-        directgate_worker_rest_t rest = { "", 0 };
+        directgate_worker_rest_t rest = { .pSilent = pSilent };
         DirectGate_Worker_ForEach(sDir, XFALSE, DirectGate_Worker_FindLongestIdle, &rest);
         if (!xstrused(rest.sPath)) return XSTDNON;
 
         xjson_t reply;
-        if (DirectGate_Worker_Request(rest.sPath, "yield", NULL, &reply)) XJSON_Destroy(&reply);
+        if (DirectGate_Worker_Request(rest.sPath, "yield", NULL, pSilent, &reply)) XJSON_Destroy(&reply);
     }
 
     return XSTDNON;
@@ -615,7 +649,7 @@ static void DirectGate_Worker_CloseOne(const char *pPath, void *pCtx)
 {
     xjson_t reply;
     directgate_worker_tally_t *pTally = (directgate_worker_tally_t*)pCtx;
-    if (DirectGate_Worker_Request(pPath, "close", pTally->pDevice, &reply))
+    if (DirectGate_Worker_Request(pPath, "close", pTally->pDevice, NULL, &reply))
         DirectGate_Worker_Tally(pTally, &reply);
 }
 
@@ -623,7 +657,7 @@ static void DirectGate_Worker_SeeOne(const char *pPath, void *pCtx)
 {
     xjson_t reply;
     directgate_worker_tally_t *pTally = (directgate_worker_tally_t*)pCtx;
-    if (DirectGate_Worker_Request(pPath, "state", NULL, &reply))
+    if (DirectGate_Worker_Request(pPath, "state", NULL, NULL, &reply))
         DirectGate_Worker_Tally(pTally, &reply);
 }
 
@@ -860,15 +894,6 @@ static void DirectGate_Worker_Sweep(const char *pPath, void *pCtx)
     else if (errno == ECONNREFUSED) unlink(pPath);
 }
 
-/* After the sockets: a name that leads to none of them any more. Left there, it would lead to
-   whichever worker has that slot next, and say of the device what was true of it once. */
-static void DirectGate_Worker_SweepLink(const char *pPath, void *pCtx)
-{
-    (void)pCtx;
-    struct stat st;
-    if (stat(pPath, &st) != 0 && errno == ENOENT) unlink(pPath);
-}
-
 /* The socket at sPath, unless a live worker has it: XSTDNON then. A dead one's was cleared away. */
 static XSTATUS DirectGate_Worker_Bind(directgate_worker_t *pWorker)
 {
@@ -938,14 +963,32 @@ static const char* DirectGate_Worker_GetFileName(const char *pPath)
     return pSlash != NULL ? pSlash + 1 : pPath;
 }
 
+static xbool_t DirectGate_Worker_ReadLink(const char *pLink, char *pTarget, size_t nSize)
+{
+    ssize_t nLength = readlink(pLink, pTarget, nSize - 1);
+    pTarget[nLength > 0 ? nLength : 0] = XSTR_NUL;
+    return nLength > 0 ? XTRUE : XFALSE;
+}
+
 static xbool_t DirectGate_Worker_IsLinkTo(const char *pLink, const char *pPath)
 {
     char sTarget[DIRECTGATE_WORKER_PATH_MAX];
-    ssize_t nLength = readlink(pLink, sTarget, sizeof(sTarget) - 1);
-    XCHECK_NL((nLength > 0), XFALSE);
+    return (DirectGate_Worker_ReadLink(pLink, sTarget, sizeof(sTarget)) &&
+            !strcmp(sTarget, DirectGate_Worker_GetFileName(pPath))) ? XTRUE : XFALSE;
+}
 
-    sTarget[nLength] = XSTR_NUL;
-    return !strcmp(sTarget, DirectGate_Worker_GetFileName(pPath)) ? XTRUE : XFALSE;
+/* After the sockets: a name whose socket is gone. Left there, it would lead to whichever worker has that slot next, and
+   say of the device what was true of it once. The socket is what is looked for, not where the name leads: they are only
+   made under the lock, which is held, so one that is gone stays so until the name is too. */
+static void DirectGate_Worker_SweepLink(const char *pPath, void *pCtx)
+{
+    (void)pCtx;
+    char sTarget[DIRECTGATE_WORKER_PATH_MAX], sSocket[XPATH_MAX + DIRECTGATE_WORKER_PATH_MAX];
+    if (!DirectGate_Worker_ReadLink(pPath, sTarget, sizeof(sTarget))) return;
+
+    int nDirLength = (int)(DirectGate_Worker_GetFileName(pPath) - pPath);
+    snprintf(sSocket, sizeof(sSocket), "%.*s%s", nDirLength, pPath, sTarget);
+    if (access(sSocket, F_OK) != 0 && errno == ENOENT) unlink(pPath);
 }
 
 /* The socket under another name, in the same slot: an operation that was given that name finds it as it is */
@@ -1565,10 +1608,11 @@ XSTATUS DirectGate_Worker_GetPath(char *pPath, size_t nSize, const char *pBase, 
 }
 
 directgate_worker_attach_t DirectGate_Worker_Attach(const char *pBase, const directgate_worker_name_t *pName,
-                                                    XSOCKET *pFd, uint32_t *pSessionId)
+                                                    directgate_worker_silent_t *pSilent, XSOCKET *pFd, uint32_t *pSessionId)
 {
     (void)pBase;
     (void)pName;
+    (void)pSilent;
     (void)pFd;
     (void)pSessionId;
     return DIRECTGATE_WORKER_NONE;
@@ -1613,7 +1657,13 @@ void DirectGate_Worker_Init(directgate_worker_t *pWorker, const directgate_worke
     if (pWorker != NULL) memset(pWorker, 0, sizeof(*pWorker));
 }
 
-XSTATUS DirectGate_Worker_MakeRoom(uint32_t nCount) { (void)nCount; return XSTDNON; }
+XSTATUS DirectGate_Worker_MakeRoom(uint32_t nCount, directgate_worker_silent_t *pSilent)
+{
+    (void)nCount;
+    (void)pSilent;
+    return XSTDNON;
+}
+
 void DirectGate_Worker_PrintOpen(void) { }
 
 XSTATUS DirectGate_Worker_Listen(directgate_worker_t *pWorker) { (void)pWorker; return XSTDERR; }

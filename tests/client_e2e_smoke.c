@@ -3883,9 +3883,13 @@ typedef struct {
     const char *pPath;
     xbool_t bIdle;                  /* It can be asked to make room; else an operation is on it */
     uint32_t nSlowMs;               /* How long the first operation waits to be told it is busy; the next are hung up on */
+    xbool_t bStuck;                 /* Whatever it is asked, it does not answer, and does not hang up */
+    int held[8];                    /* Those it keeps waiting */
+    size_t nHeld;
     xthread_t thread;
     int nListener;
     xatomic_t bStop;
+    xatomic_t nAsked;
     xatomic_t nAttaches;
     xatomic_t nYields;
     xatomic_t nConnects;            /* Connections asked of the API by the time it was told to make room */
@@ -3909,6 +3913,9 @@ static void stand_in_answer(stand_in_t *pStandIn, int nPeer)
     /* Only to see whether somebody is there */
     if (nUsed <= DIRECTGATE_WORKER_FRAME_HEADER) return;
     sAsked[nUsed] = '\0';
+
+    XSYNC_ATOMIC_ADD(&pStandIn->nAsked, 1);
+    if (pStandIn->bStuck) return;
 
     const char *pOp = sAsked + DIRECTGATE_WORKER_FRAME_HEADER;
     const char *pReply = pStandIn->bIdle ? sIdle : sAtWork;
@@ -3943,7 +3950,9 @@ static void* stand_in_thread(void *pArg)
         if (nPeer < 0) continue;
 
         stand_in_answer(pStandIn, nPeer);
-        close(nPeer);
+        if (pStandIn->bStuck && pStandIn->nHeld < sizeof(pStandIn->held) / sizeof(pStandIn->held[0]))
+            pStandIn->held[pStandIn->nHeld++] = nPeer;
+        else close(nPeer);
     }
 
     return NULL;
@@ -3962,6 +3971,7 @@ static void stand_in_stop(stand_in_t *pStandIn)
 {
     XSYNC_ATOMIC_SET(&pStandIn->bStop, 1);
     XThread_Join(&pStandIn->thread);
+    for (size_t i = 0; i < pStandIn->nHeld; i++) close(pStandIn->held[i]);
     close(pStandIn->nListener);
     if (!XSYNC_ATOMIC_GET(&pStandIn->nYields)) unlink(pStandIn->pPath);
 }
@@ -4837,6 +4847,51 @@ static int worker_names_password(tty_t *pTty, const char *pCfg, const char *pRoo
     return 0;
 }
 
+/* A worker that is stuck, though its process is there: an operation waits for it once, whatever it calls the device, and
+   then runs on a worker of its own, which is kept. pSocket is where the first worker of this device has its socket. */
+static int worker_names_stuck(tty_t *pTty, const char *pCfg, const char *pRoot, const char *pSocket)
+{
+    const char *byId[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "fail", "3", NULL };
+    const char *byPart[] = { "exec", "-c", pCfg, "test", "fail", "3", NULL };
+    const char *byName[] = { "exec", "-c", pCfg, CLI_DEVICE_NAME, "fail", "3", NULL };
+    const char *drop[] = { "disconnect", "-c", pCfg, NULL };
+    xexec_result_t res;
+
+    reset_outputs();
+    CHECK(cli_run(pTty, byPart, NULL, 0, &res) == 3 && worker_connected(), "a connection that is about to get stuck");
+    XExec_ResultClear(&res);
+    pid_t nWorker = worker_pid(pSocket);
+    CHECK(nWorker > 1 && kill(nWorker, SIGSTOP) == 0, "stop its worker");
+
+    /* Waited for again, it would have this one give up the worker it started, and connect once more for itself */
+    reset_outputs();
+    CHECK(cli_run(pTty, byName, NULL, 0, &res) == 3 && worker_connected(), "one new connection is made, and no more");
+    XExec_ResultClear(&res);
+    CHECK(worker_sockets(pRoot, NULL, 0) == 2, "and kept, beside the one that is stuck");
+    reset_outputs();
+    CHECK(cli_run(pTty, byName, NULL, 0, &res) == 3 && worker_reused(), "so the next operation by that name has it");
+    XExec_ResultClear(&res);
+    CHECK(kill(nWorker, SIGKILL) == 0, "the stuck one goes");
+    uint64_t nDeadlineMs = XTime_GetMonoMs() + 20000U;
+    while (worker_pid(pSocket) && XTime_GetMonoMs() < nDeadlineMs) usleep(20000);
+    CHECK(unlink(pSocket) == 0, "and its socket with it");
+
+    /* With as many as may be, one has to go for the next. The one that did not answer is not asked whether it would. */
+    stand_in_t stuck;
+    CHECK(stand_in_start(&stuck, pSocket, XFALSE), "another that is stuck in its place");
+    stuck.bStuck = XTRUE;
+    reset_outputs();
+    CHECK(cli_run(pTty, byId, NULL, 0, &res) == 3 && worker_connected(), "the one that answers makes room for a new one");
+    XExec_ResultClear(&res);
+    CHECK(XSYNC_ATOMIC_GET(&stuck.nAsked) == 1, "and the other was asked once, all in all");
+    CHECK(worker_sockets(pRoot, NULL, 0) == 2, "there are as many as may be");
+    stand_in_stop(&stuck);
+
+    CHECK(cli_run(pTty, drop, NULL, 0, &res) == 0 && worker_wait_gone(pRoot, 20000), "end it");
+    XExec_ResultClear(&res);
+    return 0;
+}
+
 /* One device, whatever it is called: its worker serves it under every name, and a name is looked up once */
 static int worker_names(tty_t *pTty, const char *pCfg, const char *pRoot)
 {
@@ -4903,6 +4958,8 @@ static int worker_names(tty_t *pTty, const char *pCfg, const char *pRoot)
     CHECK(worker_wait_gone(pRoot, 20000) && !worker_links(pRoot), "with all its names");
 
     CHECK(worker_names_password(pTty, pCfg, pRoot) == 0, "the same of a connection that a password opened");
+
+    CHECK(worker_names_stuck(pTty, pCfg, pRoot, sSocket) == 0, "the same when a worker is stuck");
 
     /* One that takes long to say it is busy is waited for once, and not again when the API has been asked. It has the
        socket the first connection here had: the one to this device that the key opens. */

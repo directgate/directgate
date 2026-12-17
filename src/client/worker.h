@@ -136,14 +136,21 @@ typedef enum directgate_worker_attach_ {
     DIRECTGATE_WORKER_ATTACHED              /* One is this operation's, on pFd */
 } directgate_worker_attach_t;
 
-/* pName, unless it is NULL, is what the device was looked up by just now: the worker
-   answers to it from then on, so that the next operation does not have to look it up */
+/* Workers that are there and do not answer. An operation waits for each of them once, and takes it for busy from
+   then on. They are told apart by their sockets, as the same one may be looked for under several names. */
+typedef struct directgate_worker_silent_ {
+    struct { uint64_t nDevice; uint64_t nInode; } sockets[DIRECTGATE_WORKERS_MAX];
+    uint32_t nCount;
+} directgate_worker_silent_t;
+
+/* pName, unless it is NULL, is what the device was looked up by just now: the worker answers to it from then on,
+   so that the next operation does not have to look it up. pSilent may be NULL too, for one that asks only once. */
 directgate_worker_attach_t DirectGate_Worker_Attach(const char *pBase, const directgate_worker_name_t *pName,
-                                                    XSOCKET *pFd, uint32_t *pSessionId);
+                                                    directgate_worker_silent_t *pSilent, XSOCKET *pFd, uint32_t *pSessionId);
 
 /* Sees to it that there is room for one more worker among nCount, for all devices together: when there is none, the one
    that has waited longest for an operation ends. XSTDNON when every one of them is at work. */
-XSTATUS DirectGate_Worker_MakeRoom(uint32_t nCount);
+XSTATUS DirectGate_Worker_MakeRoom(uint32_t nCount, directgate_worker_silent_t *pSilent);
 
 /* Ends what is kept for a device - by its id, its whole name, or any name an operation found it by - or everything with
    NULL. A connection with an operation on it ends when the operation does. Says what it did on stdout, unless bQuiet.

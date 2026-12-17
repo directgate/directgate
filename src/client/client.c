@@ -3258,29 +3258,32 @@ static void DirectGate_Client_LoadWorkerKey(directgate_client_id_t *pId)
 
 /* Before the API is asked, the device is what was typed. With bChosen it is the one
    PrepareDevice chose, and its worker learns that it goes by what was typed too. */
-static directgate_worker_attach_t DirectGate_Client_AttachWorkerAs(const directgate_client_id_t *pId, xbool_t bChosen,
-                                                                   xbool_t bPassword, XSOCKET *pFd, uint32_t *pSessionId)
+static directgate_worker_attach_t DirectGate_Client_AttachWorkerAs(const directgate_client_id_t *pId,
+                                                                   xbool_t bChosen, xbool_t bPassword,
+                                                                   directgate_worker_silent_t *pSilent,
+                                                                   XSOCKET *pFd, uint32_t *pSessionId)
 {
     const char *pDevice = bChosen ? pId->pCfg->sDeviceId : pId->pCfg->sDeviceQuery;
     char sBase[DIRECTGATE_WORKER_PATH_MAX];
     directgate_worker_name_t name;
 
     if (DirectGate_Client_GetWorkerBase(pId, pDevice, bPassword, sBase, sizeof(sBase)) != XSTDOK) return DIRECTGATE_WORKER_NONE;
-    if (!bChosen) return DirectGate_Worker_Attach(sBase, NULL, pFd, pSessionId);
+    if (!bChosen) return DirectGate_Worker_Attach(sBase, NULL, pSilent, pFd, pSessionId);
 
     if (DirectGate_Client_GetWorkerName(pId, bPassword, &name) != XSTDOK) return DIRECTGATE_WORKER_NONE;
-    return DirectGate_Worker_Attach(sBase, &name, pFd, pSessionId);
+    return DirectGate_Worker_Attach(sBase, &name, pSilent, pFd, pSessionId);
 }
 
 /* Looks for a worker whose connection this operation may use, the way it would sign in itself:
    with the key, when there is one, and then with the password - unless -k ruled that out */
 static directgate_worker_attach_t DirectGate_Client_AttachWorker(const directgate_client_id_t *pId, xbool_t bChosen,
-                                                                 XSOCKET *pFd, uint32_t *pSessionId)
+                                                                 directgate_worker_silent_t *pSilent, XSOCKET *pFd,
+                                                                 uint32_t *pSessionId)
 {
     directgate_worker_attach_t eAttach = DIRECTGATE_WORKER_NONE;
-    if (xstrused(pId->sKey)) eAttach = DirectGate_Client_AttachWorkerAs(pId, bChosen, XFALSE, pFd, pSessionId);
+    if (xstrused(pId->sKey)) eAttach = DirectGate_Client_AttachWorkerAs(pId, bChosen, XFALSE, pSilent, pFd, pSessionId);
     if (eAttach != DIRECTGATE_WORKER_NONE || pId->pCfg->bKeyRequired) return eAttach;
-    return DirectGate_Client_AttachWorkerAs(pId, bChosen, XTRUE, pFd, pSessionId);
+    return DirectGate_Client_AttachWorkerAs(pId, bChosen, XTRUE, pSilent, pFd, pSessionId);
 }
 
 /* Starts a worker for the device Prepare chose, with what it collected to sign in there */
@@ -3336,7 +3339,8 @@ static XSTATUS DirectGate_Client_RunOnWorker(directgate_ctx_t *pCli, directgate_
     XSOCKET nFd = XSOCK_INVALID;
     uint32_t nSessionId = 0;
     uint64_t nStartMs = XTime_GetMonoMs();
-    directgate_worker_attach_t eAttach = DirectGate_Client_AttachWorker(&id, XFALSE, &nFd, &nSessionId);
+    directgate_worker_silent_t silent = { .nCount = 0 };
+    directgate_worker_attach_t eAttach = DirectGate_Client_AttachWorker(&id, XFALSE, &silent, &nFd, &nSessionId);
 
     if (eAttach == DIRECTGATE_WORKER_ATTACHED) return DirectGate_Client_RunLink(pCli, nFd, nSessionId);
     if (g_bFinish) return XSTDERR;
@@ -3348,7 +3352,7 @@ static XSTATUS DirectGate_Client_RunOnWorker(directgate_ctx_t *pCli, directgate_
 
     /* Now that it is known which device that is: it may have a worker under another name,
        and then there is nothing to connect, and no password to ask for */
-    if (!bWaited) eAttach = DirectGate_Client_AttachWorker(&id, XTRUE, &nFd, &nSessionId);
+    if (!bWaited) eAttach = DirectGate_Client_AttachWorker(&id, XTRUE, &silent, &nFd, &nSessionId);
     if (eAttach == DIRECTGATE_WORKER_ATTACHED) return DirectGate_Client_RunLink(pCli, nFd, nSessionId);
     if (g_bFinish) return XSTDERR;
 
@@ -3371,7 +3375,7 @@ static XSTATUS DirectGate_Client_RunOnWorker(directgate_ctx_t *pCli, directgate_
         if (DirectGate_Client_GetWorkerName(&id, bPassword, &name) != XSTDOK) return XSTDNON;
 
         /* Before the account is asked for another session: the one that makes room is a session too */
-        XSTATUS nRoom = DirectGate_Worker_MakeRoom(pCfg->workers.nCount);
+        XSTATUS nRoom = DirectGate_Worker_MakeRoom(pCfg->workers.nCount, &silent);
         if (g_bFinish) return XSTDERR;
 
         if (nRoom != XSTDOK)
@@ -3387,8 +3391,8 @@ static XSTATUS DirectGate_Client_RunOnWorker(directgate_ctx_t *pCli, directgate_
         switch (eVerdict)
         {
             case DIRECTGATE_WORKER_READY:
-                if (DirectGate_Worker_Attach(sBase, NULL, &nFd, &nSessionId) != DIRECTGATE_WORKER_ATTACHED) return XSTDNON;
-                return DirectGate_Client_RunLink(pCli, nFd, nSessionId);
+                eAttach = DirectGate_Worker_Attach(sBase, NULL, &silent, &nFd, &nSessionId);
+                return eAttach == DIRECTGATE_WORKER_ATTACHED ? DirectGate_Client_RunLink(pCli, nFd, nSessionId) : XSTDNON;
             case DIRECTGATE_WORKER_NO_PLACE:
                 pCli->bEnvelopeReady = XTRUE;
                 return XSTDNON;

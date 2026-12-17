@@ -250,6 +250,7 @@ static void serve_some(void)
 typedef struct {
     const char *pBase;
     const directgate_worker_name_t *pName;
+    directgate_worker_silent_t *pSilent;
     XSOCKET nFd;
     uint32_t nSessionId;
     directgate_worker_attach_t eAttach;
@@ -264,7 +265,8 @@ typedef struct {
 static void* attach_thread(void *pArg)
 {
     caller_t *pCaller = (caller_t*)pArg;
-    pCaller->eAttach = DirectGate_Worker_Attach(pCaller->pBase, pCaller->pName, &pCaller->nFd, &pCaller->nSessionId);
+    pCaller->eAttach = DirectGate_Worker_Attach(pCaller->pBase, pCaller->pName, pCaller->pSilent,
+        &pCaller->nFd, &pCaller->nSessionId);
     XSYNC_ATOMIC_SET(&pCaller->bDone, 1);
     return NULL;
 }
@@ -281,15 +283,16 @@ static void* disconnect_thread(void *pArg)
 static void* room_thread(void *pArg)
 {
     caller_t *pCaller = (caller_t*)pArg;
-    pCaller->nRoom = DirectGate_Worker_MakeRoom(pCaller->nCount);
+    pCaller->nRoom = DirectGate_Worker_MakeRoom(pCaller->nCount, pCaller->pSilent);
     XSYNC_ATOMIC_SET(&pCaller->bDone, 1);
     return NULL;
 }
 
 /* Attaches as dg does. The connection, or -1 with *pAttach saying what came instead. */
-static XSOCKET attach_to(const char *pBase, const directgate_worker_name_t *pName, directgate_worker_attach_t *pAttach)
+static XSOCKET attach_past(const char *pBase, const directgate_worker_name_t *pName, directgate_worker_silent_t *pSilent,
+                           directgate_worker_attach_t *pAttach)
 {
-    caller_t caller = { .pBase = pBase, .pName = pName, .nFd = XSOCK_INVALID };
+    caller_t caller = { .pBase = pBase, .pName = pName, .pSilent = pSilent, .nFd = XSOCK_INVALID };
     xthread_t thread;
     if (XThread_Create(&thread, attach_thread, &caller, XFALSE) != XSTDOK) return XSOCK_INVALID;
 
@@ -298,6 +301,11 @@ static XSOCKET attach_to(const char *pBase, const directgate_worker_name_t *pNam
 
     *pAttach = caller.eAttach;
     return caller.eAttach == DIRECTGATE_WORKER_ATTACHED && caller.nSessionId == WORKER_SID ? caller.nFd : XSOCK_INVALID;
+}
+
+static XSOCKET attach_to(const char *pBase, const directgate_worker_name_t *pName, directgate_worker_attach_t *pAttach)
+{
+    return attach_past(pBase, pName, NULL, pAttach);
 }
 
 static XSOCKET attach(directgate_worker_attach_t *pAttach)
@@ -348,15 +356,20 @@ static const char* disconnect_says(const char *pDevice)
     return sSaid;
 }
 
-static XSTATUS make_room(uint32_t nCount)
+static XSTATUS make_room_past(uint32_t nCount, directgate_worker_silent_t *pSilent)
 {
-    caller_t caller = { .nCount = nCount, .nRoom = XSTDERR };
+    caller_t caller = { .nCount = nCount, .pSilent = pSilent, .nRoom = XSTDERR };
     xthread_t thread;
     if (XThread_Create(&thread, room_thread, &caller, XFALSE) != XSTDOK) return XSTDERR;
 
     while (!XSYNC_ATOMIC_GET(&caller.bDone)) serve();
     XThread_Join(&thread);
     return caller.nRoom;
+}
+
+static XSTATUS make_room(uint32_t nCount)
+{
+    return make_room_past(nCount, NULL);
 }
 
 /* ---- the other side, byte by byte ---- */
@@ -995,7 +1008,7 @@ static int test_room(void)
         xthread_t thread;
         CHECK(XThread_Create(&thread, impostor_thread, &impostor, XFALSE) == XSTDOK, "that answers everybody");
 
-        XSTATUS nRoom = DirectGate_Worker_MakeRoom(1);
+        XSTATUS nRoom = DirectGate_Worker_MakeRoom(1, NULL);
         XSYNC_ATOMIC_SET(&impostor.bEnough, 1);
         close(raw_connect(stays.sPath));
         XThread_Join(&thread);
@@ -1054,7 +1067,7 @@ static int test_slots(void)
     uint32_t nSessionId = 0;
     XSOCKET nNone = XSOCK_INVALID;
     uint64_t nStartMs = XTime_GetMonoMs();
-    CHECK(DirectGate_Worker_Attach(sBase, NULL, &nNone, &nSessionId) == DIRECTGATE_WORKER_BUSY && nNone == XSOCK_INVALID,
+    CHECK(DirectGate_Worker_Attach(sBase, NULL, NULL, &nNone, &nSessionId) == DIRECTGATE_WORKER_BUSY && nNone == XSOCK_INVALID,
         "a worker that does not answer is as good as busy");
     CHECK(XTime_GetMonoMs() - nStartMs >= DIRECTGATE_WORKER_REPLY_MS - 1000U, "once it has had its time to");
 
@@ -1338,7 +1351,7 @@ static int test_names_left(void)
     close(dead.nListenFd);
     dead.nListenFd = XSOCK_INVALID;
 
-    CHECK(count_links() == 1 && DirectGate_Worker_Attach(part.sBase, NULL, &nFd, &nSessionId) == DIRECTGATE_WORKER_NONE,
+    CHECK(count_links() == 1 && DirectGate_Worker_Attach(part.sBase, NULL, NULL, &nFd, &nSessionId) == DIRECTGATE_WORKER_NONE,
         "killed, it leaves the name, which finds nobody");
 
     setup.name = whole;
@@ -1356,6 +1369,75 @@ static int test_names_left(void)
     CHECK(leads_to(sWhole, next.sPath), "nor taken by another that ends");
     DirectGate_Worker_Destroy(&next);
     CHECK(count_links() == 0, "it goes with its own");
+    return 0;
+}
+
+/* ---- one that never answers ---- */
+
+/* How many have asked something of a socket nobody serves. Those that only looked whether somebody is there have not. */
+static int count_asked(XSOCKET nListener)
+{
+    char sHello[256];
+    int nFd, nAsked = 0;
+
+    while ((nFd = accept(nListener, NULL, NULL)) >= 0)
+    {
+        if (recv(nFd, sHello, sizeof(sHello), MSG_DONTWAIT) > 0) nAsked++;
+        close(nFd);
+    }
+
+    return nAsked;
+}
+
+/* A worker that is stuck: an operation waits for it once, and not again - not for another name of the same device,
+   nor when it makes room, nor when it attaches to the worker it has started instead */
+static int test_silent(void)
+{
+    directgate_worker_attach_t eAttach;
+    directgate_worker_setup_t setup;
+    directgate_worker_t stuck;
+    directgate_worker_silent_t first = { .nCount = 0 }, second = { .nCount = 0 }, full = { .nCount = DIRECTGATE_WORKERS_MAX };
+    char sBase[DIRECTGATE_WORKER_PATH_MAX], sLink[DIRECTGATE_WORKER_PATH_MAX];
+
+    CHECK(make_base(sBase, sizeof(sBase), "box") == XSTDOK, "a name");
+    fill_setup(&setup, sBase);
+    CHECK(make_alias(&setup.name, sLink, "relay1", 0), "and another for the same");
+    DirectGate_Worker_Init(&stuck, &setup, &g_route);
+    CHECK(DirectGate_Worker_Listen(&stuck) == XSTDOK && leads_to(sLink, stuck.sPath), "a worker that answers nobody");
+
+    /* All at once, as each of them waits as long as it may */
+    caller_t callers[] = {
+        { .pBase = setup.name.sBase, .pSilent = &first, .nFd = XSOCK_INVALID },
+        { .pBase = sBase, .pSilent = &full, .nFd = XSOCK_INVALID },
+        { .nCount = 1, .pSilent = &second, .nRoom = XSTDERR }
+    };
+
+    xthread_t threads[XARR_SIZE(callers)];
+    for (size_t i = 0; i < XARR_SIZE(callers); i++)
+        CHECK(XThread_Create(&threads[i], i < 2 ? attach_thread : room_thread, &callers[i], XFALSE) == XSTDOK, "ask it");
+
+    for (size_t i = 0; i < XARR_SIZE(callers); i++) XThread_Join(&threads[i]);
+    CHECK(callers[0].eAttach == DIRECTGATE_WORKER_BUSY && first.nCount == 1, "one that wants it waits, and remembers");
+    CHECK(callers[1].eAttach == DIRECTGATE_WORKER_BUSY && full.nCount == DIRECTGATE_WORKERS_MAX, "unless it has no room to");
+    CHECK(callers[2].nRoom == XSTDNON && second.nCount == 1, "and so does one that wants its place");
+    CHECK(count_asked(stuck.nListenFd) == 3, "each has asked it once");
+    CHECK(attach_past(sBase, NULL, &first, &eAttach) == XSOCK_INVALID && eAttach == DIRECTGATE_WORKER_BUSY,
+        "from then on it is as good as busy");
+
+    /* With a worker that does answer in the next slot */
+    CHECK(fixture_start(XTRUE) == 0 && strstr(g_fx.worker.sPath, "-1.sock") != NULL, "another for the same device");
+    XSOCKET nFd = attach_past(sBase, NULL, &first, &eAttach);
+    CHECK(nFd != XSOCK_INVALID && g_fx.worker.pLink != NULL, "goes to the one that waited by another name");
+    CHECK(make_room_past(2, &first) == XSTDNON && !g_fx.worker.bOver, "there is no room while it is at work");
+    CHECK(let_go(nFd), "that one is done");
+    nFd = attach_past(sBase, NULL, &second, &eAttach);
+    CHECK(nFd != XSOCK_INVALID && let_go(nFd), "and to the one that had waited for room");
+    CHECK(make_room_past(2, &first) == XSTDOK && g_fx.worker.bOver, "idle, it makes room");
+    CHECK(count_asked(stuck.nListenFd) == 0 && first.nCount == 1, "and none of that was asked of the one that is stuck");
+    fixture_stop();
+
+    DirectGate_Worker_Destroy(&stuck);
+    CHECK(attach_past(sBase, NULL, &first, &eAttach) == XSOCK_INVALID && eAttach == DIRECTGATE_WORKER_NONE, "gone, it is none");
     return 0;
 }
 
@@ -2010,15 +2092,16 @@ static int test_attach(void)
     uint32_t nSessionId = 0;
 
     CHECK(make_base(sBase, sizeof(sBase), "impostor") == XSTDOK, "a name");
-    CHECK(DirectGate_Worker_Attach(sBase, NULL, &nFd, &nSessionId) == DIRECTGATE_WORKER_NONE && nFd == XSOCK_INVALID,
+    CHECK(DirectGate_Worker_Attach(sBase, NULL, NULL, &nFd, &nSessionId) == DIRECTGATE_WORKER_NONE && nFd == XSOCK_INVALID,
         "nobody there");
-    CHECK(DirectGate_Worker_Attach("", NULL, &nFd, &nSessionId) == DIRECTGATE_WORKER_NONE &&
-        DirectGate_Worker_Attach(sBase, NULL, NULL, &nSessionId) == DIRECTGATE_WORKER_NONE, "or nowhere to look");
+    CHECK(DirectGate_Worker_Attach("", NULL, NULL, &nFd, &nSessionId) == DIRECTGATE_WORKER_NONE &&
+        DirectGate_Worker_Attach(sBase, NULL, NULL, NULL, &nSessionId) == DIRECTGATE_WORKER_NONE, "or nowhere to look");
 
     char sLong[200];
     memset(sLong, 'x', sizeof(sLong) - 1);
     sLong[sizeof(sLong) - 1] = '\0';
-    CHECK(DirectGate_Worker_Attach(sLong, NULL, &nFd, &nSessionId) == DIRECTGATE_WORKER_NONE, "or no path a socket can have");
+    CHECK(DirectGate_Worker_Attach(sLong, NULL, NULL, &nFd, &nSessionId) == DIRECTGATE_WORKER_NONE,
+        "or no path a socket can have");
 
     static const struct { char cKind; const char *pBody; const char *pAfter; directgate_worker_attach_t eAttach; } replies[] = {
         { 'R', "{\"status\":\"ok\",\"sessionId\":9}", "", DIRECTGATE_WORKER_ATTACHED },
@@ -2048,7 +2131,7 @@ static int test_attach(void)
         impostor_t impostor = { .nFd = (int)listener.nListenFd, .pReply = reply.pData, .nReply = reply.nUsed };
         xthread_t thread;
         CHECK(XThread_Create(&thread, impostor_thread, &impostor, XFALSE) == XSTDOK, "and answers");
-        directgate_worker_attach_t eAttach = DirectGate_Worker_Attach(sBase, NULL, &nFd, &nSessionId);
+        directgate_worker_attach_t eAttach = DirectGate_Worker_Attach(sBase, NULL, NULL, &nFd, &nSessionId);
         XThread_Join(&thread);
         XByteBuffer_Clear(&reply);
         DirectGate_Worker_Destroy(&listener);
@@ -2109,7 +2192,7 @@ static int test_strangers(void)
     CHECK(DirectGate_Worker_Listen(&listener) == XSTDOK, "somebody listens there");
 
     g_nStranger = 1;
-    eAttach = DirectGate_Worker_Attach(sBase, NULL, &nFd, &nSessionId);
+    eAttach = DirectGate_Worker_Attach(sBase, NULL, NULL, &nFd, &nSessionId);
     DirectGate_Worker_Init(&other, &setup, &g_route);
     XSTATUS nStatus = DirectGate_Worker_Listen(&other);
     g_nStranger = 0;
@@ -2358,9 +2441,9 @@ int main(int argc, char *argv[])
     setenv("HOME", g_sHome, 1);
 
     int (*tests[])(void) = { test_frames, test_path, test_setup, test_listen, test_crowd, test_room, test_slots,
-        test_names, test_names_shared, test_names_refused, test_names_left, test_operations, test_refusals, test_peers,
-        test_liveness, test_limits, test_disconnect, test_end, test_flow, test_attach, test_start, test_report, test_self,
-        test_descriptors, test_strangers, test_guards };
+        test_names, test_names_shared, test_names_refused, test_names_left, test_silent, test_operations, test_refusals,
+        test_peers, test_liveness, test_limits, test_disconnect, test_end, test_flow, test_attach, test_start, test_report,
+        test_self, test_descriptors, test_strangers, test_guards };
 
     int nFailed = 0;
     for (size_t i = 0; i < XARR_SIZE(tests) && !nFailed; i++) nFailed = tests[i]();
