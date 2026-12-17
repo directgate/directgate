@@ -216,6 +216,13 @@ if(UNIX AND NOT APPLE)
     add_dependencies(client_e2e_smoke shim_no_hardlinks)
     set_tests_properties(client_e2e_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS "e2e")
 
+    # The same host and API, with workers: operations on the connections they keep open, and then how those are
+    # opened and lost
+    add_test(NAME client_workers_e2e_smoke COMMAND client_e2e_smoke workers)
+    add_test(NAME client_workers_ends_e2e_smoke COMMAND client_e2e_smoke workers-ends)
+    set_tests_properties(client_workers_e2e_smoke client_workers_ends_e2e_smoke PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS "e2e")
+
     directgate_smoke(openh264_smoke ${AGENT_DIR}/desktop/openh264.c)
     target_include_directories(openh264_smoke PRIVATE ${AGENT_DIR}/openh264)
     target_link_libraries(openh264_smoke PRIVATE ${CMAKE_DL_LIBS})
@@ -474,14 +481,26 @@ directgate_smoke(client_mcp_smoke     ${CLIENT_DIR}/mcp.c)
 # and everything dg refuses.
 if(NOT WIN32)
     directgate_smoke(client_io_smoke ${CLIENT_DIR}/config.c ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/login.c
-        ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/mcp.c ${CLIENT_DIR}/webapi.c)
+        ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/mcp.c ${CLIENT_DIR}/worker.c
+        ${CLIENT_DIR}/webapi.c)
     directgate_smoke(client_guards_smoke ${CLIENT_DIR}/config.c ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/login.c
-        ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/mcp.c ${CLIENT_DIR}/webapi.c)
+        ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/mcp.c ${CLIENT_DIR}/worker.c
+        ${CLIENT_DIR}/webapi.c)
 endif()
 
 # cp -r and mv between the two sides, against a stand-in device acting on a real directory
 if(NOT WIN32)
     directgate_smoke(client_tree_smoke ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/tree.c)
+endif()
+
+# Workers, which keep connections open between commands: one on a real event loop and socket, with a stand-in for the
+# route to the device and a clock the test turns. Unix only, as the feature is.
+if(NOT WIN32)
+    directgate_smoke(client_worker_smoke ${CLIENT_DIR}/worker.c)
+    if(NOT APPLE)
+        # Another user at the other end of a socket, without one
+        target_link_options(client_worker_smoke PRIVATE -Wl,--wrap=getsockopt)
+    endif()
 endif()
 
 # The client sources include their neighbour headers by bare name

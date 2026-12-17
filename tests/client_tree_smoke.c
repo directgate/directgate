@@ -126,6 +126,7 @@ static struct {
     /* Interrupts and sends that fail */
     int nInterruptAt;                   /* run() interrupts once this many requests reached the device */
     int nCloseAt;                       /* ... or the session closes */
+    int nErrorAt;                       /* ... or the device reports an error of its session, and goes on answering */
     xbool_t bCloseOnDelete;             /* ... the session closes as the first delete reaches the device */
     int nFailSendAt;                    /* dg's send number n fails */
     int nSends;
@@ -444,6 +445,33 @@ static void clear_faults(void)
     DirectGate_Transfer_Init(&g_host.up);
 }
 
+/* Whether the last run() ended with the device's last word - what a connection kept open goes by to take the next
+   operation - and how many ended so while the device was not done with them, or succeeded without it */
+static xbool_t g_bSettled;
+static int g_nMissettled;
+
+static void check_settled(const directgate_remote_t *pRemote, int nCode)
+{
+    directgate_pkg_t pkg;
+    g_bSettled = DirectGate_Remote_IsSettled(pRemote);
+    xbool_t bWrong = (nCode == 0 && !g_bSettled) ? XTRUE : XFALSE;
+
+    /* Whatever was still on its way to the device must be nothing it answers, or keeps waiting for more of */
+    while (g_bSettled && queue_pop(&g_toHost, &pkg))
+    {
+        if (pkg.header.eType == DIRECTGATE_PKG_MANAGER) host_manager(&pkg);
+        else if (pkg.header.eType == DIRECTGATE_PKG_FILE) host_file(&pkg);
+        DirectGate_Package_Clear(&pkg);
+    }
+
+    if (g_bSettled && (!queue_empty(&g_toClient) || g_host.up.eState == XTRANSFER_STATE_RECEIVING)) bWrong = XTRUE;
+    if (!bWrong) return;
+
+    fprintf(stderr, "client_tree_smoke: code(%d), settled(%d), but the device is %s. dg said:\n%.*s\n", nCode, g_bSettled,
+        g_bSettled ? "not done" : "done", (int)g_err.nUsed, g_err.pData != NULL ? (const char*)g_err.pData : "");
+    g_nMissettled++;
+}
+
 static const char* said(void)
 {
     static char sText[256 * 1024];
@@ -514,6 +542,15 @@ static int run(const char *pOp, const char *pOpt1, const char *pOpt2, const char
                 continue;
             }
 
+            if (g_host.nErrorAt && g_host.nRequests >= g_host.nErrorAt)
+            {
+                g_host.nErrorAt = 0;
+                xjson_obj_t *pError = DirectGate_Proto_BuildError("not understood", 1);
+                host_send(pError, NULL, 0, NULL);
+                XJSON_FreeObject(pError);
+                continue;
+            }
+
             if (queue_pop(&g_toHost, &pkg))
             {
                 if (pkg.header.eType == DIRECTGATE_PKG_MANAGER) host_manager(&pkg);
@@ -539,6 +576,7 @@ static int run(const char *pOp, const char *pOpt1, const char *pOpt2, const char
     }
     else nCode = DirectGate_Remote_ExitCode(&remote);
 
+    check_settled(&remote, nCode);
     DirectGate_Remote_Clear(&remote);
     DirectGate_Remote_ReqClear(&req);
     DirectGate_Transfer_Destroy(&g_host.up);
@@ -1239,6 +1277,7 @@ static int test_interrupts(void)
     g_host.nInterruptAt = 6;
     CHECK(run("mv", NULL, NULL, spec("src"), local("out")) == 1 && strstr(said(), "interrupted") != NULL &&
           strstr(said(), "nothing was removed") != NULL, "an interrupted move says the source is whole");
+    CHECK(!g_bSettled, "the device may still be at it: its connection takes nothing after that");
     CHECK(same_tree(dev("src"), dev("src"), 0) && exists(dev("src/readme.txt")) && leftovers(g_sLocal) == 0,
         "and it is, with nothing half-written left");
 
@@ -1248,6 +1287,15 @@ static int test_interrupts(void)
     g_host.nInterruptAt = 1;
     CHECK(run("cp", "-r", NULL, local("src"), spec("out")) == 1 && strstr(said(), "interrupted") != NULL,
         "an interrupted copy fails");
+    CHECK(!g_bSettled, "with a request of it still out");
+
+    /* An error of the session, with the answer to a request behind it */
+    fresh();
+    CHECK(make_tree(local("src")), "make the local tree");
+    g_host.nErrorAt = 1;
+    CHECK(run("cp", "-r", NULL, local("src"), spec("out")) == 1 && strstr(said(), "not understood") != NULL,
+        "a copy whose session has an error fails");
+    CHECK(!g_bSettled, "and leaves an answer on its way");
 
     /* Interrupted mid-upload */
     fresh();
@@ -1255,6 +1303,7 @@ static int test_interrupts(void)
     g_host.nInterruptAt = 4;
     CHECK(run("cp", "-r", NULL, local("src"), spec("out")) == 1 && strstr(said(), "holds an incomplete copy") != NULL,
         "and says the copy is incomplete");
+    CHECK(!g_bSettled, "half an upload is not the end of one");
 
     /* The session ends while the source is being removed */
     fresh();
@@ -1319,6 +1368,8 @@ static int test_guards(void)
     DirectGate_Tree_Clear(NULL);
     DirectGate_Tree_Clear(&bare);
     CHECK(!DirectGate_Remote_IsSending(NULL), "no operation is sending");
+    CHECK(!DirectGate_Remote_IsSettled(NULL) && !DirectGate_Remote_IsSettled(&bare) && !DirectGate_Tree_IsSettled(NULL) &&
+        !DirectGate_Tree_IsSettled(&bare), "nothing has ended, so nothing has ended well");
     return 0;
 }
 
@@ -1343,6 +1394,7 @@ int main(void)
     if (!nStatus) nStatus = test_put();
     if (!nStatus) nStatus = test_move_put();
     if (!nStatus) nStatus = test_interrupts();
+    if (!nStatus && g_nMissettled) nStatus = 1;
     if (!nStatus && g_bEscaped)
     {
         fprintf(stderr, "client_tree_smoke: dg asked the device for a path outside the one it was given\n");

@@ -556,10 +556,12 @@ static int help_cases(const char *pRoot)
 
     const char *pWords[] = {
         "USAGE", "login", "logout", "whoami", "devices", "exec ", "cp ", "cp -r", "ls ", "rm ", "mkdir ", "mv ",
-        "session ", "mcp ", "--root", "--help", "dg help", "<device>:<path>", "list_devices", "list_directory",
+        "session ", "mcp ", "disconnect ", "--root", "--help", "dg help", "<device>:<path>", "list_devices", "list_directory",
         "read_file", "write_file", "upload", "download", "remove", "make_directory", "move", "disconnect", "keep_open",
         "{\"ready\":true}", "\"argv\"", "\"stdin\"", "\"max\"", "\"exitCode\"", "\"truncated\"", "255", "137",
         "128+N", "stderr", "SHA-256", "DIRECTGATE_API_URL", "DIRECTGATE_WEB_URL", "NO_COLOR", "EXAMPLES",
+        "WORKERS - LINUX", "\"workers\": {\"count\": 2, \"idleSec\": 300, \"maxSec\": 1800}", "\"enabled\": false",
+        "DIRECTGATE_WORKERS",
         "~/.config/directgate/client.json", "~/.config/directgate/auth/key.json", "~/.config/directgate/devices"
     };
 
@@ -569,6 +571,149 @@ static int help_cases(const char *pRoot)
         CHECK(strstr(sHelp, pWords[i]) != NULL, "the help names every command, tool and rule");
     }
 
+    return 0;
+}
+
+/* workers: off until asked for, and what is asked for either makes sense or is no config at all */
+static int workers_cases(const char *pRoot)
+{
+    directgate_cfg_t cfg;
+    char sPath[XPATH_MAX], sText[512];
+    snprintf(sPath, sizeof(sPath), "%s/workers.json", pRoot);
+
+    DirectGate_InitConfig(&cfg);
+    CHECK(!cfg.workers.bEnabled && cfg.workers.nIdleSec == 300 && cfg.workers.nMaxSec == 1800, "there are none by default");
+    CHECK(cfg.workers.nCount == 2, "and turned on they are two, which leaves a free plan one of its three sessions");
+
+    static const struct { const char *pWorkers; xbool_t bOk, bEnabled; uint32_t nIdleSec, nMaxSec; } cases[] = {
+        { "{\"enabled\":true}", XTRUE, XTRUE, 300, 1800 },
+        { "{\"enabled\":false}", XTRUE, XFALSE, 300, 1800 },
+        { "{}", XTRUE, XFALSE, 300, 1800 },
+        { "{\"idleSec\":60}", XTRUE, XFALSE, 60, 1800 },
+        { "{\"count\":1,\"idleSec\":1,\"maxSec\":1}", XTRUE, XTRUE, 1, 1 },
+        { "{\"count\":1,\"idleSec\":1800,\"maxSec\":1800}", XTRUE, XTRUE, 1800, 1800 },
+        { "{\"count\":1,\"idleSec\":0}", XFALSE, 0, 0, 0 },
+        { "{\"count\":1,\"idleSec\":1801}", XFALSE, 0, 0, 0 },
+        { "{\"count\":1,\"idleSec\":-1}", XFALSE, 0, 0, 0 },
+        { "{\"count\":1,\"idleSec\":4294967297}", XFALSE, 0, 0, 0 },
+        { "{\"count\":1,\"idleSec\":\"60\"}", XFALSE, 0, 0, 0 },
+        { "{\"count\":1,\"idleSec\":null}", XFALSE, 0, 0, 0 },
+        { "{\"count\":1,\"maxSec\":0}", XFALSE, 0, 0, 0 },
+        { "{\"count\":1,\"maxSec\":86400}", XFALSE, 0, 0, 0 },
+        { "{\"enabled\":\"yes\"}", XFALSE, 0, 0, 0 },
+        { "{\"enabled\":1}", XFALSE, 0, 0, 0 },
+        { "{\"enabled\":null}", XFALSE, 0, 0, 0 },
+        { "true", XFALSE, 0, 0, 0 },
+        { "2", XFALSE, 0, 0, 0 },
+        { "[]", XFALSE, 0, 0, 0 }
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        snprintf(sText, sizeof(sText), "{\"workers\":%s}", cases[i].pWorkers);
+        CHECK(write_text(sPath, sText), "write a config with workers");
+        DirectGate_InitConfig(&cfg);
+
+        xbool_t bOk = DirectGate_LoadConfig(&cfg, sPath);
+        if (bOk != cases[i].bOk) fprintf(stderr, "client_config_smoke: workers %s\n", cases[i].pWorkers);
+        CHECK(bOk == cases[i].bOk, "workers load when they make sense, and only then");
+        if (!bOk) continue;
+
+        if (cfg.workers.bEnabled != cases[i].bEnabled) fprintf(stderr, "client_config_smoke: workers %s\n", cases[i].pWorkers);
+        CHECK(cfg.workers.bEnabled == cases[i].bEnabled && cfg.workers.nIdleSec == cases[i].nIdleSec &&
+            cfg.workers.nMaxSec == cases[i].nMaxSec, "with what it says, and the defaults for what it does not");
+    }
+
+    /* The count turns them on and off by itself, and "enabled" beside it only off. A count that is no number, or too large
+       for one, is not a 0: it is told about, not taken for a way to turn them off. */
+    static const struct { const char *pWorkers; xbool_t bOk, bEnabled; uint32_t nCount; } counts[] = {
+        { "{\"count\":1}", XTRUE, XTRUE, 1 },
+        { "{\"count\":16}", XTRUE, XTRUE, 16 },
+        { "{\"count\":0}", XTRUE, XFALSE, 0 },
+        { "{\"enabled\":true}", XTRUE, XTRUE, 2 },
+        { "{\"enabled\":true,\"count\":5}", XTRUE, XTRUE, 5 },
+        { "{\"enabled\":true,\"count\":0}", XTRUE, XFALSE, 0 },
+        { "{\"enabled\":false,\"count\":5}", XTRUE, XFALSE, 5 },
+        { "{\"enabled\":false,\"count\":0}", XTRUE, XFALSE, 0 },
+        { "{\"count\":17}", XFALSE, XFALSE, 0 },
+        { "{\"count\":-1}", XFALSE, XFALSE, 0 },
+        { "{\"count\":4294967296}", XFALSE, XFALSE, 0 },
+        { "{\"count\":4294967298}", XFALSE, XFALSE, 0 },
+        { "{\"count\":99999999999999999999}", XFALSE, XFALSE, 0 },
+        { "{\"count\":0.5}", XFALSE, XFALSE, 0 },
+        { "{\"count\":\"0\"}", XFALSE, XFALSE, 0 },
+        { "{\"count\":\"4\"}", XFALSE, XFALSE, 0 },
+        { "{\"count\":true}", XFALSE, XFALSE, 0 },
+        { "{\"count\":false}", XFALSE, XFALSE, 0 },
+        { "{\"count\":null}", XFALSE, XFALSE, 0 },
+        { "{\"count\":[]}", XFALSE, XFALSE, 0 },
+        { "{\"enabled\":false,\"count\":17}", XFALSE, XFALSE, 0 }
+    };
+
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++)
+    {
+        snprintf(sText, sizeof(sText), "{\"workers\":%s}", counts[i].pWorkers);
+        CHECK(write_text(sPath, sText), "write a config that says how many");
+        DirectGate_InitConfig(&cfg);
+
+        xbool_t bOk = DirectGate_LoadConfig(&cfg, sPath);
+        xbool_t bRight = bOk == counts[i].bOk &&
+            (!bOk || (cfg.workers.bEnabled == counts[i].bEnabled && cfg.workers.nCount == counts[i].nCount));
+
+        if (!bRight) fprintf(stderr, "client_config_smoke: workers %s\n", counts[i].pWorkers);
+        CHECK(bRight, "a count turns them on, 0 and \"enabled\": false turn them off, and what is no count is no config");
+    }
+
+    /* A config that does not load is not one to go on with */
+    CHECK(write_text(sPath, "{\"workers\":{\"count\":2,\"idleSec\":0}}"), "write one that makes no sense");
+    char *badArgs[] = { (char*)"directgate", (char*)"-c", sPath, (char*)"devices" };
+    CHECK(DirectGate_ParseArgs(&cfg, 4, badArgs) == XSTDEXC, "workers that make no sense stop dg");
+
+    /* The environment's count goes over the config, both ways; what is no count is no answer. nOver is over a config with
+       none, nOn over one with 3, and nOff over one that has them turned off - 0 where there are none. */
+    static const struct { const char *pValue; uint32_t nOver, nOn, nOff; } envs[] = {
+        { NULL, 0, 3, 0 }, { "", 0, 3, 0 }, { "1", 1, 1, 1 }, { "16", 16, 16, 16 }, { "0", 0, 0, 0 },
+        { "17", 0, 3, 0 }, { "-1", 0, 3, 0 }, { "+1", 0, 3, 0 }, { " 1", 0, 3, 0 }, { "1x", 0, 3, 0 },
+        { "yes", 0, 3, 0 }, { "99999999999999999999", 0, 3, 0 }
+    };
+
+    for (size_t i = 0; i < sizeof(envs) / sizeof(envs[0]); i++)
+    {
+        if (envs[i].pValue != NULL) setenv("DIRECTGATE_WORKERS", envs[i].pValue, 1);
+        else unsetenv("DIRECTGATE_WORKERS");
+
+        DirectGate_InitConfig(&cfg);
+        DirectGate_ApplyEnvConfig(&cfg);
+        CHECK((cfg.workers.bEnabled ? cfg.workers.nCount : 0) == envs[i].nOver, "DIRECTGATE_WORKERS over a config that has none");
+
+        static const char *pConfigs[] = { "{\"workers\":{\"count\":3,\"idleSec\":42}}",
+            "{\"workers\":{\"enabled\":false,\"count\":3,\"idleSec\":42}}" };
+        const uint32_t nExpected[] = { envs[i].nOn, envs[i].nOff };
+
+        for (size_t j = 0; j < sizeof(pConfigs) / sizeof(pConfigs[0]); j++)
+        {
+            char *goodArgs[] = { (char*)"directgate", (char*)"-c", sPath, (char*)"devices" };
+            CHECK(write_text(sPath, pConfigs[j]), "write one that does");
+            DirectGate_InitConfig(&cfg);
+            CHECK(DirectGate_ParseArgs(&cfg, 4, goodArgs) == XSTDOK && cfg.workers.nIdleSec == 42, "the rest is the config's");
+            CHECK((cfg.workers.bEnabled ? cfg.workers.nCount : 0) == nExpected[j], "and how many is the environment's, if given");
+        }
+    }
+
+    unsetenv("DIRECTGATE_WORKERS");
+
+    /* dg disconnect takes a device or nothing, as dg's other verbs do */
+    directgate_cmd_t eCommand = DIRECTGATE_CMD_CONNECT;
+    CHECK(DirectGate_ParseCommand("disconnect", &eCommand) && eCommand == DIRECTGATE_CMD_DISCONNECT, "disconnect is a command");
+    char *dropArgs[] = { (char*)"directgate", (char*)"disconnect", (char*)"-c", sPath, (char*)"homelab" };
+    DirectGate_InitConfig(&cfg);
+    CHECK(DirectGate_ParseArgs(&cfg, 5, dropArgs) == XSTDOK && cfg.eCommand == DIRECTGATE_CMD_DISCONNECT &&
+        strcmp(cfg.sDeviceQuery, "homelab") == 0, "disconnect takes a device");
+    DirectGate_InitConfig(&cfg);
+    CHECK(DirectGate_ParseArgs(&cfg, 4, dropArgs) == XSTDOK && cfg.eCommand == DIRECTGATE_CMD_DISCONNECT &&
+        !cfg.sDeviceQuery[0], "or none");
+
+    unlink(sPath);
     return 0;
 }
 
@@ -751,6 +896,7 @@ int main(void)
     opterr = 1;
 
     CHECK(help_cases(sRoot) == 0, "the help");
+    CHECK(workers_cases(sRoot) == 0, "workers");
 
     /* A config that does not load is a failure the caller exits on, not a
        finished command: it used to come back as XSTDNON and dg exited 0. */

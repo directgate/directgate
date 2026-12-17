@@ -136,6 +136,7 @@ typedef struct directgate_remote_ {
     xbool_t bOpenDone;
     xbool_t bEofSent;
     xbool_t bDone;
+    xbool_t bSettled;                       /* The host gave its last word on it: nothing of it is left there */
 } directgate_remote_t;
 
 /* "exec", "cp", "rm", "mkdir", "mv": XTRUE and the operation, or XFALSE when pArg is none of them ("ls" is the
@@ -213,6 +214,10 @@ int DirectGate_Remote_Interrupt(directgate_remote_t *pRemote, xbool_t bTerminate
 void DirectGate_Remote_Pump(directgate_remote_t *pRemote, size_t nQueued);
 
 xbool_t DirectGate_Remote_IsDone(const directgate_remote_t *pRemote);
+
+/* Done, and the host is done with it too: its connection can take the next operation. Not so for one that was cut
+   short - interrupted, cancelled, its output unwritable: the host may still be at it. */
+xbool_t DirectGate_Remote_IsSettled(const directgate_remote_t *pRemote);
 int DirectGate_Remote_ExitCode(const directgate_remote_t *pRemote);
 
 /* An upload is on its way: the loop paces the data channel for it */

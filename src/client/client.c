@@ -31,6 +31,7 @@
 #include "webrtc.h"
 #include "remote.h"
 #include "login.h"
+#include "worker.h"
 #include "relay.h"
 #include "e2e.h"
 #include "srp.h"
@@ -148,6 +149,20 @@ typedef struct directgate_client_ctx_ {
     xbyte_buffer_t serveStdin;
     directgate_remote_req_t serveReq;
     XSOCKET nStdinFd;               /* The event loop's copy of stdin, while registered */
+
+    /* An operation on a worker's connection (worker.h): pWsSession is then the link to that process, which
+       adds the counter, encrypts and routes. Everything else is as on a connection of its own. */
+    xbool_t bLink;
+    xbool_t bEnvelopeReady;         /* Fetched for a worker that found no place: the next connection takes it */
+    uint64_t nLinkDoneMs;           /* When the worker was told the operation is over: it hangs up in answer */
+
+    /* This process is the worker: the connection is kept for operations that other dg runs attach. Owned by main. */
+    directgate_worker_t *pWorker;
+    const uint8_t *pMessage;        /* The message being dispatched, whole: what goes on to the operation attached */
+    size_t nMessage;
+    xbool_t bNoSessions;            /* The device's agent takes one operation per connection */
+    xbool_t bRouteClosed;           /* The relay connection was made, and ended */
+    char sRefusal[XSTR_MIN];        /* What the relay or the device gave as the reason, before the connection was open */
 #ifdef _WIN32
     HANDLE hStdinPump;
 #endif
@@ -461,11 +476,28 @@ static int DirectGate_Client_SendFrame(xapi_session_t *pSession, const uint8_t *
     return XAPI_EnableEvent(pSession, XPOLLOUT);
 }
 
+/* To the worker that keeps the connection, as the message is: that side does what is left of sending it */
+static int DirectGate_Client_SendLink(directgate_ctx_t *pCli, xjson_obj_t *pHeader, const uint8_t *pPayload, size_t nLen)
+{
+    XCHECK_NL((pCli->pWsSession != NULL), XAPI_DISCONNECT);
+
+    xbyte_buffer_t msg;
+    XByteBuffer_Init(&msg, XSTDNON, XFALSE);
+
+    xbool_t bAdded = (DirectGate_Proto_Build(&msg, pHeader, pPayload, nLen, XFALSE) &&
+        DirectGate_Worker_AddFrame(&pCli->pWsSession->txBuffer, DIRECTGATE_WORKER_PACKAGE, msg.pData, msg.nUsed) == XSTDOK) ?
+        XTRUE : XFALSE;
+
+    XByteBuffer_Clear(&msg);
+    return bAdded ? XAPI_EnableEvent(pCli->pWsSession, XPOLLOUT) : XAPI_DISCONNECT;
+}
+
 static int DirectGate_Client_SendMsg(directgate_ctx_t *pCli, xjson_obj_t *pHeader,
                                      const uint8_t *pPayload, size_t nLen)
 {
     XCHECK((pCli != NULL), XAPI_DISCONNECT);
     XCHECK((pHeader != NULL), XAPI_DISCONNECT);
+    if (pCli->bLink) return DirectGate_Client_SendLink(pCli, pHeader, pPayload, nLen);
 
     /*
         The relay disconnects an unauthenticated client the moment it sends
@@ -720,18 +752,55 @@ static int DirectGate_Client_ServeReady(directgate_ctx_t *pCli)
     return XAPI_CONTINUE;
 }
 
+/* The operation is over, and dg with it. On a worker's connection the worker is told so first - and whether anything of the
+   operation may be left on the device - and hangs up in answer: the next dg finds the connection free, not busy. */
+static int DirectGate_Client_EndRemote(directgate_ctx_t *pCli)
+{
+    if (pCli->bLink && pCli->pWsSession != NULL && !g_bFinish)
+    {
+        uint64_t nNowMs = XTime_GetMonoMs();
+        if (pCli->nLinkDoneMs && nNowMs - pCli->nLinkDoneMs < DIRECTGATE_WORKER_DONE_MS) return XAPI_CONTINUE;
+
+        if (!pCli->nLinkDoneMs)
+        {
+            const uint8_t *pState = (const uint8_t*)(DirectGate_Remote_IsSettled(pCli->pRemote) ? "1" : "0");
+            pCli->nLinkDoneMs = nNowMs;
+
+            if (DirectGate_Worker_AddFrame(&pCli->pWsSession->txBuffer, DIRECTGATE_WORKER_DONE, pState, 1) == XSTDOK &&
+                XAPI_EnableEvent(pCli->pWsSession, XPOLLOUT) >= 0) return XAPI_CONTINUE;
+        }
+    }
+
+    g_bFinish = XTRUE;
+    return XAPI_DISCONNECT;
+}
+
+/* The connection is open and its route decided: it is the worker's to hand out, and what made it is not needed again */
+static int DirectGate_Client_WorkerReady(directgate_ctx_t *pCli)
+{
+    directgate_cfg_t *pCfg = (directgate_cfg_t*)pCli->pCfg;
+    OPENSSL_cleanse(pCfg->sAccessToken, sizeof(pCfg->sAccessToken));
+    DirectGate_KeyAuth_KeyCleanse(&pCli->key);
+
+    DirectGate_Worker_Open(pCli->pWorker, pCli->nSessionId);
+    DirectGate_Worker_Report(DIRECTGATE_WORKER_READY, NULL);
+
+    /* Nobody is at the other end of stderr from here on; the log file, when there is one, has the rest */
+    xlog_screen(XFALSE);
+    xlogn("The connection is kept open: device(%s), idle(%u s), lifetime(%u s)",
+        pCfg->sDeviceId, pCfg->workers.nIdleSec, pCfg->workers.nMaxSec);
+
+    return XAPI_CONTINUE;
+}
+
 /* The remote operation goes out, on the route already decided: the data channel, or the relay. */
 static int DirectGate_Client_BeginRemote(directgate_ctx_t *pCli)
 {
     pCli->bChannelWait = XFALSE;
     pCli->bChannelUsed = (!pCli->bRelayOnly && DirectGate_WebRTC_IsConnected(&pCli->webrtc)) ? XTRUE : XFALSE;
+    if (pCli->pWorker != NULL) return DirectGate_Client_WorkerReady(pCli);
     if (pCli->bServe) return DirectGate_Client_ServeReady(pCli);
-
-    if (DirectGate_Remote_Start(pCli->pRemote) != XSTDOK)
-    {
-        g_bFinish = XTRUE;
-        return XAPI_DISCONNECT;
-    }
+    if (DirectGate_Remote_Start(pCli->pRemote) != XSTDOK) return DirectGate_Client_EndRemote(pCli);
 
     /* Input is read only once the command exists to take it: nothing typed or piped is dropped meanwhile */
     if (pCli->pRemote->pReq->eOp == DIRECTGATE_REMOTE_EXEC)
@@ -779,6 +848,14 @@ static int DirectGate_Client_StartSession(directgate_ctx_t *pCli, const directga
               "session is available; sign in there first");
 
         pCli->bSessionFailed = XTRUE;
+        g_bFinish = XTRUE;
+        return XAPI_DISCONNECT;
+    }
+
+    /* An older agent runs one operation per connection: there is nothing to keep, and the one who asked connects itself */
+    if (pCli->pWorker != NULL && !pAuth->bRemote)
+    {
+        pCli->bNoSessions = XTRUE;
         g_bFinish = XTRUE;
         return XAPI_DISCONNECT;
     }
@@ -1299,6 +1376,40 @@ static int DirectGate_Client_ServeMessage(directgate_ctx_t *pCli, directgate_pkg
     return XAPI_DISCONNECT;
 }
 
+/* What the agent sends a worker: the attached operation's, or the connection's end */
+static int DirectGate_Client_WorkerMessage(directgate_ctx_t *pCli, const directgate_pkg_t *pMsg)
+{
+    directgate_worker_t *pWorker = pCli->pWorker;
+    const directgate_pkg_status_t *pStatus = pMsg->header.eType == DIRECTGATE_PKG_STATUS ?
+        (const directgate_pkg_status_t*)pMsg->pPackage : NULL;
+    const directgate_pkg_error_t *pError = pMsg->header.eType == DIRECTGATE_PKG_ERROR ?
+        (const directgate_pkg_error_t*)pMsg->pPackage : NULL;
+    xbool_t bClosed = (pStatus != NULL && xstrcmp(pStatus->pStatus, "closed")) ? XTRUE : XFALSE;
+
+    char sReason[XSTR_MIN] = "";
+    if (pError != NULL)
+    {
+        DirectGate_CopyDisplaySafe(sReason, sizeof(sReason),
+            xstrused(pError->pReason) ? pError->pReason : "the host refused");
+    }
+
+    /* Not open yet: nobody is attached, and whoever started this worker says what became of the connection */
+    if (!pWorker->bOpen)
+    {
+        if (pError == NULL && !bClosed) return XAPI_CONTINUE;
+        xstrncpy(pCli->sRefusal, sizeof(pCli->sRefusal), sReason);
+        pCli->bRouteClosed = XTRUE;
+        g_bFinish = XTRUE;
+        return XAPI_DISCONNECT;
+    }
+
+    DirectGate_Worker_OnPackage(pWorker, pMsg->header.eType, pCli->pMessage, pCli->nMessage);
+
+    if (pError != NULL && pWorker->pLink == NULL) xlogw("The agent reported an error with no operation running: %s", sReason);
+    if (bClosed) DirectGate_Worker_End(pWorker, NULL);
+    return XAPI_CONTINUE;
+}
+
 static int DirectGate_Client_DispatchRemote(directgate_ctx_t *pCli, directgate_pkg_t *pMsg, xbool_t *pHandled)
 {
     *pHandled = XTRUE;
@@ -1311,13 +1422,11 @@ static int DirectGate_Client_DispatchRemote(directgate_ctx_t *pCli, directgate_p
         case DIRECTGATE_PKG_ERROR:
         case DIRECTGATE_PKG_STATUS:
         {
+            if (pCli->pWorker != NULL) return DirectGate_Client_WorkerMessage(pCli, pMsg);
             if (pCli->bServeReady) return DirectGate_Client_ServeMessage(pCli, pMsg);
 
             int nStatus = DirectGate_Remote_HandleMessage(pCli->pRemote, pMsg);
-            if (!DirectGate_Remote_IsDone(pCli->pRemote)) return nStatus;
-
-            g_bFinish = XTRUE;
-            return XAPI_DISCONNECT;
+            return DirectGate_Remote_IsDone(pCli->pRemote) ? DirectGate_Client_EndRemote(pCli) : nStatus;
         }
         case DIRECTGATE_PKG_DATA:
             return XAPI_CONTINUE;
@@ -1413,6 +1522,10 @@ static int DirectGate_Client_HandleEncryptedMsg(directgate_ctx_t *pCli, directga
         return XAPI_DISCONNECT;
     }
 
+    if (pCli->pWorker != NULL) DirectGate_Worker_OnHeard(pCli->pWorker);
+    pCli->pMessage = inner.pData;
+    pCli->nMessage = inner.nUsed;
+
     int nStatus = DirectGate_Client_DispatchMessage(pCli, &innerMsg, pTransport);
     DirectGate_Package_Clear(&innerMsg);
     XByteBuffer_Clear(&inner);
@@ -1458,6 +1571,8 @@ static int DirectGate_Client_HandleMessage(directgate_ctx_t *pCli, const uint8_t
     }
     else
     {
+        pCli->pMessage = pPayload;
+        pCli->nMessage = nPayload;
         nStatus = DirectGate_Client_DispatchMessage(pCli, &msg, pTransport);
     }
 
@@ -1879,6 +1994,52 @@ static int DirectGate_Client_HandleStdin(xapi_session_t *pSession)
     return DirectGate_Client_SendData(pCli, sBuffer, (size_t)nRead) < 0 ? XAPI_DISCONNECT : XAPI_CONTINUE;
 }
 
+/* From the worker that keeps the connection: the device's messages, already decrypted, and the connection's end */
+static int DirectGate_Client_HandleLink(xapi_session_t *pSession)
+{
+    directgate_ctx_t *pCli = (directgate_ctx_t*)pSession->pSessionData;
+    XCHECK((pCli != NULL && pCli->pRemote != NULL), XAPI_DISCONNECT);
+
+    xbyte_buffer_t *pBuffer = &pSession->rxBuffer;
+    directgate_worker_frame_t frame;
+    size_t nOffset = 0;
+    int nStatus = XAPI_CONTINUE;
+
+    while (nStatus == XAPI_CONTINUE)
+    {
+        XSTATUS nNext = DirectGate_Worker_NextFrame(&frame, pBuffer->pData + nOffset, pBuffer->nUsed - nOffset,
+            DIRECTGATE_WORKER_FRAME_MAX);
+        if (nNext == XSTDNON) break;
+
+        directgate_pkg_t msg;
+        if (nNext == XSTDOK && frame.eKind == DIRECTGATE_WORKER_LOST)
+        {
+            char sReason[XSTR_MIN];
+            size_t nLength = frame.nLength < sizeof(sReason) - 1 ? frame.nLength : sizeof(sReason) - 1;
+            memcpy(sReason, frame.pData, nLength);
+            sReason[nLength] = XSTR_NUL;
+
+            if (!DirectGate_Remote_IsDone(pCli->pRemote)) DirectGate_Remote_Abort(pCli->pRemote, sReason);
+            nStatus = XAPI_DISCONNECT;
+        }
+        else if (nNext != XSTDOK || frame.eKind != DIRECTGATE_WORKER_PACKAGE ||
+                 !DirectGate_Package_Parse(&msg, frame.pData, frame.nLength))
+        {
+            xloge("The worker that keeps the connection sent something that is not a message");
+            nStatus = XAPI_DISCONNECT;
+        }
+        else
+        {
+            nOffset += frame.nTotal;
+            nStatus = DirectGate_Client_DispatchMessage(pCli, &msg, "Worker");
+            DirectGate_Package_Clear(&msg);
+        }
+    }
+
+    if (nStatus == XAPI_CONTINUE && nOffset) XByteBuffer_Advance(pBuffer, nOffset);
+    return nStatus;
+}
+
 static int DirectGate_Client_HandleFrame(xapi_ctx_t *pCtx, xapi_session_t *pSession)
 {
     XCHECK((pSession != NULL), XAPI_DISCONNECT);
@@ -1894,6 +2055,8 @@ static int DirectGate_Client_HandleFrame(xapi_ctx_t *pCtx, xapi_session_t *pSess
         }
         return DirectGate_Client_HandleStdin(pSession);
     }
+
+    if (pSession->eRole == XAPI_PEER) return DirectGate_Client_HandleLink(pSession);
 
     xws_frame_t *pFrame = (xws_frame_t*)pSession->pPacket;
     XCHECK((pFrame != NULL), XAPI_DISCONNECT);
@@ -2004,7 +2167,19 @@ static int DirectGate_Client_DestroySession(xapi_ctx_t *pCtx, xapi_session_t *pS
         DirectGate_Transfer_Destroy(&pCli->transfer);
         pCli->pWsSession = NULL;
 
-        if (pCli->pRemote != NULL && (!pCli->bServe || pCli->bServeBusy)) DirectGate_Remote_HandleClosed(pCli->pRemote);
+        /* What the device said last is still on its way to the operation attached: the worker goes once it is there */
+        if (pCli->pWorker != NULL)
+        {
+            pCli->bRouteClosed = XTRUE;
+            DirectGate_Worker_End(pCli->pWorker, NULL);
+            if (!pCli->pWorker->bOpen) g_bFinish = XTRUE;
+            return XAPI_DISCONNECT;
+        }
+
+        /* A key the host does not know ends this connection, not the operation: it runs on the next, with the password */
+        if (pCli->pRemote != NULL && !pCli->bKeyAuthFailed && (!pCli->bServe || pCli->bServeBusy))
+            DirectGate_Remote_HandleClosed(pCli->pRemote);
+
         if (pCli->bServe && pCli->bServeBusy) DirectGate_Client_ServeComplete(pCli);
         if (pCli->bServe && pCli->bServeReady && !pCli->bServeDone) pCli->nServeExit = DIRECTGATE_REMOTE_EXIT_FAILED;
 
@@ -2046,10 +2221,33 @@ static int DirectGate_Client_ServiceSession(directgate_ctx_t *pCli)
    agent paces its own downloads; every other wake-up is an event, or the 100 ms the loop has always kept. */
 static int DirectGate_Client_GetWaitMs(const directgate_ctx_t *pCli)
 {
+    if (pCli != NULL && pCli->pWorker != NULL) return DirectGate_Worker_GetWaitMs(pCli->pWorker);
+
     xbool_t bChannelUpload = (pCli != NULL && pCli->pRemote != NULL && pCli->bChannelUsed &&
         DirectGate_Remote_IsSending(pCli->pRemote)) ? XTRUE : XFALSE;
 
     return bChannelUpload ? DIRECTGATE_CLIENT_TRANSFER_WAIT_MS : DIRECTGATE_CLIENT_LOOP_WAIT_MS;
+}
+
+/* Every pass of a worker: whoever started it may have gone before the connection was made, the connection may have
+   gone since, and the worker has limits of its own */
+static int DirectGate_Client_ServiceWorker(directgate_ctx_t *pCli)
+{
+    directgate_worker_t *pWorker = pCli->pWorker;
+    xbool_t bGoOn = XTRUE;
+
+    if (!pWorker->bOpen) bGoOn = DirectGate_Worker_IsOrphan() ? XFALSE : XTRUE;
+    else
+    {
+        if (pCli->bChannelUsed && !pWorker->bOver && !DirectGate_WebRTC_IsConnected(&pCli->webrtc))
+            DirectGate_Worker_End(pWorker, "the peer-to-peer connection was lost");
+
+        bGoOn = DirectGate_Worker_Service(pWorker);
+    }
+
+    if (bGoOn) return XAPI_CONTINUE;
+    g_bFinish = XTRUE;
+    return XAPI_DISCONNECT;
 }
 
 /* Every pass of a remote operation: the wait for its data channel, a signal to forward to the command, upload
@@ -2057,6 +2255,7 @@ static int DirectGate_Client_GetWaitMs(const directgate_ctx_t *pCli)
 static int DirectGate_Client_ServiceRemote(directgate_ctx_t *pCli)
 {
     directgate_remote_t *pRemote = pCli->pRemote;
+    if (pCli->pWorker != NULL && DirectGate_Client_ServiceWorker(pCli) != XAPI_CONTINUE) return XAPI_DISCONNECT;
 
     if (pCli->bChannelWait)
     {
@@ -2064,6 +2263,8 @@ static int DirectGate_Client_ServiceRemote(directgate_ctx_t *pCli)
         if (XTime_GetMonoMs() - pCli->nChannelWaitMs < DIRECTGATE_REMOTE_CHANNEL_WAIT_MS) return XAPI_CONTINUE;
         return DirectGate_Client_UseRelay(pCli, "it did not open in time");
     }
+
+    if (pCli->pWorker != NULL) return XAPI_CONTINUE;
 
     /* Started on the channel, and the channel is gone: what was in it cannot be known to have arrived. A session
        answers the operation it was running, and ends: the next connection starts afresh. */
@@ -2098,10 +2299,7 @@ static int DirectGate_Client_ServiceRemote(directgate_ctx_t *pCli)
     }
 
     if (pCli->bServe) return DirectGate_Client_ServiceSession(pCli);
-    if (!DirectGate_Remote_IsDone(pRemote)) return XAPI_CONTINUE;
-
-    g_bFinish = XTRUE;
-    return XAPI_DISCONNECT;
+    return DirectGate_Remote_IsDone(pRemote) ? DirectGate_Client_EndRemote(pCli) : XAPI_CONTINUE;
 }
 
 static int DirectGate_Client_Interrupt(xapi_ctx_t *pCtx)
@@ -2162,10 +2360,18 @@ static int DirectGate_Client_Tick(xapi_ctx_t *pCtx)
 static int DirectGate_Client_HandleRegistered(xapi_session_t *pSession)
 {
     XCHECK((pSession != NULL), XAPI_DISCONNECT);
-    if (pSession->eRole != XAPI_CUSTOM) return XAPI_CONTINUE;
+    if (pSession->eRole != XAPI_CUSTOM && pSession->eRole != XAPI_PEER) return XAPI_CONTINUE;
 
     directgate_ctx_t *pCli = (directgate_ctx_t*)pSession->pSessionData;
     XCHECK_NL((pCli != NULL), XAPI_DISCONNECT);
+
+    /* The link to the worker that keeps the connection: what is left of a read is the start of the next message */
+    if (pSession->eRole == XAPI_PEER)
+    {
+        pSession->bKeepRxBuffer = XTRUE;
+        pCli->pWsSession = pSession;
+        return XAPI_CONTINUE;
+    }
 
     int nPipeFd = DirectGate_WebRTC_GetPipeFd(&pCli->webrtc);
     if ((int)pSession->sock.nFD == nPipeFd) pCli->pPipeSession = pSession;
@@ -2175,6 +2381,11 @@ static int DirectGate_Client_HandleRegistered(xapi_session_t *pSession)
 
 static int DirectGate_Client_ServiceCallback(xapi_ctx_t *pCtx, xapi_session_t *pSession)
 {
+    /* The worker's own sockets: the one it listens on, and whoever came to it */
+    const directgate_ctx_t *pOwner = (const directgate_ctx_t*)pCtx->pApi->pUserCtx;
+    if (pOwner != NULL && DirectGate_Worker_Owns(pOwner->pWorker, pSession))
+        return DirectGate_Worker_OnEvent(pOwner->pWorker, pCtx, pSession);
+
     switch (pCtx->eCbType)
     {
         case XAPI_CB_HANDSHAKE_REQUEST:
@@ -2500,8 +2711,23 @@ static XSTATUS DirectGate_Client_Prepare(directgate_ctx_t *pCli, directgate_cfg_
     */
     if (pCfg->bAddKey && !DirectGate_Client_LoadKeyToAdd(pCli, pCfg)) return XSTDERR;
 
+    if (pCfg->eCommand == DIRECTGATE_CMD_DISCONNECT)
+    {
+        const char *pDevice = xstrused(pCfg->sDeviceQuery) ? pCfg->sDeviceQuery : NULL;
+        if (DirectGate_Worker_Disconnect(pDevice, XFALSE)) return XSTDNON;
+
+        if (pDevice == NULL) printf("  No connection is kept open.\n");
+        else printf("  No connection is kept open to %s.\n", pDevice);
+
+        if (pDevice != NULL) DirectGate_Worker_PrintOpen();
+        return XSTDNON;
+    }
+
     if (pCfg->eCommand == DIRECTGATE_CMD_LOGOUT)
     {
+        /* Signed out, this machine reaches nothing any more: the connections it kept go too */
+        DirectGate_Worker_Disconnect(NULL, XTRUE);
+
         if (!DirectGate_Account_Forget(pCfg->sAuthPath))
         {
             xloge("Failed to remove the stored session: %s", pCfg->sAuthPath);
@@ -2654,6 +2880,18 @@ static XSTATUS DirectGate_Client_OpenStdin(directgate_ctx_t *pCli, xapi_t *pApi)
     return XSTDERR;
 }
 
+/* Relay URL, browser JWT, routing key and ICE servers in one call */
+static XSTATUS DirectGate_Client_FetchEnvelope(directgate_cfg_t *pCfg)
+{
+    if (!xstrused(pCfg->sApiUrl) || !xstrused(pCfg->sApiToken)) return XSTDOK;
+
+    xlogi("Fetching relay connection envelope from API: %s", pCfg->sApiUrl);
+    if (DirectGate_Relay_FetchEnvelope(pCfg)) return XSTDOK;
+
+    xloge("Failed to fetch relay connection envelope");
+    return XSTDERR;
+}
+
 /*
  * One connection attempt: mint a relay envelope, wire up the endpoints and
  * service them until the session ends. Run twice at most - a host that
@@ -2662,16 +2900,8 @@ static XSTATUS DirectGate_Client_OpenStdin(directgate_ctx_t *pCli, xapi_t *pApi)
  */
 static XSTATUS DirectGate_Client_Run(directgate_ctx_t *pClient, directgate_cfg_t *pArgs)
 {
-    /* Relay URL, browser JWT, routing key and ICE servers in one call */
-    if (xstrused(pArgs->sApiUrl) && xstrused(pArgs->sApiToken))
-    {
-        xlogi("Fetching relay connection envelope from API: %s", pArgs->sApiUrl);
-        if (!DirectGate_Relay_FetchEnvelope(pArgs))
-        {
-            xloge("Failed to fetch relay connection envelope");
-            return XSTDERR;
-        }
-    }
+    if (!pClient->bEnvelopeReady && DirectGate_Client_FetchEnvelope(pArgs) != XSTDOK) return XSTDERR;
+    pClient->bEnvelopeReady = XFALSE;
 
     xapi_t api;
     xlink_t link;
@@ -2708,6 +2938,12 @@ static XSTATUS DirectGate_Client_Run(directgate_ctx_t *pClient, directgate_cfg_t
     endpt.pSessionData = pClient;
 
     if (XAPI_AddEndpoint(&api, &endpt) < 0)
+    {
+        XAPI_Destroy(&api);
+        return XSTDERR;
+    }
+
+    if (pClient->pWorker != NULL && DirectGate_Worker_Register(pClient->pWorker, &api) != XSTDOK)
     {
         XAPI_Destroy(&api);
         return XSTDERR;
@@ -2763,6 +2999,9 @@ static XSTATUS DirectGate_Client_Run(directgate_ctx_t *pClient, directgate_cfg_t
             sStatus, (int)status, pArgs->sSignalingUrl);
     }
 
+    /* The name goes while the socket still listens: nobody takes it for a dead one's and loses a new one by it */
+    if (pClient->pWorker != NULL) DirectGate_Worker_Retire(pClient->pWorker);
+
     pClient->pPipeSession = NULL;
     DirectGate_WebRTC_Clear(&pClient->webrtc);
 
@@ -2783,6 +3022,333 @@ static XSTATUS DirectGate_Client_Run(directgate_ctx_t *pClient, directgate_cfg_t
 
     XAPI_Destroy(&api);
     return XSTDOK;
+}
+
+/* The host does not know the key: from here on it is the password, asked for when there is someone to ask */
+static XSTATUS DirectGate_Client_UsePassword(directgate_ctx_t *pCli, directgate_cfg_t *pCfg)
+{
+    pCli->bKeyAuthFailed = XFALSE;
+    pCli->bUseKeyAuth = XFALSE;
+    DirectGate_KeyAuth_KeyCleanse(&pCli->key);
+
+    if (pCli->pRemote != NULL && !xstrused(pCfg->sSecret) && !DirectGate_Client_IsInteractive())
+    {
+        xloge("The client key is not authorized on '%s' and there is no terminal to ask for its password. "
+              "Authorize it with 'dg -A -d %s'", pCfg->sDeviceName, pCfg->sDeviceName);
+
+        return XSTDERR;
+    }
+
+    if (DirectGate_PromptDeviceSecret(pCfg, pCfg->sDeviceName)) return XSTDOK;
+    xloge("A device password is required to authenticate");
+    return XSTDERR;
+}
+
+static size_t DirectGate_Client_WorkerQueued(void *pCtx)
+{
+    const directgate_ctx_t *pCli = (const directgate_ctx_t*)pCtx;
+    if (!pCli->bChannelUsed) return pCli->pWsSession != NULL ? pCli->pWsSession->txBuffer.nUsed : 0;
+
+    int nBuffered = DirectGate_WebRTC_GetBufferedAmount(&pCli->webrtc);
+    return nBuffered > 0 ? (size_t)nBuffered : 0;
+}
+
+static xbool_t DirectGate_Client_WorkerAlive(void *pCtx)
+{
+    const directgate_ctx_t *pCli = (const directgate_ctx_t*)pCtx;
+    return (pCli->pWsSession != NULL && (!pCli->bChannelUsed ||
+            DirectGate_WebRTC_IsConnected(&pCli->webrtc))) ? XTRUE : XFALSE;
+}
+
+static void DirectGate_Client_WorkerPause(void *pCtx, xbool_t bPause)
+{
+    directgate_ctx_t *pCli = (directgate_ctx_t*)pCtx;
+    xapi_session_t *sessions[] = { pCli->pWsSession, pCli->pPipeSession };
+
+    for (size_t i = 0; i < XARR_SIZE(sessions); i++)
+    {
+        if (sessions[i] == NULL) continue;
+        if (bPause) XAPI_DisableEvent(sessions[i], XPOLLIN);
+        else XAPI_EnableEvent(sessions[i], XPOLLIN);
+    }
+}
+
+/*
+ * This process is the worker (worker.h): started by another dg, in the background, with everything it needs on stdin.
+ * It makes the connection the way an operation's own dg does, says on stdout how that went, and then holds it.
+ */
+static int DirectGate_Client_RunWorker(directgate_ctx_t *pCli)
+{
+    DirectGate_Worker_Seal();
+    directgate_worker_setup_t setup;
+    if (DirectGate_Client_IsInteractive() || DirectGate_Worker_ReadSetup(STDIN_FILENO, &setup) != XSTDOK)
+    {
+        fprintf(stderr, "dg: %s is how dg starts a worker of its own; it is not a command\n", DIRECTGATE_WORKER_OPTION);
+        return DIRECTGATE_REMOTE_EXIT_FAILED;
+    }
+
+    directgate_cfg_t cfg;
+    DirectGate_InitConfig(&cfg);
+
+    cfg.eCommand = DIRECTGATE_CMD_REMOTE;
+    cfg.remote.eOp = DIRECTGATE_REMOTE_SESSION;
+    cfg.workers = setup.workers;
+    cfg.log = setup.log;
+    cfg.nIceSrvCount = setup.nIceSrvCount;
+
+    memcpy(cfg.sIceServers, setup.sIceServers, sizeof(cfg.sIceServers));
+    xstrncpy(cfg.sSignalingUrl, sizeof(cfg.sSignalingUrl), setup.sRelayUrl);
+    xstrncpy(cfg.sAccessToken, sizeof(cfg.sAccessToken), setup.sAccessToken);
+    xstrncpy(cfg.sRoutingKey, sizeof(cfg.sRoutingKey), setup.sRoutingKey);
+    xstrncpy(cfg.sDeviceName, sizeof(cfg.sDeviceName), setup.sDeviceName);
+    xstrncpy(cfg.sDeviceId, sizeof(cfg.sDeviceId), setup.sDeviceId);
+    xstrncpy(cfg.sSecret, sizeof(cfg.sSecret), setup.sSecret);
+
+    const directgate_worker_route_t route = {
+        DirectGate_Client_Transfer_SendCb,
+        DirectGate_Client_WorkerQueued,
+        DirectGate_Client_WorkerAlive,
+        DirectGate_Client_WorkerPause,
+        pCli
+    };
+
+    directgate_worker_t worker;
+    DirectGate_Worker_Init(&worker, &setup, &route);
+
+    directgate_remote_t remote;
+    DirectGate_Remote_Init(&remote, &cfg.remote, DirectGate_Client_Transfer_SendCb, pCli);
+
+    pCli->pCfg = &cfg;
+    pCli->pRemote = &remote;
+    pCli->pWorker = &worker;
+    pCli->key = setup.key;
+    pCli->bUseKeyAuth = setup.bUseKey;
+    xstrncpy(pCli->sAgentPub, sizeof(pCli->sAgentPub), setup.sAgentPub);
+
+    DirectGate_Worker_CleanseSetup(&setup);
+    DirectGate_LogApply(&cfg.log);
+
+    /* A place among the workers first: without one nothing is connected here, and whoever asked connects itself */
+    directgate_worker_verdict_t eVerdict = DIRECTGATE_WORKER_FAILED;
+    if (DirectGate_Worker_Listen(&worker) == XSTDOK) DirectGate_Client_Run(pCli, &cfg);
+    else eVerdict = DIRECTGATE_WORKER_NO_PLACE;
+
+    if (pCli->bKeyAuthFailed) eVerdict = DIRECTGATE_WORKER_KEY_REFUSED;
+    else if (pCli->bNoSessions) eVerdict = DIRECTGATE_WORKER_UNSUPPORTED;
+    else if (pCli->bRouteClosed) eVerdict = DIRECTGATE_WORKER_CLOSED;
+    if (!worker.bOpen) DirectGate_Worker_Report(eVerdict, pCli->sRefusal);
+
+    int nCode = worker.bOpen ? XSTDNON : DIRECTGATE_REMOTE_EXIT_FAILED;
+    DirectGate_Worker_Destroy(&worker);
+    DirectGate_Remote_Clear(&remote);
+    DirectGate_Client_CleanseSecret(&cfg);
+    OPENSSL_cleanse(cfg.sAccessToken, sizeof(cfg.sAccessToken));
+
+    pCli->pWorker = NULL;
+    pCli->pRemote = NULL;
+    pCli->pCfg = NULL;
+    return nCode;
+}
+
+static xbool_t DirectGate_Client_IsStopped(void)
+{
+    return g_bFinish;
+}
+
+/* The operation, on a worker's connection: attached to it on nFd, until the operation is over */
+static XSTATUS DirectGate_Client_RunLink(directgate_ctx_t *pCli, XSOCKET nFd, uint32_t nSessionId)
+{
+    xapi_t api;
+    XAPI_Init(&api, DirectGate_Client_ServiceCallback, pCli);
+
+    pCli->bLink = XTRUE;
+    pCli->bAuthDone = XTRUE;
+    pCli->bRelayOnly = XTRUE;
+    pCli->nSessionId = nSessionId;
+    pCli->pRemote->nSessionId = nSessionId;
+
+    xapi_endpoint_t endpt;
+    XAPI_InitEndpoint(&endpt);
+    endpt.eType = XAPI_SOCK;
+    endpt.nEvents = XPOLLIN;
+    endpt.bUnix = XTRUE;
+    endpt.pSessionData = pCli;
+    endpt.nFD = nFd;
+
+    if (XAPI_AddPeer(&api, &endpt) < 0)
+    {
+        XAPI_Destroy(&api);
+        return XSTDERR;
+    }
+
+    xlogn("Using the connection of a worker: sid(%u)", nSessionId);
+    xevent_status_t status = XEVENTS_SUCCESS;
+    DirectGate_Client_BeginRemote(pCli);
+
+    while (status == XEVENTS_SUCCESS && !g_bFinish)
+        status = XAPI_Service(&api, DirectGate_Client_GetWaitMs(pCli));
+
+    XAPI_Destroy(&api);
+    return XSTDOK;
+}
+
+/* What tells a worker's connection apart, as it was before the sign-in and the relay's answer wrote over it */
+typedef struct directgate_client_id_ {
+    directgate_cfg_t *pCfg;
+    const directgate_account_t *pAccount;
+    char sRelayUrl[XPATH_MAX];
+    char sKey[DIRECTGATE_KEYAUTH_PUB_B64_SIZE]; /* The client key's public half, empty when there is none */
+    xbool_t bToken;                             /* The config's own API token is the account */
+} directgate_client_id_t;
+
+/* What the sockets of the workers signed in to this device with the key are called, or with the password in its place */
+static XSTATUS DirectGate_Client_GetWorkerBase(const directgate_client_id_t *pId, xbool_t bPassword, char *pBase, size_t nSize)
+{
+    const directgate_cfg_t *pCfg = pId->pCfg;
+    char sAccount[XSTR_MID + XSTR_MICRO] = "";
+
+    if (pId->bToken) xstrncpyf(sAccount, sizeof(sAccount), "token:%s", pCfg->sApiToken);
+    else if (xstrused(pId->pAccount->sUserId)) xstrncpyf(sAccount, sizeof(sAccount), "user:%s", pId->pAccount->sUserId);
+    else if (xstrused(pId->pAccount->sEmail)) xstrncpyf(sAccount, sizeof(sAccount), "email:%s", pId->pAccount->sEmail);
+
+    const directgate_worker_id_t worker = { pCfg->sApiUrl, pId->sRelayUrl, sAccount, pCfg->sDeviceQuery, pId->sKey, bPassword };
+    XSTATUS nStatus = DirectGate_Worker_GetBase(pBase, nSize, &worker);
+    OPENSSL_cleanse(sAccount, sizeof(sAccount));
+    return nStatus;
+}
+
+/* Looks for a worker whose connection this operation may use, the way it would sign in itself:
+   with the key, when there is one, and then with the password - unless -k ruled that out */
+static directgate_worker_attach_t DirectGate_Client_AttachWorker(directgate_client_id_t *pId, XSOCKET *pFd, uint32_t *pSessionId)
+{
+    const directgate_cfg_t *pCfg = pId->pCfg;
+    directgate_worker_attach_t eAttach = DIRECTGATE_WORKER_NONE;
+    char sBase[DIRECTGATE_WORKER_PATH_MAX];
+    directgate_client_key_t key;
+
+    if (xstrused(pCfg->sKeyPath) && XPath_Exists(pCfg->sKeyPath) && DirectGate_KeyAuth_KeyLoad(&key, pCfg->sKeyPath))
+    {
+        if (!DirectGate_KeyAuth_Base64Encode(key.clientPub, sizeof(key.clientPub), pId->sKey, sizeof(pId->sKey)))
+            pId->sKey[0] = XSTR_NUL;
+
+        DirectGate_KeyAuth_KeyCleanse(&key);
+        if (xstrused(pId->sKey) && DirectGate_Client_GetWorkerBase(pId, XFALSE, sBase, sizeof(sBase)) == XSTDOK)
+            eAttach = DirectGate_Worker_Attach(sBase, pFd, pSessionId);
+    }
+
+    if (eAttach != DIRECTGATE_WORKER_NONE || pCfg->bKeyRequired) return eAttach;
+    if (DirectGate_Client_GetWorkerBase(pId, XTRUE, sBase, sizeof(sBase)) != XSTDOK) return DIRECTGATE_WORKER_NONE;
+    return DirectGate_Worker_Attach(sBase, pFd, pSessionId);
+}
+
+/* Starts a worker for the device Prepare chose, with what it collected to sign in there */
+static directgate_worker_verdict_t DirectGate_Client_StartWorker(const directgate_ctx_t *pCli, const directgate_cfg_t *pCfg,
+                                                                 const char *pBase, char *pReason, size_t nReason)
+{
+    char sSelf[XPATH_MAX];
+    if (!DirectGate_GetSelfPath(sSelf, sizeof(sSelf), NULL))
+    {
+        xlogw("Connections are not kept open: cannot find the dg binary to start a worker with");
+        return DIRECTGATE_WORKER_NO_PLACE;
+    }
+
+    directgate_worker_setup_t setup;
+    DirectGate_Worker_InitSetup(&setup);
+    xstrncpy(setup.sBase, sizeof(setup.sBase), pBase);
+    xstrncpy(setup.sDeviceQuery, sizeof(setup.sDeviceQuery), pCfg->sDeviceQuery);
+    xstrncpy(setup.sDeviceId, sizeof(setup.sDeviceId), pCfg->sDeviceId);
+    xstrncpy(setup.sDeviceName, sizeof(setup.sDeviceName), pCfg->sDeviceName);
+    xstrncpy(setup.sRelayUrl, sizeof(setup.sRelayUrl), pCfg->sSignalingUrl);
+    xstrncpy(setup.sAccessToken, sizeof(setup.sAccessToken), pCfg->sAccessToken);
+    xstrncpy(setup.sRoutingKey, sizeof(setup.sRoutingKey), pCfg->sRoutingKey);
+    memcpy(setup.sIceServers, pCfg->sIceServers, sizeof(setup.sIceServers));
+    setup.nIceSrvCount = pCfg->nIceSrvCount;
+    setup.workers = pCfg->workers;
+    setup.log = pCfg->log;
+
+    setup.bUseKey = pCli->bUseKeyAuth;
+    if (setup.bUseKey) setup.key = pCli->key;
+    if (setup.bUseKey) xstrncpy(setup.sAgentPub, sizeof(setup.sAgentPub), pCli->sAgentPub);
+    else xstrncpy(setup.sSecret, sizeof(setup.sSecret), pCfg->sSecret);
+
+    directgate_worker_verdict_t eVerdict = DirectGate_Worker_Start(sSelf, &setup, DirectGate_Client_IsStopped, pReason, nReason);
+    DirectGate_Worker_CleanseSetup(&setup);
+    return eVerdict;
+}
+
+/*
+ * A remote operation with workers on: through one that has a connection to its device, or - with none, or every one of
+ * them taken - through one it starts now and leaves for the next. XSTDOK when the operation ran there, XSTDERR when there
+ * is no connection to run it on - both with the exit code in pRemote - and XSTDNON when it has to make a connection of its
+ * own, as it would without workers; *pPrepared then says whether the device is chosen and its key or password at hand already.
+ */
+static XSTATUS DirectGate_Client_RunOnWorker(directgate_ctx_t *pCli, directgate_cfg_t *pCfg,
+                                             directgate_account_t *pAccount, xbool_t *pPrepared)
+{
+    directgate_client_id_t id = { .pCfg = pCfg, .pAccount = pAccount, .bToken = xstrused(pCfg->sApiToken) ? XTRUE : XFALSE };
+    xstrncpy(id.sRelayUrl, sizeof(id.sRelayUrl), pCfg->sSignalingUrl);
+    if (!id.bToken) DirectGate_Account_Load(pAccount, pCfg->sAuthPath);
+
+    XSOCKET nFd = XSOCK_INVALID;
+    uint32_t nSessionId = 0;
+    directgate_worker_attach_t eAttach = DirectGate_Client_AttachWorker(&id, &nFd, &nSessionId);
+
+    if (eAttach == DIRECTGATE_WORKER_ATTACHED) return DirectGate_Client_RunLink(pCli, nFd, nSessionId);
+    if (g_bFinish) return XSTDERR;
+
+    if (eAttach == DIRECTGATE_WORKER_BUSY) xlogn("Every worker for this device is busy, starting another");
+    if (DirectGate_Client_Prepare(pCli, pCfg, pAccount) != XSTDOK) return XSTDERR;
+    *pPrepared = XTRUE;
+
+    for (;;)
+    {
+        char sBase[DIRECTGATE_WORKER_PATH_MAX], sReason[XSTR_MIN];
+        const directgate_client_key_t *pKey = pCli->bUseKeyAuth ? &pCli->key : NULL;
+
+        /* Named by the key it signs in with, or by the one the device did not take */
+        if (pKey != NULL && !DirectGate_KeyAuth_Base64Encode(pKey->clientPub, sizeof(pKey->clientPub), id.sKey, sizeof(id.sKey)))
+            return XSTDNON;
+
+        if (DirectGate_Client_GetWorkerBase(&id, pKey == NULL ? XTRUE : XFALSE, sBase, sizeof(sBase)) != XSTDOK) return XSTDNON;
+
+        /* Before the account is asked for another session: the one that makes room is a session too */
+        XSTATUS nRoom = DirectGate_Worker_MakeRoom(pCfg->workers.nCount);
+        if (g_bFinish) return XSTDERR;
+
+        if (nRoom != XSTDOK)
+        {
+            xlogn("Every worker there may be is busy: this connection is not kept open");
+            return XSTDNON;
+        }
+
+        if (DirectGate_Client_FetchEnvelope(pCfg) != XSTDOK) return XSTDERR;
+        directgate_worker_verdict_t eVerdict = DirectGate_Client_StartWorker(pCli, pCfg, sBase, sReason, sizeof(sReason));
+        if (g_bFinish) return XSTDERR;
+
+        switch (eVerdict)
+        {
+            case DIRECTGATE_WORKER_READY:
+                if (DirectGate_Worker_Attach(sBase, &nFd, &nSessionId) != DIRECTGATE_WORKER_ATTACHED) return XSTDNON;
+                return DirectGate_Client_RunLink(pCli, nFd, nSessionId);
+            case DIRECTGATE_WORKER_NO_PLACE:
+                pCli->bEnvelopeReady = XTRUE;
+                return XSTDNON;
+            case DIRECTGATE_WORKER_UNSUPPORTED:
+                xlogw("The connection to '%s' is not kept open: its agent takes one operation per connection", pCfg->sDeviceName);
+                return XSTDNON;
+            case DIRECTGATE_WORKER_KEY_REFUSED:
+                /* With -k, the password is not a way to a worker: the next run would not look there */
+                if (pCfg->bKeyRequired) return XSTDNON;
+                if (DirectGate_Client_UsePassword(pCli, pCfg) != XSTDOK) return XSTDERR;
+                break;
+            case DIRECTGATE_WORKER_CLOSED:
+                if (xstrused(sReason)) DirectGate_Remote_Abort(pCli->pRemote, sReason);
+                else DirectGate_Remote_HandleClosed(pCli->pRemote);
+                return XSTDERR;
+            default:
+                return XSTDERR;
+        }
+    }
 }
 
 int main(int argc, char* argv[])
@@ -2831,6 +3397,18 @@ int main(int argc, char* argv[])
 
         int nCode = DirectGate_Mcp_Run(argc, argv);
         DirectGate_Client_Release(&client);
+        XLog_Destroy();
+        return nCode;
+    }
+
+    /* Started by another dg to keep a connection for it (worker.h) */
+    if (argc == 2 && !strcmp(argv[1], DIRECTGATE_WORKER_OPTION))
+    {
+        xlog_stderr(XTRUE);
+        int nCode = DirectGate_Client_RunWorker(&client);
+        DirectGate_Client_Release(&client);
+        DirectGate_WebRTC_Clear(&client.webrtc);
+        DirectGate_WebRTC_Cleanup();
         XLog_Destroy();
         return nCode;
     }
@@ -2899,7 +3477,14 @@ int main(int argc, char* argv[])
     directgate_account_t account;
     DirectGate_Account_Init(&account);
 
-    nStatus = DirectGate_Client_Prepare(&client, &args, &account);
+    /* With workers, a remote operation first looks for one whose connection is open already */
+    xbool_t bPrepared = XFALSE;
+    XSTATUS nOnWorker = XSTDNON;
+
+    if (DIRECTGATE_WORKERS_SUPPORTED && args.workers.bEnabled && bRemote && args.remote.eOp != DIRECTGATE_REMOTE_SESSION)
+        nOnWorker = DirectGate_Client_RunOnWorker(&client, &args, &account, &bPrepared);
+
+    nStatus = (nOnWorker != XSTDNON || bPrepared) ? XSTDOK : DirectGate_Client_Prepare(&client, &args, &account);
     if (nStatus != XSTDOK)
     {
         DirectGate_Account_Cleanse(&account);
@@ -2928,7 +3513,8 @@ int main(int argc, char* argv[])
 
     int nResult = XSTDNON;
 
-    for (;;)
+    /* The connection of its own, unless the operation ran - or failed to - on a worker's */
+    while (nOnWorker == XSTDNON)
     {
         if (DirectGate_Client_Run(&client, &args) != XSTDOK)
         {
@@ -2945,22 +3531,8 @@ int main(int argc, char* argv[])
             break;
         }
 
-        client.bKeyAuthFailed = XFALSE;
-        client.bUseKeyAuth = XFALSE;
-        DirectGate_KeyAuth_KeyCleanse(&client.key);
-
-        if (client.pRemote != NULL && !xstrused(args.sSecret) && !DirectGate_Client_IsInteractive())
+        if (DirectGate_Client_UsePassword(&client, &args) != XSTDOK)
         {
-            xloge("The client key is not authorized on '%s' and there is no terminal to ask for its password. "
-                  "Authorize it with 'dg -A -d %s'", args.sDeviceName, args.sDeviceName);
-
-            nResult = XSTDERR;
-            break;
-        }
-
-        if (!DirectGate_PromptDeviceSecret(&args, args.sDeviceName))
-        {
-            xloge("A device password is required to authenticate");
             nResult = XSTDERR;
             break;
         }
@@ -2978,6 +3550,10 @@ int main(int argc, char* argv[])
         client.nServeIdleLimitMs = args.remote.nTimeoutMs ? args.remote.nTimeoutMs : DIRECTGATE_REMOTE_IDLE_MS;
         xstrncpy(client.sServeDevice, sizeof(client.sServeDevice), args.sDeviceQuery);
     }
+
+    /* A key was let in, or its scope changed: what was kept open before - with the password, in that key's stead - is
+       not what it opens now */
+    if (args.bAddKey && client.bAddKeyDone) DirectGate_Worker_Disconnect(args.sDeviceId, XTRUE);
 
     /* A remote operation exits with its own result: the command's exit code, or how the operation went */
     if (client.pRemote != NULL)

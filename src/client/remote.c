@@ -166,17 +166,30 @@ static const char* DirectGate_Remote_At(const directgate_remote_t *pRemote, cons
     return pOut;
 }
 
+/* The host's own last word on the operation, whatever the exit code */
 static int DirectGate_Remote_Succeed(directgate_remote_t *pRemote, int nExitCode)
 {
     pRemote->nExitCode = nExitCode;
+    pRemote->bSettled = XTRUE;
     pRemote->bDone = XTRUE;
     return XAPI_DISCONNECT;
+}
+
+/* Failed by the host's last word. Not its last while a transfer runs - pieces of it are still on their way - and for a
+   tree, whose steps answer for themselves, not known to be. */
+static int DirectGate_Remote_Refused(directgate_remote_t *pRemote, const char *pReason)
+{
+    directgate_transfer_state_t eState = pRemote->transfer.eState;
+    xbool_t bMoving = (eState == XTRANSFER_STATE_SENDING || eState == XTRANSFER_STATE_RECEIVING) ? XTRUE : XFALSE;
+    if (!bMoving && pRemote->pTree == NULL) pRemote->bSettled = XTRUE;
+    return DirectGate_Remote_Fail(pRemote, pReason);
 }
 
 void DirectGate_Remote_Finish(directgate_remote_t *pRemote, int nExitCode)
 {
     XCHECK_VOID_NL((pRemote != NULL));
     DirectGate_Remote_Succeed(pRemote, nExitCode);
+    if (pRemote->pTree != NULL) pRemote->bSettled = DirectGate_Tree_IsSettled(pRemote);
 }
 
 static xbool_t DirectGate_Remote_IsAbsolute(const char *pPath)
@@ -1231,7 +1244,10 @@ static int DirectGate_Remote_HandleFile(directgate_remote_t *pRemote, const dire
 
         if (!DirectGate_Remote_Commit(pRemote))
         {
+            /* All of it came: what failed is local */
+            pRemote->bSettled = pRemote->bOpenDone;
             char sReason[XPATH_MAX + 64];
+
             if (errno == EEXIST) xstrncpyf(sReason, sizeof(sReason), "%s exists; give -f to replace it", pRemote->sFinalPath);
             else xstrncpyf(sReason, sizeof(sReason), "cannot put the download in place: %s", strerror(errno));
             return DirectGate_Remote_Fail(pRemote, DirectGate_Remote_At(pRemote, pRemote->sFinalPath, sReason, sAt, sizeof(sAt)));
@@ -1258,7 +1274,9 @@ static int DirectGate_Remote_HandleManager(directgate_remote_t *pRemote, const d
         xstrncpyf(sReason, sizeof(sReason), "%s: %s", xstrused(pMgr->pPath) ? pMgr->pPath : pReq->sPath,
             xstrused(pReason) ? pReason : "failed");
 
-        if (xstrused(pRemote->transfer.sId)) DirectGate_Transfer_HandleCancel(&pRemote->transfer);
+        /* Refused before a byte of it moved, or given up by the host with pieces still on their way */
+        if (!xstrused(pRemote->transfer.sId)) return DirectGate_Remote_Refused(pRemote, sReason);
+        DirectGate_Transfer_HandleCancel(&pRemote->transfer);
         return DirectGate_Remote_Fail(pRemote, sReason);
     }
 
@@ -1274,7 +1292,7 @@ static int DirectGate_Remote_HandleManager(directgate_remote_t *pRemote, const d
 
             if (xstrcmp(pStatus, "exists"))
             {
-                return DirectGate_Remote_Fail(pRemote, DirectGate_Remote_At(pRemote, pReq->sPath,
+                return DirectGate_Remote_Refused(pRemote, DirectGate_Remote_At(pRemote, pReq->sPath,
                     "the remote file exists; give -f to replace it", sAt, sizeof(sAt)));
             }
 
@@ -1335,7 +1353,8 @@ static int DirectGate_Remote_HandleExec(directgate_remote_t *pRemote, const dire
     if (xstrcmp(pAction, "started"))
     {
         if (!xstrcmp(pExec->pStatus, "ok"))
-            return DirectGate_Remote_Fail(pRemote, xstrused(pExec->pReason) ? pExec->pReason : "the command did not start");
+            return DirectGate_Remote_Refused(pRemote, xstrused(pExec->pReason) ?
+                                pExec->pReason : "the command did not start");
 
         pRemote->bRunning = XTRUE;
 
@@ -1397,7 +1416,10 @@ int DirectGate_Remote_HandleMessage(directgate_remote_t *pRemote, const directga
         case DIRECTGATE_PKG_ERROR:
         {
             const directgate_pkg_error_t *pError = (const directgate_pkg_error_t*)pMsg->pPackage;
-            return DirectGate_Remote_Fail(pRemote, xstrused(pError->pReason) ? pError->pReason : "the host refused");
+            const char *pReason = xstrused(pError->pReason) ? pError->pReason : "the host refused";
+
+            /* While a command runs this is about something it was sent, and the command goes on */
+            return pRemote->bRunning ? DirectGate_Remote_Fail(pRemote, pReason) : DirectGate_Remote_Refused(pRemote, pReason);
         }
         case DIRECTGATE_PKG_STATUS:
         {
@@ -1501,6 +1523,11 @@ void DirectGate_Remote_Pump(directgate_remote_t *pRemote, size_t nQueued)
 xbool_t DirectGate_Remote_IsDone(const directgate_remote_t *pRemote)
 {
     return (pRemote != NULL && pRemote->bDone) ? XTRUE : XFALSE;
+}
+
+xbool_t DirectGate_Remote_IsSettled(const directgate_remote_t *pRemote)
+{
+    return (pRemote != NULL && pRemote->bDone && pRemote->bSettled) ? XTRUE : XFALSE;
 }
 
 int DirectGate_Remote_ExitCode(const directgate_remote_t *pRemote)

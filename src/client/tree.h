@@ -53,6 +53,9 @@ int DirectGate_Tree_Interrupt(directgate_remote_t *pRemote, xbool_t bTerminate);
 void DirectGate_Tree_Pump(directgate_remote_t *pRemote, size_t nQueued);
 xbool_t DirectGate_Tree_IsSending(const directgate_remote_t *pRemote);
 
+/* Nothing the walk asked of the device is still out, and no file of it was cut short */
+xbool_t DirectGate_Tree_IsSettled(const directgate_remote_t *pRemote);
+
 /* The operation failed as a whole - the session closed, the host refused, an interrupt: says what became of the
    source and of its copy */
 void DirectGate_Tree_OnFail(directgate_remote_t *pRemote);

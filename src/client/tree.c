@@ -159,6 +159,7 @@ struct directgate_tree_ {
     directgate_remote_req_t stepReq;
     directgate_remote_t step;
     xbool_t bStep;
+    xbool_t bUnsettled;                     /* One of them ended with the device still at it */
 
     /* mv */
     directgate_tree_record_t *pRecords;
@@ -173,7 +174,7 @@ struct directgate_tree_ {
     xbool_t bCached;
 
     size_t nErrors;
-    size_t nKept;
+    size_t nOnWorker;
     xbool_t bMade;                          /* Something of the copy exists */
 };
 
@@ -589,6 +590,7 @@ static void DirectGate_Tree_Report(directgate_remote_t *pRemote)
 static void DirectGate_Tree_EndStep(directgate_tree_t *pTree)
 {
     if (!pTree->bStep) return;
+    if (pTree->step.bStarted && !pTree->step.bSettled) pTree->bUnsettled = XTRUE;
     DirectGate_Remote_Clear(&pTree->step);
     pTree->bStep = XFALSE;
 }
@@ -800,7 +802,11 @@ static void DirectGate_Tree_StartStep(directgate_remote_t *pRemote)
     }
 
     /* Not sent: the session is gone, and the step said so */
-    if (DirectGate_Remote_Start(pStep) != XSTDOK) DirectGate_Tree_Stop(pRemote);
+    if (DirectGate_Remote_Start(pStep) != XSTDOK)
+    {
+        pTree->bUnsettled = XTRUE;
+        DirectGate_Tree_Stop(pRemote);
+    }
 }
 
 static void DirectGate_Tree_StepDone(directgate_remote_t *pRemote)
@@ -1149,7 +1155,7 @@ static void DirectGate_Tree_Kept(directgate_remote_t *pRemote, const char *pPath
     char sReason[XSTR_MIN];
     xstrncpyf(sReason, sizeof(sReason), "not removed: %s", xstrused(pWhy) ? pWhy : "failed");
     DirectGate_Tree_Say(pRemote, pPath, sReason);
-    pRemote->pTree->nKept++;
+    pRemote->pTree->nOnWorker++;
 }
 
 /* put mv: a local source entry goes only as it was when it was copied */
@@ -1187,7 +1193,7 @@ static void DirectGate_Tree_RemoveDone(directgate_remote_t *pRemote)
     directgate_tree_t *pTree = pRemote->pTree;
     pTree->ePhase = DIRECTGATE_TREE_OVER;
 
-    if (!pTree->nKept)
+    if (!pTree->nOnWorker)
     {
         DirectGate_Remote_Finish(pRemote, 0);
         return;
@@ -1198,7 +1204,7 @@ static void DirectGate_Tree_RemoveDone(directgate_remote_t *pRemote)
     DirectGate_CopyDisplaySafe(sDest, sizeof(sDest), pTree->sDest);
 
     DirectGate_Remote_Tell(pRemote, "dg: mv: %s is copied to %s in full; %zu of its entries stay where they were\n",
-        sSource, sDest, pTree->nKept);
+        sSource, sDest, pTree->nOnWorker);
 
     DirectGate_Remote_Finish(pRemote, DIRECTGATE_REMOTE_EXIT_ERROR);
 }
@@ -1601,6 +1607,13 @@ xbool_t DirectGate_Tree_IsSending(const directgate_remote_t *pRemote)
     XCHECK_NL((pRemote != NULL && pRemote->pTree != NULL), XFALSE);
     const directgate_tree_t *pTree = pRemote->pTree;
     return (pTree->bStep && pTree->step.transfer.eState == XTRANSFER_STATE_SENDING) ? XTRUE : XFALSE;
+}
+
+xbool_t DirectGate_Tree_IsSettled(const directgate_remote_t *pRemote)
+{
+    XCHECK_NL((pRemote != NULL && pRemote->pTree != NULL), XFALSE);
+    const directgate_tree_t *pTree = pRemote->pTree;
+    return (!pTree->bUnsettled && !pTree->bStep && pTree->eWait == DIRECTGATE_TREE_IDLE) ? XTRUE : XFALSE;
 }
 
 void DirectGate_Tree_OnFail(directgate_remote_t *pRemote)

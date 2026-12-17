@@ -81,6 +81,10 @@ void DirectGate_SetPrivateFileGrantee(const char *pAccount);
    escape sequences - so every path the agent produces must use '/'. */
 void DirectGate_PathToSlash(char *pPath);
 
+/* The file this process runs, for it to run itself again: from the system,
+   or from argv[0] - NULL for none - when that names a path. */
+xbool_t DirectGate_GetSelfPath(char *pOut, size_t nSize, const char *pArgv0);
+
 /* Home directory and account name of the current user
    (POSIX: $HOME / passwd db, Windows: %USERPROFILE% / GetUserName) */
 size_t DirectGate_GetHomeDir(char *pBuf, size_t nSize);

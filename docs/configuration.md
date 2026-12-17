@@ -319,7 +319,8 @@ dg ls -j                                      # the account's devices, as JSON (
 dg session -t 120 homelab                     # many of the above on one connection, requests on stdin
 ```
 
-Each of these connects, authenticates and sets up its data channel for one operation. `dg session <device>` does
+Each of these connects, authenticates and sets up its data channel for one operation, unless
+[workers](#workers) keep connections open between them. `dg session <device>` does
 that once and then runs operations one after another for as long as its caller keeps it: it writes `{"ready":true}`
 on its first line, then reads one JSON request per line - `{"argv":["exec","homelab","df -h /"]}`, with an optional `"stdin"`
 (text for the command) and `"max"` (bytes kept of each stream, 16 MB at most) - and answers each with a JSON line,
@@ -346,6 +347,45 @@ Exit codes: `exec` exits with the command's own status - 128 + the signal for on
 `mv` between this machine and a device - of a file or of a whole directory - copies the same way, but stops at the first failure and removes nothing. Once the copy is complete it is checked again, every entry where it was put and as what it was: the device lists the copy again, and a local copy must still be the very file `dg` wrote. Only then does the source go, entry by entry and deepest first, never with a recursive delete: a file only if it is still as it was when it was copied (as far as the device's listing of its directory tells), a directory only once it is empty. So whatever changed or appeared in the source while it moved stays where it was, with the directories that hold it, and `dg` names each one (exit code 1). `mv` does not take `/`, `.` or `..` as its source.
 
 These never ask for a password without a terminal, so authenticate with a client key first (`dg -g`, then `dg -A -d <device>`, above). A download is written next to its destination, checked against its SHA-256 and only then moved into place; an upload is reserved on the device first and only replaces anything once it is verified there.
+
+### Workers
+
+Every remote operation looks its device up, gets a relay session, authenticates and sets up a data channel before it does anything. With `workers` turned on in `client.json`, only the first one does, as with ssh's `ControlMaster`: it leaves its connection open in the background, with a worker, and the next ones use it.
+
+```json
+{
+  "workers": { "count": 2, "idleSec": 300, "maxSec": 1800 }
+}
+```
+
+```sh
+dg exec homelab uptime            # connects, asks for the password if it has to, and leaves a worker with the connection
+dg exec homelab 'df -h /'         # runs on it: no sign-in, no password
+dg cp homelab:/etc/hostname .     # and so does this
+dg disconnect homelab             # ends it, and any other worker for homelab
+dg disconnect                     # ends all of them, whatever device they are for
+```
+
+They are off by default, and for Linux and macOS: `dg` on Windows ignores them and connects for each operation.
+
+| Field     | Type    | Default | Description                                                                       |
+|-----------|---------|---------|-----------------------------------------------------------------------------------|
+| `count`   | number  | -       | Workers at once, for all devices together, 0 to 16; `0` turns them off            |
+| `enabled` | boolean | -       | Optional. `false` turns them off whatever `count` is                              |
+| `idleSec` | number  | `300`   | Seconds without an operation after which a worker ends, 1 to 1800                 |
+| `maxSec`  | number  | `1800`  | Seconds it may live in all, 1 to 1800; an operation that is running then finishes |
+
+A `count` above 0 is all it takes to turn them on. `"enabled": true` without a `count` means 2, and a `workers` object with neither leaves them off. `dg -i` asks for all but `maxSec`, and writes both `enabled` and `count`. `DIRECTGATE_WORKERS` in the environment is a count for the commands run there, over the config: `DIRECTGATE_WORKERS=0` turns them off. A value in the file that makes no sense stops `dg` with an error rather than being guessed at.
+
+Each worker is a process of its own, `dg --worker`, started in the background by the operation that needed it. It has nothing but the connection: the operation itself is still the work of the `dg` you ran, so output, pipes, relative paths, Ctrl-C and exit codes are exactly what they are without it. The two talk over a Unix socket in `~/.config/directgate/run/`, which only your user can open; the process ends with the connection.
+
+- **What shares a worker.** An operation uses only a connection it could have made itself: the same account, API and relay, the same device - under the name it was typed as, so `homelab` and its full name have one each - and the same client key. Where the device did not know that key, or there is none, it is the connection the password opened, and it serves scripts without a terminal too. `-k` uses only a connection that key opened.
+- **One operation at a time on each, and as many workers as `count`.** While a worker runs an operation, another one does not wait for it: it starts a new worker, for the same device or a different one, and leaves that too. With `count` of them already there, the one that has been idle longest ends to make room; when every one of them is running something, the operation makes a connection for itself alone and leaves nothing. Without a client key every new connection asks for the password again: a worker does not hold on to it.
+- **What ends one.** `idleSec`, `maxSec`, a newer worker that needs its place, `dg disconnect`, `dg logout`, authorizing a key on the device with `dg -A`, the relay or the device closing the connection, and any operation that does not end cleanly - interrupted by a second Ctrl-C, killed, its output no longer read: whatever it left running on the device ends with the connection, as it always did. `dg disconnect` lets a running operation finish first. It takes a device by its id, its whole name or the name it was typed as, never by the start of its name: `dg disconnect relay1` leaves `relay10` alone.
+- **Nothing runs twice.** An operation whose connection is lost under it fails (exit code 255 for `exec`, 1 for the rest) and is never sent again. A connection that has been quiet is tested with the device before an operation is given to it; if there is no answer within 3 s, a new one is made and the operation runs on that.
+- **What does not use them.** Interactive terminals, `-A`, `dg session` and `dg mcp`, which keeps connections of its own with `keep_open`.
+
+An agent too old for remote sessions gets a connection per operation, and `dg` says so. To the account, every worker is an open session for as long as it lives, idle or not, and counts against the plan's limit of parallel sessions together with the ones in the browser. Two of them leave one of the free plan's three; set `count` with that in mind.
 
 ### MCP server
 
@@ -398,6 +438,7 @@ or in an MCP client's JSON configuration:
 | `apiToken`     | string   | Pre-issued bearer token; replaces the browser sign-in     |
 | `keyPath`      | string   | Client key file tried before the password                 |
 | `iceServers`   | string[] | ICE/TURN server URLs for WebRTC (optional)                |
+| `workers`      | object   | Keep connections open between remote operations: see [Workers](#workers) |
 
 `apiUrl` and `webUrl` may also be set per shell through `DIRECTGATE_API_URL` and `DIRECTGATE_WEB_URL`, which take precedence over the config file. Their compiled-in defaults come from the CMake cache variables of the same names, so a self-hosted build ships a binary that points at its own stack - and since those are the only endpoints it carries, that is all a fork has to change.
 

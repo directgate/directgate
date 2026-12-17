@@ -39,8 +39,33 @@ typedef enum {
     DIRECTGATE_CMD_LOGOUT,
     DIRECTGATE_CMD_DEVICES,
     DIRECTGATE_CMD_WHOAMI,
+    DIRECTGATE_CMD_DISCONNECT,      /* End the connections kept open, one device's or all of them */
     DIRECTGATE_CMD_REMOTE           /* exec, dir, get, put, rm, mkdir, mv: one operation, no terminal */
 } directgate_cmd_t;
+
+/* workers: how long one may wait for its next operation, and how long it may live in all. The longest life is also the
+   most that can be asked for: what the account may reach is checked again on the next connection. */
+#define DIRECTGATE_WORKERS_IDLE_SEC     300U
+#define DIRECTGATE_WORKERS_LIFETIME_SEC 1800U
+
+/* How many there may be at once, for all devices together, and the most that can be asked for. Each is an
+   open session to the account, idle or not: by default they leave one of the three a free plan has. */
+#define DIRECTGATE_WORKERS_COUNT        2U
+#define DIRECTGATE_WORKERS_MAX          16U
+
+/* A worker is reached through a Unix socket. Windows is still to come: there are none there, whatever the config says. */
+#ifdef _WIN32
+#define DIRECTGATE_WORKERS_SUPPORTED    XFALSE
+#else
+#define DIRECTGATE_WORKERS_SUPPORTED    XTRUE
+#endif
+
+typedef struct directgate_workers_cfg_ {
+    xbool_t bEnabled;               /* Turned on, and with a count that is not 0 */
+    uint32_t nCount;
+    uint32_t nIdleSec;
+    uint32_t nMaxSec;
+} directgate_workers_cfg_t;
 
 typedef struct directgate_cfg_ {
     directgate_ice_server_t sIceServers[DIRECTGATE_MAX_ICE_SERVERS];
@@ -59,6 +84,7 @@ typedef struct directgate_cfg_ {
     char sCfgPath[XPATH_MAX];
     char sSecret[XSTR_MID];
     directgate_remote_req_t remote;
+    directgate_workers_cfg_t workers;
     directgate_auth_t auth;
     directgate_log_t log;
     directgate_cmd_t eCommand;
@@ -88,13 +114,14 @@ void DirectGate_InitConfig(directgate_cfg_t *pCfg);
 xbool_t DirectGate_LoadConfig(directgate_cfg_t *pCfg, const char *pPath);
 XSTATUS DirectGate_ParseArgs(directgate_cfg_t *pCfg, int argc, char *argv[]);
 
-/* Maps a leading "login"/"logout"/"devices"/"whoami" verb, or one of the remote operations, onto a command.
+/* Maps a leading "login"/"logout"/"devices"/"whoami"/"disconnect" verb, or one of the remote operations, onto a command.
  * Returns XFALSE when the token is not a verb, leaving it as a device query. */
 xbool_t DirectGate_ParseCommand(const char *pArg, directgate_cmd_t *pCommand);
 
 /* Applies the DIRECTGATE_API_URL / DIRECTGATE_WEB_URL overrides, which sit
  * between the config file and the command line so a dev shell can retarget
- * the CLI without editing JSON. */
+ * the CLI without editing JSON, and DIRECTGATE_WORKERS, which says how
+ * many workers there may be for what runs under it, 0 for none. */
 void DirectGate_ApplyEnvConfig(directgate_cfg_t *pCfg);
 
 /* Prompts for the device's SRP password, once a device has been chosen.

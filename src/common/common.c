@@ -25,6 +25,10 @@
 #include "includes.h"
 #include "common.h"
 
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
 XSTATUS DirectGate_CreateNotifyPair(XSOCKET pFds[2])
 {
     XCHECK((pFds != NULL), XSTDERR);
@@ -769,6 +773,40 @@ size_t DirectGate_GetHomeDir(char *pBuf, size_t nSize)
         return xstrncpy(pBuf, nSize, pUser->pw_dir);
 
     return XSTDNON;
+#endif
+}
+
+xbool_t DirectGate_GetSelfPath(char *pOut, size_t nSize, const char *pArgv0)
+{
+    XCHECK_NL((pOut != NULL && nSize > 1), XFALSE);
+
+#if defined(__linux__)
+    ssize_t nLength = readlink("/proc/self/exe", pOut, nSize - 1);
+    if (nLength > 0 && (size_t)nLength < nSize - 1)
+    {
+        pOut[nLength] = '\0';
+        return XTRUE;
+    }
+#elif defined(__APPLE__)
+    uint32_t nLength = (uint32_t)nSize;
+    if (_NSGetExecutablePath(pOut, &nLength) == 0) return XTRUE;
+#elif defined(_WIN32)
+    DWORD nLength = GetModuleFileNameA(NULL, pOut, (DWORD)nSize);
+    if (nLength > 0 && nLength < nSize) return XTRUE;
+#endif
+
+#ifndef _WIN32
+    /* Only a path that names the file: a bare name would be looked up in a PATH this process never searched */
+    char *pReal = (pArgv0 != NULL && strchr(pArgv0, '/') != NULL) ? realpath(pArgv0, NULL) : NULL;
+    size_t nReal = pReal != NULL ? strlen(pReal) : 0;
+    xbool_t bFits = (nReal > 0 && nReal < nSize) ? XTRUE : XFALSE;
+
+    if (bFits) memcpy(pOut, pReal, nReal + 1);
+    free(pReal);
+    return bFits;
+#else
+    (void)pArgv0;
+    return XFALSE;
 #endif
 }
 

@@ -21,11 +21,8 @@
 
 #include "mcp.h"
 #include "remote.h"
+#include "common.h"
 #include "version.h"
-
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 
 /* Windows has no signals: XExec_Kill ends the child's job whatever it is asked for */
 #ifndef SIGKILL
@@ -1298,33 +1295,6 @@ void DirectGate_Mcp_HandleLine(const char *pSelf, char *const *ppGlobals, int nG
     XJSON_Destroy(&json);
 }
 
-static xbool_t DirectGate_Mcp_SelfPath(char *pOut, size_t nSize, const char *pArgv0)
-{
-#if defined(__linux__)
-    ssize_t nLength = readlink("/proc/self/exe", pOut, nSize - 1);
-    if (nLength > 0 && (size_t)nLength < nSize - 1)
-    {
-        pOut[nLength] = '\0';
-        return XTRUE;
-    }
-#elif defined(__APPLE__)
-    uint32_t nLength = (uint32_t)nSize;
-    if (_NSGetExecutablePath(pOut, &nLength) == 0) return XTRUE;
-#elif defined(_WIN32)
-    DWORD nLength = GetModuleFileNameA(NULL, pOut, (DWORD)nSize);
-    if (nLength > 0 && nLength < nSize) return XTRUE;
-#endif
-
-#ifndef _WIN32
-    /* Only a path that names the file: a bare name would be looked up in a PATH this process never searched */
-    if (pArgv0 != NULL && strchr(pArgv0, '/') != NULL && realpath(pArgv0, pOut) != NULL) return XTRUE;
-#else
-    (void)pArgv0;
-#endif
-
-    return XFALSE;
-}
-
 static xbool_t DirectGate_Mcp_WriteAll(const uint8_t *pData, size_t nLength)
 {
     while (nLength > 0)
@@ -1351,8 +1321,13 @@ int DirectGate_Mcp_Run(int argc, char *argv[])
     signal(SIGPIPE, SIG_IGN);
 #endif
 
+#ifndef _WIN32
+    /* keep_open says which of the tools' connections stay open: the config's workers do not go over it */
+    setenv("DIRECTGATE_WORKERS", "0", 1);
+#endif
+
     char sSelf[XPATH_MAX];
-    if (!DirectGate_Mcp_SelfPath(sSelf, sizeof(sSelf), argc > 0 ? argv[0] : NULL))
+    if (!DirectGate_GetSelfPath(sSelf, sizeof(sSelf), argc > 0 ? argv[0] : NULL))
     {
         fprintf(stderr, "dg: mcp: cannot find the dg binary to run the tools with\n");
         return DIRECTGATE_REMOTE_EXIT_FAILED;

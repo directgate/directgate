@@ -25,12 +25,21 @@
  *     working directory or replace one already there
  *   - a direct connection: the client's offer answered by the agent's own
  *     WebRTC code, and the session carried over the data channel
+ *   - connections kept open between commands (workers), run as a test of its
+ *     own - "client_e2e_smoke workers": every remote operation through one, what
+ *     ends one, what is never run twice, and where it is not used
  *
  * The host side is real too: the agent's own SRP verifier and key-auth code
  * check the client, and everything after the login is sealed under the E2E
  * keys both halves derive.
  */
 
+/* For struct ucred: which process listens on a worker's socket */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -42,6 +51,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -59,6 +69,7 @@
 
 #include "src/common/transfer.h"
 #include "src/client/remote.h"
+#include "src/client/worker.h"
 
 #include "tls_fixture.h"
 #include "webrtc_teardown.h"
@@ -196,6 +207,10 @@ typedef struct {
     int nRemoteRtcMsgs;             /* exec, manager and file messages that arrived over the data channel */
     int nRemoteRelayMsgs;           /* ... and over the relay */
     int bClientUnavailable;         /* The client said WebRTC is impossible */
+    xatomic_t nExecStarts;          /* Commands asked of the host; the scenario counts from where it likes */
+    int nHostPings;                 /* keepalive pings that reached it */
+    int bHostMute;                  /* It leaves them unanswered, as a device that is gone */
+    int bDropRelay;                 /* It hangs up on the relay connection on the next tick */
     xbool_t bInRtcData;             /* Server thread: the message being handled came over the data channel */
     xbool_t bDropChannel;           /* Server thread: tear the channel down on the next tick, outside its own dispatch */
     uint64_t nSlowStartDueMs;       /* Server thread: when the deferred start of "slow-start" is confirmed */
@@ -676,6 +691,16 @@ static int host_exec_exit(xapi_session_t *pSession, int nCode, const char *pSign
     return host_send(pSession, pHeader, NULL, 0);
 }
 
+/* More than the client, the worker that keeps its connection and the sockets between them hold together */
+#define CLI_FLOOD_CHUNK     16384U
+#define CLI_FLOOD_BYTES     (192U * CLI_FLOOD_CHUNK)
+
+/* The byte at an offset of the flood: no chunk is like another, so one lost, doubled or out of its place shows */
+static uint8_t flood_byte(size_t nOffset)
+{
+    return (uint8_t)((nOffset * 31U) + (nOffset / CLI_FLOOD_CHUNK) * 7U);
+}
+
 /* The commands this host knows, each standing for one behaviour a real program has. */
 static int host_on_exec(xapi_session_t *pSession, const directgate_pkg_exec_t *pExec)
 {
@@ -684,6 +709,7 @@ static int host_on_exec(xapi_session_t *pSession, const directgate_pkg_exec_t *p
 
     if (strcmp(pAction, "start") == 0)
     {
+        XSYNC_ATOMIC_ADD(&g_cli.nExecStarts, 1);
         xstrncpy(g_cli.sExecCommand, sizeof(g_cli.sExecCommand), pExec->pCommand != NULL ? pExec->pCommand : "");
         xstrncpy(g_cli.sExecCwd, sizeof(g_cli.sExecCwd), pExec->pCwd != NULL ? pExec->pCwd : "");
         g_cli.nExecTimeoutMs = pExec->nTimeoutMs;
@@ -695,6 +721,9 @@ static int host_on_exec(xapi_session_t *pSession, const directgate_pkg_exec_t *p
 
         /* "slow-start" stands for a start whose confirmation is still on its way when the user presses Ctrl-C */
         int nStatus = XAPI_CONTINUE;
+        if (strcmp(pCommand, "deny") == 0)
+            return host_send(pSession, DirectGate_Proto_BuildError("no commands here", CLI_SESSION_ID), NULL, 0);
+
         if (strcmp(pCommand, "slow-start") == 0) g_cli.nSlowStartDueMs = XTime_GetMonoMs() + 300;
         else
         {
@@ -728,10 +757,28 @@ static int host_on_exec(xapi_session_t *pSession, const directgate_pkg_exec_t *p
             if (nStatus >= 0) nStatus = host_exec_output(pSession, "stderr", (const uint8_t*)"0123456789", 10);
             if (nStatus >= 0) nStatus = host_exec_exit(pSession, 0, NULL, XFALSE);
         }
+        else if (strcmp(pCommand, "flood") == 0)
+        {
+            static uint8_t sChunk[CLI_FLOOD_CHUNK];
+            for (size_t nOffset = 0; nOffset < CLI_FLOOD_BYTES && nStatus >= 0; nOffset += sizeof(sChunk))
+            {
+                for (size_t i = 0; i < sizeof(sChunk); i++) sChunk[i] = flood_byte(nOffset + i);
+                nStatus = host_exec_output(pSession, "stdout", sChunk, sizeof(sChunk));
+            }
+
+            if (nStatus >= 0) nStatus = host_exec_exit(pSession, 5, NULL, XFALSE);
+        }
         else if (strcmp(pCommand, "wait-for-signal") == 0 || strcmp(pCommand, "stubborn") == 0)
         {
             /* Behind the start on the same route: once dg prints it, dg has taken the start in and knows the command runs */
             nStatus = host_exec_output(pSession, "stdout", (const uint8_t*)"ready\n", 6);
+        }
+        else if (strcmp(pCommand, "complain") == 0)
+        {
+            /* An error while the command runs is about a message, and says nothing of the command */
+            nStatus = host_exec_output(pSession, "stdout", (const uint8_t*)"before\n", 7);
+            if (nStatus >= 0)
+                nStatus = host_send(pSession, DirectGate_Proto_BuildError("not understood", CLI_SESSION_ID), NULL, 0);
         }
         else if (strcmp(pCommand, "drop-channel") == 0)
         {
@@ -746,9 +793,10 @@ static int host_on_exec(xapi_session_t *pSession, const directgate_pkg_exec_t *p
                 "cannot start the command: \x1b]0;x\x07nope", CLI_SESSION_ID), NULL, 0);
         else if (strcmp(pCommand, "vanish") == 0)
             nStatus = host_send(pSession, DirectGate_Proto_BuildStatus("closed", CLI_SESSION_ID), NULL, 0);
-        else if (strcmp(pCommand, "echo-input") != 0 && strcmp(pCommand, "wait-for-signal") != 0 &&
-                 strcmp(pCommand, "stubborn") != 0 && strcmp(pCommand, "drop-channel") != 0 &&
-                 strcmp(pCommand, "slow-start") != 0)
+        else if (strcmp(pCommand, "echo-input") != 0 && strcmp(pCommand, "check-input") != 0 &&
+                 strcmp(pCommand, "flood") != 0 && strcmp(pCommand, "complain") != 0 &&
+                 strcmp(pCommand, "wait-for-signal") != 0 && strcmp(pCommand, "stubborn") != 0 &&
+                 strcmp(pCommand, "drop-channel") != 0 && strcmp(pCommand, "slow-start") != 0)
             nStatus = host_exec_exit(pSession, 0, NULL, XFALSE);
 
         return nStatus;
@@ -768,6 +816,14 @@ static int host_on_exec(xapi_session_t *pSession, const directgate_pkg_exec_t *p
         return nStatus;
     }
 
+    /* Exits with 6 when its input was the flood, whole */
+    if (strcmp(pAction, "eof") == 0 && strcmp(pCommand, "check-input") == 0)
+    {
+        size_t nSame = 0;
+        while (nSame < g_cli.execInput.nUsed && g_cli.execInput.pData[nSame] == flood_byte(nSame)) nSame++;
+        return host_exec_exit(pSession, nSame == CLI_FLOOD_BYTES && nSame == g_cli.execInput.nUsed ? 6 : 1, NULL, XFALSE);
+    }
+
     if (strcmp(pAction, "signal") == 0)
     {
         xstrncpy(g_cli.sExecSignal, sizeof(g_cli.sExecSignal), pExec->pSignal != NULL ? pExec->pSignal : "");
@@ -780,6 +836,8 @@ static int host_on_exec(xapi_session_t *pSession, const directgate_pkg_exec_t *p
 
     return XAPI_CONTINUE;
 }
+
+static const uint8_t g_zeros[4096];
 
 static int host_manager_answer(xapi_session_t *pSession, const char *pAction, const char *pStatus, const char *pReason,
                                const char *pPath)
@@ -816,6 +874,17 @@ static int host_on_manager(xapi_session_t *pSession, const directgate_pkg_manage
 
     if (strcmp(pAction, "open") == 0)
     {
+        /* A file that stops being readable halfway, and one whose session has an error meanwhile */
+        if (strcmp(pPath, "/srv/broken.bin") == 0 || strcmp(pPath, "/srv/errored.bin") == 0)
+        {
+            int nStatus = host_send(pSession, DirectGate_Proto_BuildFileStart("get-2", "broken.bin", 8192, 2, 4096), NULL, 0);
+            if (nStatus >= 0) nStatus = host_send(pSession, DirectGate_Proto_BuildFileChunk("get-2", 0), g_zeros, 4096);
+            if (nStatus >= 0 && strcmp(pPath, "/srv/errored.bin") == 0)
+                return host_send(pSession, DirectGate_Proto_BuildError("not understood", CLI_SESSION_ID), NULL, 0);
+
+            return nStatus < 0 ? nStatus : host_manager_answer(pSession, "open", "failed", "failed to read the file", pPath);
+        }
+
         if (strcmp(pPath, "/srv/hello.txt") != 0)
             return host_manager_answer(pSession, "open", "failed", "file not found or not a regular file", pPath);
 
@@ -1197,6 +1266,16 @@ static int host_on_sealed(xapi_session_t *pSession, directgate_pkg_t *pPkg)
     {
         nStatus = host_on_upload(pSession, (const directgate_pkg_file_t*)msg.pPackage);
     }
+    else if (strcmp(pType, "keepalive") == 0 && g_cli.eStage == HOST_REMOTE)
+    {
+        const char *pAction = XJSON_GetString(XJSON_GetObject(pRoot, "action"));
+        if (pAction != NULL && strcmp(pAction, "ping") == 0)
+        {
+            XSYNC_ATOMIC_ADD(&g_cli.nHostPings, 1);
+            if (!XSYNC_ATOMIC_GET(&g_cli.bHostMute))
+                nStatus = host_send(pSession, DirectGate_Proto_BuildKeepalive("pong", CLI_SESSION_ID), NULL, 0);
+        }
+    }
     else if (strcmp(pType, "cmd") == 0)
     {
         const char *pAction = XJSON_GetString(XJSON_GetObject(pRoot, "action"));
@@ -1385,6 +1464,11 @@ static int service_callback(xapi_ctx_t *pCtx, xapi_session_t *pSession)
             return XAPI_CONTINUE;
         case XAPI_CB_TICK:
             host_rtc_tick();
+            if (g_cli.pRelay != NULL && XSYNC_ATOMIC_GET(&g_cli.bDropRelay))
+            {
+                XSYNC_ATOMIC_SET(&g_cli.bDropRelay, 0);
+                XAPI_Disconnect(g_cli.pRelay);
+            }
             if (g_cli.pRelay != NULL && XSYNC_ATOMIC_GET(&g_cli.bSendClose))
             {
                 XSYNC_ATOMIC_SET(&g_cli.bSendClose, 0);
@@ -2875,10 +2959,27 @@ static int scenario_remote(tty_t *pTty, const char *pCfg, const char *pRoot)
 
     if (scenario_session(pTty, pCfg) != 0) return 1;
 
-    int nMcp = scenario_mcp(pTty, pCfg);
+    if (scenario_mcp(pTty, pCfg) != 0) return 1;
+
+    /* A key the device does not know: the password is asked for, and the operation - the same one - runs on the
+       connection it opens. Without a terminal there is nobody to ask, and that is all there is to say. */
+    reset_outputs();
     g_cli.sAuthorizedKey[0] = '\0';
+    const char *unknownKey[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "fail", "3", NULL };
+    CHECK(tty_start(pTty, unknownKey, XFALSE), "start a command with a key the device does not know");
+    CHECK(tty_expect(pTty, "Password for " CLI_DEVICE_NAME, 20000) && strstr(pTty->sScreen, "dg: exec:") == NULL,
+        "the password is asked for, with nothing said to have failed");
+    CHECK(tty_type(pTty, CLI_SECRET "\n") && tty_finish(pTty, 30000) == 3 && XSYNC_ATOMIC_GET(&g_cli.bAuthOk),
+        "the command runs, signed in with the password, and dg exits with its code");
+
+    reset_outputs();
+    nCode = cli_run(pTty, unknownKey, NULL, 0, &res);
+    CHECK(nCode == 255 && strstr(out_of(&res.errors), "no terminal to ask for its password") != NULL &&
+        XSYNC_ATOMIC_GET(&g_cli.nConnects) == 1, "without a terminal it fails, and says how to authorize the key");
+    XExec_ResultClear(&res);
+
     XSYNC_ATOMIC_SET(&g_cli.bOfferExec, 0);
-    return nMcp;
+    return 0;
 }
 
 static int parse_login_url(const char *pScreen, uint16_t *pPort, char *pState, size_t nStateSize)
@@ -3401,6 +3502,9 @@ static int scenario_local(tty_t *pTty, const char *pCfg, const char *pRoot)
     CHECK(tty_answer(pTty, "Device list path", sList), "init asks where the local device list lives");
     CHECK(tty_answer(pTty, "Log to screen", "y"), "init asks about logging to the screen");
     CHECK(tty_answer(pTty, "Log to file", "n"), "init asks about logging to a file");
+    CHECK(tty_answer(pTty, "Keep connections open", "y"), "init asks whether to keep connections open");
+    CHECK(tty_answer(pTty, "How many workers", "5"), "and then how many");
+    CHECK(tty_answer(pTty, "Seconds one may stay idle", "90"), "and for how long one may be idle");
     CHECK(tty_finish(pTty, 10000) == 0, "init succeeds");
 
     struct stat st;
@@ -3410,6 +3514,32 @@ static int scenario_local(tty_t *pTty, const char *pCfg, const char *pRoot)
     xstrncpy(sText, sizeof(sText), (const char*)cfg.pData);
     XByteBuffer_Clear(&cfg);
     CHECK(strstr(sText, sApiUrl) != NULL && strstr(sText, sList) != NULL, "the config holds what was typed");
+    CHECK(strstr(sText, "\"workers\"") != NULL && strstr(sText, "\"enabled\": true") != NULL &&
+        strstr(sText, "\"count\": 5") != NULL && strstr(sText, "\"idleSec\": 90") != NULL, "and what was chosen for workers");
+
+    /* Over a config that has workers: each answer left out is what they are there - and where there are none, not the 0
+       but the count they have by default */
+    const struct { const char *pWorkers; const char *pKeep; xbool_t bAsked; const char *pSaved[3]; } inits[] = {
+        { "{\"count\":3,\"idleSec\":45}", "", XTRUE, { "\"enabled\": true", "\"count\": 3", "\"idleSec\": 45" } },
+        { "{\"count\":3,\"idleSec\":45}", "n", XFALSE, { "\"enabled\": false", "\"count\": 3", "\"idleSec\": 45" } },
+        { "{\"enabled\":false,\"count\":4}", "", XFALSE, { "\"enabled\": false", "\"count\": 4", "\"idleSec\": 300" } },
+        { "{\"count\":0}", "", XFALSE, { "\"enabled\": false", "\"count\": 0", "\"idleSec\": 300" } },
+        { "{\"count\":0}", "y", XTRUE, { "\"enabled\": true", "\"count\": 2", "\"idleSec\": 300" } }
+    };
+
+    for (size_t i = 0; i < sizeof(inits) / sizeof(inits[0]); i++)
+    {
+        snprintf(sText, sizeof(sText), "{\"deviceList\":\"%s\",\"workers\":%s}", sList, inits[i].pWorkers);
+        write_file(sInit, sText);
+        CHECK(tty_start(pTty, init, XFALSE) && tty_answer(pTty, "API URL", "") && tty_answer(pTty, "Signaling URL", "") &&
+            tty_answer(pTty, "Device list path", "") && tty_answer(pTty, "Log to screen", "y") &&
+            tty_answer(pTty, "Log to file", "n") && tty_answer(pTty, "Keep connections open", inits[i].pKeep), "answer up to it");
+
+        CHECK(!inits[i].bAsked || (tty_answer(pTty, "How many workers", "") && tty_answer(pTty, "Seconds one may stay idle", "")),
+            "how many and how long are asked where there are to be any");
+        CHECK(tty_finish(pTty, 10000) == 0 && read_text(sInit, sText, sizeof(sText)), "it succeeds");
+        for (size_t j = 0; j < 3; j++) CHECK(strstr(sText, inits[i].pSaved[j]) != NULL, "and the config has what was chosen");
+    }
 
     /* A yes/no question answered with neither stops the init. */
     char sBadInit[256];
@@ -3420,6 +3550,24 @@ static int scenario_local(tty_t *pTty, const char *pCfg, const char *pRoot)
         tty_answer(pTty, "Device list path", sList), "answer the first questions");
     CHECK(tty_answer(pTty, "Log to screen", "maybe"), "answer a yes/no question with neither");
     CHECK(tty_finish(pTty, 10000) != 0 && access(sBadInit, F_OK) != 0, "an unusable answer writes no config");
+
+    /* Nor does a number or a time there can be none of */
+    const struct { const char *pCount; const char *pIdle; const char *pSays; } numbers[] = {
+        { "0", NULL, "from 1 to 16 workers" }, { "17", NULL, "from 1 to 16 workers" },
+        { "16", "1801", "from 1 to 1800 seconds" }, { "", "0", "from 1 to 1800 seconds" }
+    };
+
+    for (size_t i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++)
+    {
+        CHECK(tty_start(pTty, badInit, XFALSE), "start an init with a bad number");
+        CHECK(tty_answer(pTty, "API URL", sApiUrl) && tty_answer(pTty, "Signaling URL", "") &&
+            tty_answer(pTty, "Device list path", sList) && tty_answer(pTty, "Log to screen", "y") &&
+            tty_answer(pTty, "Log to file", "n") && tty_answer(pTty, "Keep connections open", "y"), "answer up to it");
+        CHECK(tty_answer(pTty, "How many workers", numbers[i].pCount), "say how many");
+        CHECK(numbers[i].pIdle == NULL || tty_answer(pTty, "Seconds one may stay idle", numbers[i].pIdle), "and for how long");
+        CHECK(tty_finish(pTty, 10000) != 0 && access(sBadInit, F_OK) != 0 && strstr(pTty->sScreen, numbers[i].pSays) != NULL,
+            "it says what it can be, and writes no config");
+    }
 
     /* -s keeps a name for a device id, and refuses to change it without -f. */
     const char *save[] = { "-c", sInit, "-s", "-n", "Home Box", NULL };
@@ -3579,8 +3727,1098 @@ static int scenario_direct(tty_t *pTty, const char *pCfg)
     return 0;
 }
 
-int main(void)
+/* ---- workers: connections kept open between commands ---------------------------------------------- */
+
+/* The sockets of the workers under this home, and the path of the last one seen */
+static int worker_sockets(const char *pRoot, char *pPath, size_t nSize)
 {
+    char sDir[256];
+    snprintf(sDir, sizeof(sDir), "%s/.config/directgate/run", pRoot);
+    DIR *pDir = opendir(sDir);
+    if (pDir == NULL) return 0;
+
+    struct dirent *pEntry;
+    int nFound = 0;
+
+    while ((pEntry = readdir(pDir)) != NULL)
+    {
+        const char *pDot = strrchr(pEntry->d_name, '.');
+        if (pDot == NULL || strcmp(pDot, ".sock") != 0) continue;
+        if (pPath != NULL) snprintf(pPath, nSize, "%s/%s", sDir, pEntry->d_name);
+        nFound++;
+    }
+
+    closedir(pDir);
+    return nFound;
+}
+
+static int worker_wait_gone(const char *pRoot, uint32_t nTimeoutMs)
+{
+    uint64_t nDeadline = XTime_GetMonoMs() + nTimeoutMs;
+    while (worker_sockets(pRoot, NULL, 0) && XTime_GetMonoMs() < nDeadline) usleep(20000);
+    return worker_sockets(pRoot, NULL, 0) == 0;
+}
+
+/* The worker that listens on a socket; 0 when nobody does */
+static pid_t worker_pid(const char *pPath)
+{
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", pPath);
+
+    int nFd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (nFd < 0) return 0;
+
+    struct ucred peer = { 0 };
+    socklen_t nSize = sizeof(peer);
+    if (connect(nFd, (struct sockaddr*)&addr, sizeof(addr)) != 0 ||
+        getsockopt(nFd, SOL_SOCKET, SO_PEERCRED, &peer, &nSize) != 0) peer.pid = 0;
+
+    close(nFd);
+    return peer.pid;
+}
+
+/* Whatever a failed scenario left behind goes before its home is removed */
+static void worker_stop_all(const char *pRoot)
+{
+    char sPath[700];
+
+    for (int i = 0; i < 32 && worker_sockets(pRoot, sPath, sizeof(sPath)); i++)
+    {
+        pid_t nPid = worker_pid(sPath);
+        if (nPid > 1 && nPid != getpid()) kill(nPid, SIGKILL);
+        unlink(sPath);
+    }
+}
+
+/* What the host and the API saw of an operation: nothing of a sign-in, when a connection was there for it */
+static int worker_reused(void)
+{
+    return XSYNC_ATOMIC_GET(&g_cli.nConnects) == 0 && XSYNC_ATOMIC_GET(&g_cli.nDeviceLists) == 0 &&
+        XSYNC_ATOMIC_GET(&g_cli.nRemoteModes) == 0 && !XSYNC_ATOMIC_GET(&g_cli.bRoleOk);
+}
+
+static int worker_connected(void)
+{
+    return XSYNC_ATOMIC_GET(&g_cli.nConnects) == 1 && XSYNC_ATOMIC_GET(&g_cli.nRemoteModes) == 1;
+}
+
+static int authorize_key(const char *pRoot)
+{
+    char sKey[256];
+    directgate_client_key_t key;
+    snprintf(sKey, sizeof(sKey), "%s/.config/directgate/auth/key.json", pRoot);
+
+    int nOk = DirectGate_KeyAuth_KeyLoad(&key, sKey) &&
+        DirectGate_KeyAuth_Base64Encode(key.clientPub, sizeof(key.clientPub), g_cli.sAuthorizedKey, sizeof(g_cli.sAuthorizedKey));
+
+    DirectGate_KeyAuth_KeyCleanse(&key);
+    return nOk;
+}
+
+/* A listener of the test's own where a worker's socket is looked for, and the next request made of it */
+static int worker_listen(const char *pSocket)
+{
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", pSocket);
+
+    int nListener = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (nListener >= 0 && bind(nListener, (struct sockaddr*)&addr, sizeof(addr)) == 0 && listen(nListener, 16) == 0)
+        return nListener;
+
+    if (nListener >= 0) close(nListener);
+    return -1;
+}
+
+static int worker_asked(int nListener, char *pAsked, size_t nSize)
+{
+    struct pollfd pfd = { .fd = nListener, .events = POLLIN, .revents = 0 };
+    int nPeer = poll(&pfd, 1, 30000) == 1 ? accept(nListener, NULL, NULL) : -1;
+    if (nPeer < 0) return -1;
+
+    /* Its kind, its length, and an object: whole once that closes */
+    char sFrame[512];
+    size_t nUsed = 0;
+    ssize_t nRead;
+
+    while (nUsed < sizeof(sFrame) - 1 && (nRead = read(nPeer, sFrame + nUsed, sizeof(sFrame) - 1 - nUsed)) > 0)
+    {
+        nUsed += (size_t)nRead;
+        if (sFrame[nUsed - 1] == '}') break;
+    }
+
+    sFrame[nUsed] = '\0';
+    snprintf(pAsked, nSize, "%s", nUsed > DIRECTGATE_WORKER_FRAME_HEADER ? sFrame + DIRECTGATE_WORKER_FRAME_HEADER : "");
+    return nPeer;
+}
+
+/* A worker that is not one: a listener of the test's own, which answers for as long as it is told to. This test's host
+   has one session at a time, so a second real connection would end the first by itself. */
+typedef struct {
+    const char *pPath;
+    xbool_t bIdle;                  /* It can be asked to make room; else an operation is on it */
+    xthread_t thread;
+    int nListener;
+    xatomic_t bStop;
+    xatomic_t nAttaches;
+    xatomic_t nYields;
+    xatomic_t nConnects;            /* Connections asked of the API by the time it was told to make room */
+} stand_in_t;
+
+static void stand_in_answer(stand_in_t *pStandIn, int nPeer)
+{
+    static const char sBusy[] = "{\"status\":\"busy\"}";
+    static const char sAtWork[] = "{\"status\":\"ok\",\"device\":\"Elsewhere\",\"running\":true}";
+    static const char sIdle[] = "{\"status\":\"ok\",\"device\":\"Elsewhere\",\"idleMs\":1000}";
+    char sAsked[512];
+    size_t nUsed = 0;
+    ssize_t nRead;
+
+    while (nUsed < sizeof(sAsked) - 1 && (nRead = read(nPeer, sAsked + nUsed, sizeof(sAsked) - 1 - nUsed)) > 0)
+    {
+        nUsed += (size_t)nRead;
+        if (sAsked[nUsed - 1] == '}') break;
+    }
+
+    /* Only to see whether somebody is there */
+    if (nUsed <= DIRECTGATE_WORKER_FRAME_HEADER) return;
+    sAsked[nUsed] = '\0';
+
+    const char *pOp = sAsked + DIRECTGATE_WORKER_FRAME_HEADER;
+    const char *pReply = pStandIn->bIdle ? sIdle : sAtWork;
+    xbool_t bYield = strstr(pOp, "\"yield\"") != NULL;
+
+    if (strstr(pOp, "\"attach\"") != NULL)
+    {
+        XSYNC_ATOMIC_ADD(&pStandIn->nAttaches, 1);
+        pReply = sBusy;
+    }
+    else if (bYield)
+    {
+        XSYNC_ATOMIC_SET(&pStandIn->nConnects, XSYNC_ATOMIC_GET(&g_cli.nConnects));
+        XSYNC_ATOMIC_ADD(&pStandIn->nYields, 1);
+        if (!pStandIn->bIdle) pReply = sBusy;
+        else unlink(pStandIn->pPath);
+    }
+
+    const char header[DIRECTGATE_WORKER_FRAME_HEADER] = { DIRECTGATE_WORKER_REPLY, 0, 0, 0, (char)strlen(pReply) };
+    if (write(nPeer, header, sizeof(header)) == (ssize_t)sizeof(header) && write(nPeer, pReply, strlen(pReply)) < 0) return;
+}
+
+static void* stand_in_thread(void *pArg)
+{
+    stand_in_t *pStandIn = (stand_in_t*)pArg;
+    while (!XSYNC_ATOMIC_GET(&pStandIn->bStop))
+    {
+        struct pollfd pfd = { .fd = pStandIn->nListener, .events = POLLIN, .revents = 0 };
+        int nPeer = poll(&pfd, 1, 20) == 1 ? accept(pStandIn->nListener, NULL, NULL) : -1;
+        if (nPeer < 0) continue;
+
+        stand_in_answer(pStandIn, nPeer);
+        close(nPeer);
+    }
+
+    return NULL;
+}
+
+static int stand_in_start(stand_in_t *pStandIn, const char *pPath, xbool_t bIdle)
+{
+    memset(pStandIn, 0, sizeof(*pStandIn));
+    pStandIn->pPath = pPath;
+    pStandIn->bIdle = bIdle;
+    pStandIn->nListener = worker_listen(pPath);
+    return pStandIn->nListener >= 0 && XThread_Create(&pStandIn->thread, stand_in_thread, pStandIn, XFALSE) == XSTDOK;
+}
+
+static void stand_in_stop(stand_in_t *pStandIn)
+{
+    XSYNC_ATOMIC_SET(&pStandIn->bStop, 1);
+    XThread_Join(&pStandIn->thread);
+    close(pStandIn->nListener);
+    if (!XSYNC_ATOMIC_GET(&pStandIn->nYields)) unlink(pStandIn->pPath);
+}
+
+/* workers as given, in a config of its own */
+static void worker_config(const char *pCfg, const char *pRoot, const char *pWorkers)
+{
+    char sText[1200];
+    snprintf(sText, sizeof(sText), "{\"apiUrl\":\"https://127.0.0.1:%u\",\"apiToken\":\"%s\",\"webUrl\":\"https://example.test\","
+        "\"workers\":%s,\"log\":{\"toScreen\":true,\"toFile\":false,\"path\":\"%s/logs\"}}\n",
+        (unsigned)g_cli.nApiPort, CLI_API_TOKEN, pWorkers, pRoot);
+    write_file(pCfg, sText);
+}
+
+/* The whole flood, and then the end of the pipe */
+static int flood_read(int nFd, uint32_t nTimeoutMs)
+{
+    uint64_t nDeadline = XTime_GetMonoMs() + nTimeoutMs;
+    uint8_t sChunk[8192];
+    size_t nTotal = 0;
+
+    while (XTime_GetMonoMs() < nDeadline)
+    {
+        struct pollfd pfd = { nFd, POLLIN, 0 };
+        if (poll(&pfd, 1, 50) <= 0) continue;
+
+        ssize_t nRead = read(nFd, sChunk, sizeof(sChunk));
+        if (nRead < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+        if (nRead <= 0) return nRead == 0 && nTotal == CLI_FLOOD_BYTES;
+
+        for (ssize_t i = 0; i < nRead; i++) if (sChunk[i] != flood_byte(nTotal + (size_t)i)) return 0;
+        nTotal += (size_t)nRead;
+    }
+
+    return 0;
+}
+
+/* Every operation, on one connection: what dg prints, writes and exits with is what it is without workers */
+static int worker_operations(tty_t *pTty, const char *pCfg, const char *pRoot)
+{
+    char sSocket[700], sDir[600], sLocal[600], sText[4096];
+    xexec_result_t res;
+    struct stat st;
+
+    /* The first one makes the connection, and leaves it. That dg's pipes end with dg is what cli_run waits for. */
+    reset_outputs();
+    const char *streams[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "streams", NULL };
+    int nCode = cli_run(pTty, streams, NULL, 0, &res);
+    CHECK(nCode == 0 && strcmp(out_of(&res.output), "out-1\nout-2\x1b[31m\n") == 0,
+        "the first operation prints the command's stdout, byte for byte");
+    CHECK(strcmp(out_of(&res.errors), "err-1\n") == 0, "and its stderr, with nothing of the connection being kept");
+    CHECK(worker_connected() && XSYNC_ATOMIC_GET(&g_cli.bKeyAuthOk), "it signs in once, with the key");
+    XExec_ResultClear(&res);
+
+    snprintf(sDir, sizeof(sDir), "%s/.config/directgate/run", pRoot);
+    CHECK(worker_sockets(pRoot, sSocket, sizeof(sSocket)) == 1, "the connection is kept, behind one socket");
+    CHECK(stat(sSocket, &st) == 0 && S_ISSOCK(st.st_mode) && (st.st_mode & 0777) == 0600, "only its user may use the socket");
+    CHECK(stat(sDir, &st) == 0 && (st.st_mode & 0777) == 0700, "or look into its directory");
+
+    pid_t nWorker = worker_pid(sSocket);
+    CHECK(nWorker > 1 && getsid(nWorker) == nWorker, "the process behind it has left the session that started it");
+
+    /* The setup is secret: neither its arguments nor its environment may hold any of it */
+    char sProc[64];
+    snprintf(sProc, sizeof(sProc), "/proc/%d/cmdline", (int)nWorker);
+    FILE *pFile = fopen(sProc, "rb");
+    CHECK(pFile != NULL, "read the worker's arguments");
+    size_t nRead = fread(sText, 1, sizeof(sText) - 1, pFile);
+    fclose(pFile);
+    sText[nRead] = '\0';
+    CHECK(nRead > strlen(sText) + 1 && strcmp(sText + strlen(sText) + 1, "--worker") == 0 &&
+        nRead == strlen(sText) + 1 + strlen("--worker") + 1, "its arguments say that it keeps a connection, and nothing else");
+
+    /* Nor may another process of the same user read its memory, where the keys are; root may, whatever it says */
+    snprintf(sProc, sizeof(sProc), "/proc/%d/mem", (int)nWorker);
+    int nMem = open(sProc, O_RDONLY | O_CLOEXEC);
+    CHECK(nMem < 0 || geteuid() == 0, "its memory is its own");
+    if (nMem >= 0) close(nMem);
+
+    /* The next ones find it */
+    reset_outputs();
+    nCode = cli_run(pTty, streams, NULL, 0, &res);
+    CHECK(nCode == 0 && strcmp(out_of(&res.output), "out-1\nout-2\x1b[31m\n") == 0 && strcmp(out_of(&res.errors), "err-1\n") == 0,
+        "the second operation prints the same");
+    CHECK(worker_reused(), "with no API call, no relay connection and no sign-in");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nRemoteRtcMsgs) > 0 && XSYNC_ATOMIC_GET(&g_cli.nRemoteRelayMsgs) == 0,
+        "its traffic goes over the data channel that was kept");
+    XExec_ResultClear(&res);
+
+    reset_outputs();
+    const char *failing[] = { "exec", "-c", pCfg, "-t", "5", "-C", "/srv", CLI_DEVICE_ID, "fail", "3", NULL };
+    nCode = cli_run(pTty, failing, NULL, 0, &res);
+    CHECK(nCode == 3 && worker_reused(), "the exit code is the command's own");
+    CHECK(strcmp(g_cli.sExecCwd, "/srv") == 0 && g_cli.nExecTimeoutMs == 5000, "the directory and the timeout reach the host");
+    XExec_ResultClear(&res);
+
+    reset_outputs();
+    const char *echo[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "echo-input", NULL };
+    const char *pPiped = "piped line one\npiped line two\n";
+    nCode = cli_run(pTty, echo, pPiped, strlen(pPiped), &res);
+    CHECK(nCode == 7 && strcmp(out_of(&res.output), pPiped) == 0 && strcmp(out_of(&res.errors), "warn\n") == 0 && worker_reused(),
+        "piped input reaches the command and ends there");
+    XExec_ResultClear(&res);
+
+    reset_outputs();
+    const char *slow[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "too", "slow", NULL };
+    nCode = cli_run(pTty, slow, NULL, 0, &res);
+    CHECK(nCode == 137 && strstr(out_of(&res.errors), "timed out") != NULL && worker_reused(), "a command's timeout is told");
+    XExec_ResultClear(&res);
+
+    reset_outputs();
+    const char *refused[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "refuse", NULL };
+    nCode = cli_run(pTty, refused, NULL, 0, &res);
+    CHECK(nCode == 255 && strstr(out_of(&res.errors), "cannot start the command") != NULL &&
+        strchr(out_of(&res.errors), '\x1b') == NULL && worker_reused(), "so is a command the host refuses");
+    XExec_ResultClear(&res);
+
+    reset_outputs();
+    const char *big[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "chatty-big", NULL };
+    nCode = cli_run(pTty, big, NULL, 0, &res);
+    CHECK(nCode == 0 && res.output.nUsed == 13U * 16384U && strcmp(out_of(&res.errors), "0123456789") == 0 && worker_reused(),
+        "a long output arrives whole");
+    XExec_ResultClear(&res);
+
+    /* Files, both ways */
+    reset_outputs();
+    const char *list[] = { "ls", "-c", pCfg, CLI_DEVICE_ID ":/srv", NULL };
+    nCode = cli_run(pTty, list, NULL, 0, &res);
+    CHECK(nCode == 0 && strstr(out_of(&res.output), " hello.txt\n") != NULL && worker_reused(), "ls lists the directory");
+    XExec_ResultClear(&res);
+
+    reset_outputs();
+    const char *listBad[] = { "ls", "-c", pCfg, CLI_DEVICE_ID ":/nope", NULL };
+    nCode = cli_run(pTty, listBad, NULL, 0, &res);
+    CHECK(nCode == 1 && strstr(out_of(&res.errors), "failed to read directory") != NULL && worker_reused(),
+        "a listing the host refuses fails with its reason");
+    XExec_ResultClear(&res);
+
+    snprintf(sLocal, sizeof(sLocal), "%s/hello.txt", pRoot);
+    unlink(sLocal);
+    reset_outputs();
+    const char *get[] = { "cp", "-c", pCfg, CLI_DEVICE_ID ":/srv/hello.txt", ".", NULL };
+    nCode = cli_run(pTty, get, NULL, 0, &res);
+    CHECK(nCode == 0 && read_text(sLocal, sText, sizeof(sText)) && strcmp(sText, CLI_REMOTE_FILE_TEXT) == 0 && worker_reused(),
+        "cp writes the download into the directory dg runs in");
+    XExec_ResultClear(&res);
+
+    size_t nBig = 300U * 1024U + 123U;
+    char *pBig = (char*)malloc(nBig);
+    CHECK(pBig != NULL, "an upload source");
+    for (size_t i = 0; i < nBig; i++) pBig[i] = (char)('a' + (i * 7) % 26);
+    reset_outputs();
+    const char *put[] = { "cp", "-c", pCfg, "-", CLI_DEVICE_ID ":/srv/big.bin", NULL };
+    nCode = cli_run(pTty, put, pBig, nBig, &res);
+    int bSame = g_cli.upload.nUsed == nBig && memcmp(g_cli.upload.pData, pBig, nBig) == 0;
+    free(pBig);
+    CHECK(nCode == 0 && bSame && XSYNC_ATOMIC_GET(&g_cli.bUploadDone) && worker_reused(), "cp uploads, byte for byte");
+    XExec_ResultClear(&res);
+
+    reset_outputs();
+    const char *putExists[] = { "cp", "-c", pCfg, "hello.txt", CLI_DEVICE_ID ":/srv/exists.txt", NULL };
+    nCode = cli_run(pTty, putExists, NULL, 0, &res);
+    CHECK(nCode == 1 && strstr(out_of(&res.errors), "give -f") != NULL && worker_reused(), "an existing file is not replaced");
+    XExec_ResultClear(&res);
+
+    reset_outputs();
+    const char *rmFile[] = { "rm", "-c", pCfg, CLI_DEVICE_ID ":/srv/old", NULL };
+    CHECK(cli_run(pTty, rmFile, NULL, 0, &res) == 0 && strcmp(g_cli.sManagerLast, "delete /srv/old") == 0 && worker_reused(),
+        "rm deletes");
+    XExec_ResultClear(&res);
+
+    /* Many steps on one connection, and it is free again after the last of them */
+    char sTree[600];
+    snprintf(sTree, sizeof(sTree), "%s/kept-tree", pRoot);
+    snprintf(sLocal, sizeof(sLocal), "%s/kept-tree/only.txt", pRoot);
+    CHECK(mkdir(sTree, 0755) == 0, "make a local directory");
+    write_file(sLocal, pPiped);
+    reset_outputs();
+    const char *putTree[] = { "cp", "-c", pCfg, "-r", "kept-tree", CLI_DEVICE_ID ":/srv/up", NULL };
+    nCode = cli_run(pTty, putTree, NULL, 0, &res);
+    CHECK(nCode == 0 && strcmp(g_cli.sManagerLast, "save /srv/up/only.txt") == 0 && g_cli.upload.nUsed == strlen(pPiped) &&
+        worker_reused(), "cp -r uploads a directory");
+    XExec_ResultClear(&res);
+    unlink(sLocal);
+    rmdir(sTree);
+
+    snprintf(sLocal, sizeof(sLocal), "%s/kept-moved.txt", pRoot);
+    reset_outputs();
+    const char *mvDown[] = { "mv", "-c", pCfg, CLI_DEVICE_ID ":/srv/hello.txt", "kept-moved.txt", NULL };
+    nCode = cli_run(pTty, mvDown, NULL, 0, &res);
+    CHECK(nCode == 0 && read_text(sLocal, sText, sizeof(sText)) && strcmp(sText, CLI_REMOTE_FILE_TEXT) == 0 &&
+        strcmp(g_cli.sManagerLast, "delete /srv/hello.txt") == 0 && worker_reused(), "mv downloads, and then removes the source");
+    XExec_ResultClear(&res);
+
+    /* More than fits on the way, both ways. Read late, the output waits in the kept connection's process, which stops
+       taking more; the input waits in dg. Nothing of either is lost. */
+    xexec_t exec;
+    reset_outputs();
+    const char *flood[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "flood", NULL };
+    XSYNC_ATOMIC_SET(&g_cli.nExecStarts, 0);
+    CHECK(cli_spawn(pTty, flood, &exec) && wait_atomic(&g_cli.nExecStarts, 20000), "start a command that prints a lot");
+    usleep(1000000);
+    CHECK(flood_read(exec.nStdOut, 60000), "its output is whole, however late it is read");
+    CHECK(XExec_Wait(&exec, 20000) == XSTDOK && exec.nExitCode == 5 && worker_reused(), "and its exit code comes after it");
+    XExec_Close(&exec);
+
+    char *pFlood = (char*)malloc(CLI_FLOOD_BYTES);
+    CHECK(pFlood != NULL, "make a lot of input");
+    for (size_t i = 0; i < CLI_FLOOD_BYTES; i++) pFlood[i] = (char)flood_byte(i);
+    reset_outputs();
+    const char *feed[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "check-input", NULL };
+    nCode = cli_run(pTty, feed, pFlood, CLI_FLOOD_BYTES, &res);
+    free(pFlood);
+    CHECK(nCode == 6 && worker_reused(), "a lot of input arrives whole");
+    XExec_ResultClear(&res);
+
+    /* Ctrl-C goes to the command, and its exit leaves the connection as it was */
+    reset_outputs();
+    const char *waiting[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "wait-for-signal", NULL };
+    CHECK(cli_spawn(pTty, waiting, &exec), "start a command that waits for a signal");
+    CHECK(wait_stdout(&exec, "ready\n", 20000), "what it prints is seen while it runs");
+    CHECK(XExec_Kill(&exec, SIGINT) == XSTDOK && wait_atomic(&g_cli.bExecSignalled, 10000), "Ctrl-C reaches the command");
+    CHECK(XExec_Wait(&exec, 10000) == XSTDOK && exec.nExitCode == 130 && worker_reused(), "and dg exits with its code");
+    XExec_Close(&exec);
+
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_reused(), "the connection goes on after an interrupt");
+    XExec_ResultClear(&res);
+    CHECK(worker_pid(sSocket) == nWorker, "all of it through the one process");
+
+    /* A command left running ends with the dg that asked for it: so the connection does, and the next has a new one */
+    reset_outputs();
+    const char *stubborn[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "stubborn", NULL };
+    CHECK(cli_spawn(pTty, stubborn, &exec) && wait_stdout(&exec, "ready\n", 20000), "start a command that ignores signals");
+    CHECK(XExec_Kill(&exec, SIGINT) == XSTDOK && wait_atomic(&g_cli.bExecSignalled, 10000), "the first interrupt is forwarded");
+    CHECK(XExec_Wait(&exec, 500) == XSTDNON && XExec_Kill(&exec, SIGINT) == XSTDOK, "interrupt it again");
+    CHECK(XExec_Wait(&exec, 10000) == XSTDOK && exec.nExitCode == 255, "the second interrupt ends dg");
+    XExec_Close(&exec);
+    CHECK(worker_wait_gone(pRoot, 20000), "and the connection its command may still be running on");
+
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_connected(), "the next operation signs in again");
+    XExec_ResultClear(&res);
+    CHECK(worker_sockets(pRoot, sSocket, sizeof(sSocket)) == 1 && worker_pid(sSocket) != nWorker, "and keeps that connection");
+    return 0;
+}
+
+/* How many are kept, and which goes when there is no place for one more. Nothing is, to begin with; pSocket is where the
+   first connection to the device would be. */
+static int worker_places(tty_t *pTty, const char *pCfg, const char *pSocket, const char *pRoot)
+{
+    const char *failing[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "fail", "3", NULL };
+    const char *dropAll[] = { "disconnect", "-c", pCfg, NULL };
+    char sSecond[700], sElsewhere[700];
+    xexec_result_t res;
+    stand_in_t other;
+
+    CHECK(strlen(pSocket) > 7 && strcmp(pSocket + strlen(pSocket) - 7, "-0.sock") == 0, "it is in the first slot");
+    snprintf(sSecond, sizeof(sSecond), "%s", pSocket);
+    sSecond[strlen(sSecond) - 6] = '1';
+    snprintf(sElsewhere, sizeof(sElsewhere), "%s", pSocket);
+    char *pDigit = strrchr(sElsewhere, '/') + 8;
+    *pDigit = *pDigit == '0' ? '1' : '0';
+
+    /* The connection to the device is taken: the operation makes another, and the next finds that one */
+    CHECK(stand_in_start(&other, pSocket, XFALSE), "an operation is on the kept connection");
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.nExecStarts, 0);
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_connected() && XSYNC_ATOMIC_GET(&g_cli.nExecStarts) == 1,
+        "another does not wait for it, and runs once");
+    XExec_ResultClear(&res);
+    CHECK(XSYNC_ATOMIC_GET(&other.nAttaches) > 0 && access(sSecond, F_OK) == 0 && worker_sockets(pRoot, NULL, 0) == 2,
+        "its connection is kept beside the first");
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_reused(), "and is the next one's, with the first still taken");
+    XExec_ResultClear(&res);
+
+    CHECK(cli_run(pTty, dropAll, NULL, 0, &res) == 0 && strstr(out_of(&res.output), "Disconnected from " CLI_DEVICE_NAME ".") &&
+        strstr(out_of(&res.output), "An operation is running on Elsewhere") != NULL, "disconnect ends them all");
+    XExec_ResultClear(&res);
+    uint64_t nDeadlineMs = XTime_GetMonoMs() + 20000U;
+    while (access(sSecond, F_OK) == 0 && XTime_GetMonoMs() < nDeadlineMs) usleep(20000);
+    CHECK(access(sSecond, F_OK) != 0, "the real one goes");
+
+    /* One may be kept, and it is at work */
+    worker_config(pCfg, pRoot, "{\"count\":1,\"idleSec\":120,\"maxSec\":600}");
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_connected(), "with none idle an operation connects on its own");
+    XExec_ResultClear(&res);
+    CHECK(!XSYNC_ATOMIC_GET(&other.nYields) && access(pSocket, F_OK) == 0 && worker_sockets(pRoot, NULL, 0) == 1,
+        "and leaves nothing, nor is the one at work asked to go");
+    stand_in_stop(&other);
+
+    /* One may be kept, and it is another device's, with nothing to do */
+    CHECK(stand_in_start(&other, sElsewhere, XTRUE), "a connection elsewhere is idle");
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_connected(), "an operation connects");
+    XExec_ResultClear(&res);
+    CHECK(XSYNC_ATOMIC_GET(&other.nYields) == 1 && !XSYNC_ATOMIC_GET(&other.nAttaches), "the idle one makes room");
+    CHECK(XSYNC_ATOMIC_GET(&other.nConnects) == 0, "before the account is asked for another session");
+    CHECK(worker_sockets(pRoot, NULL, 0) == 1 && access(pSocket, F_OK) == 0, "the new connection has its place");
+    stand_in_stop(&other);
+
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_reused(), "and is kept");
+    XExec_ResultClear(&res);
+
+    /* As does a real one */
+    pid_t nWorker = worker_pid(pSocket);
+    const char *named[] = { "exec", "-c", pCfg, CLI_DEVICE_NAME, "fail", "3", NULL };
+    reset_outputs();
+    CHECK(nWorker > 1 && cli_run(pTty, named, NULL, 0, &res) == 3 && worker_connected(), "the device is named another way");
+    XExec_ResultClear(&res);
+    CHECK(access(pSocket, F_OK) != 0 && worker_sockets(pRoot, NULL, 0) == 1, "one connection took the place of the other");
+
+    /* There is no socket to be had: the operation is no worse off than without workers */
+    CHECK(cli_run(pTty, dropAll, NULL, 0, &res) == 0 && worker_wait_gone(pRoot, 20000), "end it");
+    XExec_ResultClear(&res);
+    CHECK(mkdir(pSocket, 0700) == 0, "something else has the socket's name");
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_connected(),
+        "the operation connects on its own, with the one session that was asked for");
+    CHECK(strstr(out_of(&res.errors), "The connection is not kept open: cannot listen in") != NULL, "and dg says why");
+    XExec_ResultClear(&res);
+    CHECK(rmdir(pSocket) == 0 && !worker_sockets(pRoot, NULL, 0), "with nothing kept");
+    return 0;
+}
+
+/* Where a kept connection is not used, or is given up */
+static int worker_limits(tty_t *pTty, const char *pCfg, const char *pOffCfg, const char *pRoot)
+{
+    const char *failing[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "fail", "3", NULL };
+    const char *waiting[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "wait-for-signal", NULL };
+    char sSocket[700];
+    xexec_result_t res;
+    xexec_t exec;
+
+    /* Off in the config: one is open, and it is neither used nor is another left */
+    reset_outputs();
+    const char *plain[] = { "exec", "-c", pOffCfg, CLI_DEVICE_ID, "fail", "3", NULL };
+    CHECK(cli_run(pTty, plain, NULL, 0, &res) == 3 && worker_connected(), "without workers an operation connects on its own");
+    XExec_ResultClear(&res);
+
+    /* The test's host has one session at a time: that one took the place of the kept connection's. Cut off under nobody's
+       operation, it is simply not there for the next. */
+    CHECK(worker_wait_gone(pRoot, 20000), "a kept connection that is lost goes with its socket");
+
+    /* The environment goes over the config, both ways */
+    const char *pOn[] = { "DIRECTGATE_WORKERS=1", NULL };
+    const char *pOff[] = { "DIRECTGATE_WORKERS=0", NULL };
+    reset_outputs();
+    CHECK(cli_run_env(pTty, failing, NULL, 0, pOff, &res) == 3 && worker_connected() && !worker_sockets(pRoot, NULL, 0),
+        "DIRECTGATE_WORKERS=0 leaves none, whatever the config says");
+    XExec_ResultClear(&res);
+
+    reset_outputs();
+    CHECK(cli_run_env(pTty, plain, NULL, 0, pOn, &res) == 3 && worker_connected() && worker_sockets(pRoot, NULL, 0) == 1,
+        "DIRECTGATE_WORKERS=1 leaves one, whatever the config says");
+    XExec_ResultClear(&res);
+
+    /* The same account, device and key: what one config opened another may use */
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_reused(), "and the next operation uses it");
+    XExec_ResultClear(&res);
+
+    /* The device typed another way is looked up again: what it was called is all dg has to go by without asking the API */
+    reset_outputs();
+    const char *named[] = { "exec", "-c", pCfg, CLI_DEVICE_NAME, "fail", "3", NULL };
+    CHECK(cli_run(pTty, named, NULL, 0, &res) == 3 && worker_connected(), "a device named another way has one of its own");
+    XExec_ResultClear(&res);
+
+    /* dg disconnect takes any of its names */
+    const char *drop[] = { "disconnect", "-c", pCfg, CLI_DEVICE_NAME, NULL };
+    const char *dropPart[] = { "disconnect", "-c", pCfg, "test", NULL };
+    const char *dropAll[] = { "disconnect", "-c", pCfg, NULL };
+    const char *dropOther[] = { "disconnect", "-c", pCfg, "no-such-box", NULL };
+    CHECK(cli_run(pTty, dropOther, NULL, 0, &res) == 0 &&
+        strstr(out_of(&res.output), "No connection is kept open to no-such-box.") != NULL, "disconnect says which one has none");
+    XExec_ResultClear(&res);
+    CHECK(cli_run(pTty, dropPart, NULL, 0, &res) == 0 &&
+        strcmp(out_of(&res.output), "  No connection is kept open to test.\n  Kept open: " CLI_DEVICE_NAME
+            ". 'dg disconnect' alone ends them all.\n") == 0,
+        "nor does part of a name end one: dg says what there is");
+    XExec_ResultClear(&res);
+    CHECK(worker_sockets(pRoot, NULL, 0) >= 1, "and leaves them all");
+    CHECK(cli_run(pTty, drop, NULL, 0, &res) == 0 &&
+        strstr(out_of(&res.output), "Disconnected from " CLI_DEVICE_NAME ".") != NULL, "disconnect ends a device's connection");
+    XExec_ResultClear(&res);
+    CHECK(worker_wait_gone(pRoot, 20000), "and its socket goes");
+    CHECK(cli_run(pTty, dropAll, NULL, 0, &res) == 0 && strstr(out_of(&res.output), "No connection is kept open.") != NULL,
+        "with none left, disconnect says so");
+    XExec_ResultClear(&res);
+
+    /* Disconnected while an operation runs on it: the operation ends as it would have, and then the connection */
+    reset_outputs();
+    CHECK(cli_spawn(pTty, waiting, &exec) && wait_stdout(&exec, "ready\n", 20000), "start a command on a kept connection");
+    CHECK(cli_run(pTty, dropAll, NULL, 0, &res) == 0 && strstr(out_of(&res.output), "An operation is running on ") != NULL,
+        "disconnect leaves a running operation to end");
+    XExec_ResultClear(&res);
+    CHECK(XExec_Kill(&exec, SIGINT) == XSTDOK && XExec_Wait(&exec, 10000) == XSTDOK && exec.nExitCode == 130,
+        "the operation ends with its own code");
+    XExec_Close(&exec);
+    CHECK(worker_wait_gone(pRoot, 20000), "and the connection after it");
+
+    /* dg logout ends them all; with an API token there is no session to forget, and the connections still go */
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_sockets(pRoot, sSocket, sizeof(sSocket)) == 1, "keep one");
+    XExec_ResultClear(&res);
+    const char *logout[] = { "logout", "-c", pCfg, NULL };
+    CHECK(cli_run(pTty, logout, NULL, 0, &res) == 0 && worker_wait_gone(pRoot, 20000), "signing out ends the kept connections");
+    XExec_ResultClear(&res);
+    if (worker_places(pTty, pCfg, sSocket, pRoot) != 0) return 1;
+
+    /* Idle, and the longest life */
+    worker_config(pCfg, pRoot, "{\"count\":2,\"idleSec\":1,\"maxSec\":600}");
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_sockets(pRoot, sSocket, sizeof(sSocket)) <= 1, "keep one briefly");
+    XExec_ResultClear(&res);
+    CHECK(worker_wait_gone(pRoot, 20000), "idle for longer than it may be, a connection ends by itself");
+
+    worker_config(pCfg, pRoot, "{\"count\":2,\"idleSec\":600,\"maxSec\":1}");
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3, "keep one that may live for a second");
+    XExec_ResultClear(&res);
+    CHECK(worker_wait_gone(pRoot, 20000), "past its longest life it ends, however much it is used");
+
+    worker_config(pCfg, pRoot, "{\"count\":2,\"idleSec\":120,\"maxSec\":600}");
+    return 0;
+}
+
+/* An operation the device refuses leaves nothing behind there, and the connection goes on. One that fails with its
+   command running, or its file half way, may leave something: the connection ends, so that nothing of it is taken for
+   the next operation's. */
+static int worker_failures(tty_t *pTty, const char *pCfg, const char *pRoot)
+{
+    const char *failing[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "fail", "3", NULL };
+    const char *deny[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "deny", NULL };
+    const char *refuse[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "refuse", NULL };
+    const char *missing[] = { "cp", "-c", pCfg, CLI_DEVICE_ID ":/srv/missing.txt", "kept-missing", NULL };
+    const char *complain[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "complain", NULL };
+    const char *broken[] = { "cp", "-c", pCfg, CLI_DEVICE_ID ":/srv/broken.bin", "kept-broken", NULL };
+    const char *errored[] = { "cp", "-c", pCfg, CLI_DEVICE_ID ":/srv/errored.bin", "kept-errored", NULL };
+
+    const struct { const char *const *pArgs; int nCode; const char *pSays; const char *pLocal; xbool_t bKept; } cases[] = {
+        { deny, 255, "no commands here", NULL, XTRUE },
+        { refuse, 255, "cannot start the command", NULL, XTRUE },
+        { missing, 1, "file not found or not a regular file", "kept-missing", XTRUE },
+        { complain, 255, "not understood", NULL, XFALSE },
+        { broken, 1, "failed to read the file", "kept-broken", XFALSE },
+        { errored, 1, "not understood", "kept-errored", XFALSE }
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        xexec_result_t res;
+        CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_sockets(pRoot, NULL, 0) == 1, "keep a connection");
+        XExec_ResultClear(&res);
+
+        reset_outputs();
+        int nCode = cli_run(pTty, cases[i].pArgs, NULL, 0, &res);
+        CHECK(nCode == cases[i].nCode && strstr(out_of(&res.errors), cases[i].pSays) != NULL && worker_reused(),
+            "an operation that fails says why, as it does without workers");
+        XExec_ResultClear(&res);
+
+        char sLocal[600];
+        snprintf(sLocal, sizeof(sLocal), "%s/%s", pRoot, cases[i].pLocal != NULL ? cases[i].pLocal : "kept-nothing");
+        CHECK(access(sLocal, F_OK) != 0, "and leaves no file");
+        if (!cases[i].bKept) CHECK(worker_wait_gone(pRoot, 20000), "what may still be under way ends with the connection");
+
+        reset_outputs();
+        CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && (cases[i].bKept ? worker_reused() : worker_connected()),
+            "the next operation uses the connection only when nothing was left on it");
+        XExec_ResultClear(&res);
+    }
+
+    return 0;
+}
+
+/* The connection goes, or only seems to be there */
+static int worker_losses(tty_t *pTty, const char *pCfg, const char *pRoot)
+{
+    const char *failing[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "fail", "3", NULL };
+    const char *waiting[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "wait-for-signal", NULL };
+    char sSocket[700];
+    xexec_result_t res;
+    xexec_t exec;
+
+    /* The data channel goes under a command: it fails, as on a connection of its own, and is not run again */
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3, "keep a connection");
+    XExec_ResultClear(&res);
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.nExecStarts, 0);
+    const char *dropped[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "drop-channel", NULL };
+    int nCode = cli_run(pTty, dropped, NULL, 0, &res);
+    CHECK(nCode == 255 && strstr(out_of(&res.errors), "the peer-to-peer connection was lost") != NULL,
+        "a command whose connection is lost fails, and says why");
+    CHECK(strcmp(out_of(&res.output), "before\n") == 0, "after what it had printed");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nExecStarts) == 1 && worker_reused(), "and is never run a second time");
+    XExec_ResultClear(&res);
+    CHECK(worker_wait_gone(pRoot, 20000), "the connection is not offered again");
+
+    reset_outputs();
+    const char *vanish[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "vanish", NULL };
+    nCode = cli_run(pTty, vanish, NULL, 0, &res);
+    CHECK(nCode == 255 && strstr(out_of(&res.errors), "closed before the command finished") != NULL && worker_connected(),
+        "a session the host ends under a command is a failure");
+    XExec_ResultClear(&res);
+    CHECK(worker_wait_gone(pRoot, 20000), "and so ends the connection");
+
+    /* The process that keeps it is killed under a command */
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.nExecStarts, 0);
+    CHECK(cli_spawn(pTty, waiting, &exec) && wait_stdout(&exec, "ready\n", 20000), "start a command on a kept connection");
+    CHECK(worker_sockets(pRoot, sSocket, sizeof(sSocket)) == 1, "find its socket");
+    pid_t nWorker = worker_pid(sSocket);
+    CHECK(nWorker > 1 && kill(nWorker, SIGKILL) == 0, "kill the process that keeps it");
+    CHECK(XExec_Wait(&exec, 10000) == XSTDOK && exec.nExitCode == 255, "the command fails");
+    XExec_Close(&exec);
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nExecStarts) == 1, "and is not run again");
+
+    /* Its socket is left, with nobody behind it: not a connection, and not in the way of one */
+    CHECK(worker_sockets(pRoot, NULL, 0) == 1 && worker_pid(sSocket) == 0, "the dead one leaves its socket");
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_connected() && worker_sockets(pRoot, NULL, 0) == 1 &&
+        worker_pid(sSocket) > 1, "the next operation makes a connection, behind the same name");
+    XExec_ResultClear(&res);
+
+    /* Unheard from for a while, the device is asked first: there, and the connection serves; gone, and another is made */
+    xusleep((DIRECTGATE_WORKER_FRESH_MS + 500U) * 1000U);
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.nHostPings, 0);
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_reused(), "a connection that rested is used again");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nHostPings) == 1, "once the device has answered that it is there");
+    XExec_ResultClear(&res);
+
+    xusleep((DIRECTGATE_WORKER_FRESH_MS + 500U) * 1000U);
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.bHostMute, 1);
+    XSYNC_ATOMIC_SET(&g_cli.nExecStarts, 0);
+    nCode = cli_run(pTty, failing, NULL, 0, &res);
+    XSYNC_ATOMIC_SET(&g_cli.bHostMute, 0);
+    CHECK(nCode == 3 && worker_connected() && XSYNC_ATOMIC_GET(&g_cli.nExecStarts) == 1,
+        "a device that no longer answers there is connected to anew, before anything is asked of it");
+    XExec_ResultClear(&res);
+
+    /* Taken: the second operation does not wait for the first, and makes a connection that is kept as well */
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.nExecStarts, 0);
+    CHECK(cli_spawn(pTty, waiting, &exec) && wait_stdout(&exec, "ready\n", 20000), "start a command on the kept connection");
+    CHECK(worker_reused() && worker_sockets(pRoot, sSocket, sizeof(sSocket)) == 1, "which it is");
+    nWorker = worker_pid(sSocket);
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_connected(), "another operation meanwhile makes another");
+    XExec_ResultClear(&res);
+
+    /* Which, with this test's one-session host, cut the first one off */
+    CHECK(XExec_Wait(&exec, 20000) == XSTDOK && exec.nExitCode == 255, "a command that is cut off fails");
+    XExec_Close(&exec);
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nExecStarts) == 2, "and neither ran twice");
+
+    uint64_t nDeadlineMs = XTime_GetMonoMs() + 20000U;
+    while (access(sSocket, F_OK) == 0 && XTime_GetMonoMs() < nDeadlineMs) usleep(20000);
+    CHECK(access(sSocket, F_OK) != 0, "its connection is gone");
+    CHECK(worker_sockets(pRoot, sSocket, sizeof(sSocket)) == 1, "the other is not");
+    CHECK(worker_pid(sSocket) > 1 && worker_pid(sSocket) != nWorker, "with a process of its own");
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_reused(), "and serves the next operation");
+    XExec_ResultClear(&res);
+
+    const char *dropAll[] = { "disconnect", "-c", pCfg, NULL };
+    CHECK(cli_run(pTty, dropAll, NULL, 0, &res) == 0 && worker_wait_gone(pRoot, 20000), "end it");
+    XExec_ResultClear(&res);
+
+    /* The relay alone carries it when WebRTC cannot be had */
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.eRtcMode, HOST_RTC_REFUSE);
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_connected(), "keep a connection without a data channel");
+    XExec_ResultClear(&res);
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_reused() && XSYNC_ATOMIC_GET(&g_cli.nRemoteRelayMsgs) > 0 &&
+        XSYNC_ATOMIC_GET(&g_cli.nRemoteRtcMsgs) == 0, "the next operation goes over the relay it was kept on");
+    XExec_ResultClear(&res);
+
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.nExecStarts, 0);
+    const char *flood[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "flood", NULL };
+    CHECK(cli_spawn(pTty, flood, &exec) && wait_atomic(&g_cli.nExecStarts, 20000), "start a command that prints a lot");
+    usleep(1000000);
+    CHECK(flood_read(exec.nStdOut, 60000) && XExec_Wait(&exec, 20000) == XSTDOK && exec.nExitCode == 5 && worker_reused(),
+        "over the relay too its output is whole, however late it is read");
+    XExec_Close(&exec);
+
+    /* The relay connection itself is lost, with nothing running */
+    XSYNC_ATOMIC_SET(&g_cli.bDropRelay, 1);
+    CHECK(worker_wait_gone(pRoot, 20000), "without its relay connection there is nothing to keep");
+    return 0;
+}
+
+/*
+ * dg -A, with something kept at pSocket: a listener of the test's own, as this relay has one session at a time and would
+ * end a real one by itself. Let in, the key has what was kept for that device closed; not let in, nothing is.
+ */
+static int worker_authorize(tty_t *pTty, const char *pCfg, const char *pSocket)
+{
+    int nListener = worker_listen(pSocket);
+    CHECK(nListener >= 0, "listen where a kept connection was");
+
+    const char *refused[] = { "-c", pCfg, "-A", "-d", CLI_DEVICE_ID, "-S", "exec", NULL };
+    const char *add[] = { "-c", pCfg, "-A", "-d", CLI_DEVICE_ID, NULL };
+
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.bOldAgent, 1);
+    CHECK(tty_start(pTty, refused, XFALSE) && tty_answer(pTty, "Password for", CLI_SECRET), "authorize on an old agent");
+    CHECK(tty_finish(pTty, 20000) > 0 && accept(nListener, NULL, NULL) < 0, "a key that was not let in ends nothing");
+
+    char sAsked[512] = "";
+    reset_outputs();
+    CHECK(tty_start(pTty, add, XFALSE) && tty_answer(pTty, "Password for", CLI_SECRET), "authorize the key");
+    int nPeer = worker_asked(nListener, sAsked, sizeof(sAsked));
+    CHECK(nPeer >= 0, "one that was has what is kept looked for");
+
+    close(nPeer);
+    close(nListener);
+    unlink(pSocket);
+
+    CHECK(strstr(sAsked, "\"close\"") != NULL && strstr(sAsked, "\"" CLI_DEVICE_ID "\"") != NULL,
+        "and told to close, for that device");
+    CHECK(tty_finish(pTty, 20000) == 0, "whatever comes of that, the key is authorized");
+    return 0;
+}
+
+/* How the connection is opened: the password, a key the device does not know, an agent without sessions, Ctrl-C */
+static int worker_sign_in(tty_t *pTty, const char *pCfg, const char *pOffCfg, const char *pRoot)
+{
+    char sSocket[300] = "";
+    const char *plain[] = { "exec", "-c", pOffCfg, CLI_DEVICE_ID, "fail", "3", NULL };
+    const char *failing[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "fail", "3", NULL };
+    char sKey[300];
+    snprintf(sKey, sizeof(sKey), "%s/.config/directgate/auth/key.json", pRoot);
+    const char *keyOnly[] = { "exec", "-c", pCfg, "-k", sKey, CLI_DEVICE_ID, "fail", "3", NULL };
+    xexec_result_t res;
+    xexec_t exec;
+
+    /* The same dg, with another key of its own */
+    char sOther[300], sOtherCfg[300], sText[1200];
+    snprintf(sOther, sizeof(sOther), "%s/kept-other-key.json", pRoot);
+    snprintf(sOtherCfg, sizeof(sOtherCfg), "%s/dg-workers-other.json", pRoot);
+    snprintf(sText, sizeof(sText), "{\"apiUrl\":\"https://127.0.0.1:%u\",\"apiToken\":\"%s\",\"webUrl\":\"https://example.test\","
+        "\"keyPath\":\"%s\",\"workers\":{\"enabled\":true},\"log\":{\"toScreen\":true,\"toFile\":false,\"path\":\"%s/logs\"}}\n",
+        (unsigned)g_cli.nApiPort, CLI_API_TOKEN, sOther, pRoot);
+    write_file(sOtherCfg, sText);
+
+    directgate_client_key_t other;
+    CHECK(DirectGate_KeyAuth_KeyGenerate(&other) && DirectGate_KeyAuth_KeySave(&other, sOther), "make another client key");
+    DirectGate_KeyAuth_KeyCleanse(&other);
+
+    /* An agent that offers no remote sessions has nothing to keep: the operation runs as it always did */
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.bNoRemote, 1);
+    int nCode = cli_run(pTty, failing, NULL, 0, &res);
+    XSYNC_ATOMIC_SET(&g_cli.bNoRemote, 0);
+    CHECK(nCode == 3 && !worker_sockets(pRoot, NULL, 0), "an agent without remote sessions still runs the operation");
+    CHECK(strstr(out_of(&res.errors), "is not kept open") != NULL, "and dg says why nothing is kept");
+    XExec_ResultClear(&res);
+
+    /* Ctrl-C while the connection is being made: nothing runs, and nothing is left */
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.eRtcMode, HOST_RTC_IGNORE);
+    XSYNC_ATOMIC_SET(&g_cli.nExecStarts, 0);
+    CHECK(cli_spawn(pTty, failing, &exec) && wait_atomic(&g_cli.nRemoteModes, 20000), "start an operation that has to connect");
+    CHECK(XExec_Kill(&exec, SIGINT) == XSTDOK && XExec_Wait(&exec, 10000) == XSTDOK && exec.nExitCode != 0,
+        "Ctrl-C ends it before the connection is ready");
+    XExec_Close(&exec);
+    CHECK(worker_wait_gone(pRoot, 20000) && XSYNC_ATOMIC_GET(&g_cli.nExecStarts) == 0, "nothing ran, and nothing is kept");
+
+    /* A key the device does not know, and nobody to ask for a password */
+    reset_outputs();
+    g_cli.sAuthorizedKey[0] = '\0';
+    nCode = cli_run(pTty, failing, NULL, 0, &res);
+    CHECK(nCode == 255 && strstr(out_of(&res.errors), "no terminal to ask for its password") != NULL &&
+        !worker_sockets(pRoot, NULL, 0), "an unknown key with no terminal fails as it does without workers");
+    XExec_ResultClear(&res);
+
+    /* A sign-in that fails ends the way it does without workers: the same words, the same exit code */
+    const struct { host_fault_t eFault; const char *pSecret; const char *pWords; } refusals[] = {
+        { FAULT_AUTH_ERROR, CLI_SECRET, "Authentication error: relay busy" },
+        { FAULT_NONE, "not the password", "Authentication failed: invalid proof" },
+        { FAULT_WRONG_M2, CLI_SECRET, "server proof" }
+    };
+
+    for (size_t i = 0; i < sizeof(refusals) / sizeof(refusals[0]); i++)
+    {
+        int aCodes[2] = { 0, 0 };
+        for (int k = 0; k < 2; k++)
+        {
+            reset_outputs();
+            XSYNC_ATOMIC_SET(&g_cli.eFault, refusals[i].eFault);
+            CHECK(tty_start(pTty, k ? failing : plain, XFALSE), "start an operation whose sign-in fails");
+            CHECK(tty_answer(pTty, "Password for " CLI_DEVICE_NAME, refusals[i].pSecret), "give it a password");
+            aCodes[k] = tty_finish(pTty, 30000);
+            CHECK(strstr(pTty->sScreen, refusals[i].pWords) != NULL && strstr(pTty->sScreen, "\x1b[31m") == NULL,
+                "the sign-in fails for the reason given");
+        }
+
+        CHECK(aCodes[0] == aCodes[1] && aCodes[1] > 0, "with workers it exits as it does without");
+        CHECK(!worker_sockets(pRoot, NULL, 0), "and nothing is kept");
+    }
+
+    /* At a terminal the password is asked for, once: the connection it opened serves the next ones, typed or not */
+    reset_outputs();
+    CHECK(tty_start(pTty, failing, XFALSE), "start an operation at a terminal");
+    CHECK(tty_answer(pTty, "Password for " CLI_DEVICE_NAME, CLI_SECRET), "the password is asked for");
+    CHECK(tty_finish(pTty, 30000) == 3 && XSYNC_ATOMIC_GET(&g_cli.bAuthOk), "the operation runs, signed in with it");
+    CHECK(worker_sockets(pRoot, sSocket, sizeof(sSocket)) == 1, "and the connection is kept");
+
+    reset_outputs();
+    CHECK(tty_start(pTty, failing, XFALSE), "start another at the terminal");
+    CHECK(tty_finish(pTty, 20000) == 3 && strstr(pTty->sScreen, "Password") == NULL && worker_reused(), "it asks for nothing");
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_reused(), "nor does one without a terminal");
+    XExec_ResultClear(&res);
+
+    /* A connection the password opened is not for -k, which is for the key alone, nor for an operation with another key:
+       that one is asked for by itself. Each attempt takes this test's one session, so the next needs one to be kept. */
+    const char *others[][9] = { { "exec", "-c", pCfg, "-k", sKey, CLI_DEVICE_ID, "fail", "3", NULL },
+                                { "exec", "-c", sOtherCfg, CLI_DEVICE_ID, "fail", "3", NULL } };
+
+    for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++)
+    {
+        reset_outputs();
+        CHECK(!i || (tty_start(pTty, failing, XFALSE) && tty_answer(pTty, "Password for " CLI_DEVICE_NAME, CLI_SECRET) &&
+            tty_finish(pTty, 30000) == 3), "keep one with the password again");
+        CHECK(worker_sockets(pRoot, NULL, 0) == 1, "it is there to be found");
+
+        reset_outputs();
+        XSYNC_ATOMIC_SET(&g_cli.nExecStarts, 0);
+        nCode = cli_run(pTty, others[i], NULL, 0, &res);
+        CHECK(nCode == 255 && XSYNC_ATOMIC_GET(&g_cli.bKeyRefused) && !XSYNC_ATOMIC_GET(&g_cli.nExecStarts),
+            "the password's connection is not used with -k, nor with another key");
+        XExec_ResultClear(&res);
+        CHECK(worker_wait_gone(pRoot, 20000), "that attempt took this test's one session");
+    }
+
+    /* Authorized again: the key comes first, and the connection it opens is another one */
+    CHECK(authorize_key(pRoot), "authorize the key");
+    reset_outputs();
+    CHECK(cli_run(pTty, keyOnly, NULL, 0, &res) == 3 && worker_connected() && XSYNC_ATOMIC_GET(&g_cli.bKeyAuthOk),
+        "with -k the key opens a connection");
+    XExec_ResultClear(&res);
+    reset_outputs();
+    CHECK(cli_run(pTty, keyOnly, NULL, 0, &res) == 3 && worker_reused(), "which the next one with -k uses");
+    XExec_ResultClear(&res);
+
+    /* A terminal session is not an operation: it has a connection of its own */
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.bShortSession, 1);
+    const char *shell[] = { "-c", pCfg, CLI_DEVICE_ID, NULL };
+    CHECK(tty_start(pTty, shell, XFALSE) && tty_expect(pTty, CLI_GREETING, 20000) && tty_finish(pTty, 10000) == 0 &&
+        XSYNC_ATOMIC_GET(&g_cli.bTerminalStarted), "a terminal connects on its own");
+    CHECK(worker_wait_gone(pRoot, 20000), "and keeps nothing");
+
+    if (worker_authorize(pTty, pCfg, sSocket) != 0) return 1;
+
+    /* What dg starts itself with is of no use to anybody else */
+    const char *worker[] = { "--worker", NULL };
+    CHECK(cli_run(pTty, worker, "not a setup", 11, &res) == 255 && strstr(out_of(&res.errors), "it is not a command") != NULL &&
+        res.output.nUsed == 0, "--worker without a setup is refused");
+    XExec_ResultClear(&res);
+    CHECK(tty_start(pTty, worker, XFALSE) && tty_finish(pTty, 10000) == 255, "and at a terminal it does not wait for one");
+    return 0;
+}
+
+static void worker_account(const char *pPath, const char *pUserId)
+{
+    char sText[600];
+    snprintf(sText, sizeof(sText), "{\"accessToken\":\"acct-access-1\",\"refreshToken\":\"acct-refresh-1\",\"email\":\"%s\","
+        "\"userId\":\"%s\",\"expiresAt\":%llu}\n", CLI_EMAIL, pUserId, (unsigned long long)time(NULL) + 3600ULL);
+    write_file(pPath, sText);
+}
+
+/* Signed in to an account: the connection is the account's, and goes when it is signed out */
+static int worker_accounts(tty_t *pTty, const char *pRoot)
+{
+    char sCfg[300], sAuth[300], sText[1200];
+    snprintf(sCfg, sizeof(sCfg), "%s/dg-workers-account.json", pRoot);
+    snprintf(sAuth, sizeof(sAuth), "%s/.config/directgate/auth/auth.json", pRoot);
+    snprintf(sText, sizeof(sText), "{\"apiUrl\":\"https://127.0.0.1:%u\",\"webUrl\":\"https://example.test\","
+        "\"workers\":{\"enabled\":true},\"log\":{\"toScreen\":true,\"toFile\":false,\"path\":\"%s/logs\"}}\n",
+        (unsigned)g_cli.nApiPort, pRoot);
+    write_file(sCfg, sText);
+
+    const char *failing[] = { "exec", "-c", sCfg, CLI_DEVICE_ID, "fail", "3", NULL };
+    xexec_result_t res;
+
+    worker_account(sAuth, "u-1");
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_connected() && worker_sockets(pRoot, NULL, 0) == 1,
+        "an account's operation keeps its connection");
+    XExec_ResultClear(&res);
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_reused(), "and the next one uses it");
+    XExec_ResultClear(&res);
+
+    worker_account(sAuth, "u-2");
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_connected(), "another account never uses it");
+    XExec_ResultClear(&res);
+
+    const char *logout[] = { "logout", "-c", sCfg, NULL };
+    CHECK(cli_run(pTty, logout, NULL, 0, &res) == 0 && access(sAuth, F_OK) != 0, "sign out");
+    XExec_ResultClear(&res);
+    CHECK(worker_wait_gone(pRoot, 20000), "signed out, nothing stays open");
+
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 255 && strstr(out_of(&res.errors), "Not signed in") != NULL &&
+        XSYNC_ATOMIC_GET(&g_cli.nConnects) == 0, "and nothing is reached");
+    XExec_ResultClear(&res);
+    return 0;
+}
+
+/* dg mcp has a say of its own in what stays open, and the config's does not go over it: a call leaves nothing, and one
+   with keep_open has a session, which ends with the server */
+static int worker_mcp(tty_t *pTty, const char *pCfg, const char *pRoot)
+{
+    const char *serve[] = { "mcp", "-c", pCfg, NULL };
+    const char *pMore[] = { "", ",\"keep_open\":true" };
+
+    for (size_t i = 0; i < sizeof(pMore) / sizeof(pMore[0]); i++)
+    {
+        char sCall[512];
+        snprintf(sCall, sizeof(sCall), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"exec\","
+            "\"arguments\":{\"device\":\"" CLI_DEVICE_ID "\",\"command\":\"fail 3\"%s}}}\n", pMore[i]);
+
+        xexec_result_t res;
+        reset_outputs();
+        int nCode = cli_run(pTty, serve, sCall, strlen(sCall), &res);
+        CHECK(nCode == 0 && strstr(out_of(&res.output), "\"exitCode\":3") != NULL && worker_connected(), "dg mcp runs the call");
+        CHECK(!worker_sockets(pRoot, NULL, 0), "and a tool call leaves no kept connection");
+        XExec_ResultClear(&res);
+    }
+
+    return 0;
+}
+
+static int scenario_workers(tty_t *pTty, const char *pOffCfg, const char *pRoot, xbool_t bEnds)
+{
+    char sCfg[300];
+    snprintf(sCfg, sizeof(sCfg), "%s/dg-workers.json", pRoot);
+    worker_config(sCfg, pRoot, "{\"count\":2,\"idleSec\":120,\"maxSec\":600}");
+
+    char sKey[300];
+    directgate_client_key_t key;
+    snprintf(sKey, sizeof(sKey), "%s/.config/directgate/auth/key.json", pRoot);
+    CHECK(DirectGate_KeyAuth_KeyGenerate(&key) && DirectGate_KeyAuth_KeySave(&key, sKey), "make the client key");
+    DirectGate_KeyAuth_KeyCleanse(&key);
+    CHECK(authorize_key(pRoot), "the client key loads for the kept connections");
+    XSYNC_ATOMIC_SET(&g_cli.bOfferExec, 1);
+
+    int nResult = 0;
+    if (!bEnds)
+    {
+        nResult = worker_mcp(pTty, sCfg, pRoot);
+        if (!nResult) nResult = worker_operations(pTty, sCfg, pRoot);
+        if (!nResult) nResult = worker_limits(pTty, sCfg, pOffCfg, pRoot);
+        if (!nResult) nResult = worker_failures(pTty, sCfg, pRoot);
+    }
+    else
+    {
+        nResult = worker_losses(pTty, sCfg, pRoot);
+        if (!nResult) nResult = worker_sign_in(pTty, sCfg, pOffCfg, pRoot);
+        if (!nResult) nResult = worker_accounts(pTty, pRoot);
+    }
+
+    worker_stop_all(pRoot);
+    g_cli.sAuthorizedKey[0] = '\0';
+    XSYNC_ATOMIC_SET(&g_cli.bOfferExec, 0);
+    return nResult;
+}
+
+int main(int argc, char *argv[])
+{
+    const char *pMode = argc > 1 ? argv[1] : "";
+    xbool_t bWorkersEnds = strcmp(pMode, "workers-ends") == 0;
+    xbool_t bWorkers = bWorkersEnds || strcmp(pMode, "workers") == 0;
     memset(&g_cli, 0, sizeof(g_cli));
     signal(SIGPIPE, SIG_IGN);
 
@@ -3644,21 +4882,27 @@ int main(void)
     tty.pRoot = sRoot;
     tty.pCert = tls.sCert;
 
-    int nResult = scenario_password_session(&tty, sCfg);
-    if (!nResult) nResult = scenario_keys(&tty, sCfg, sRoot);
-    if (!nResult)
+    int nResult = bWorkers ? 0 : scenario_password_session(&tty, sCfg);
+    if (!nResult && !bWorkers) nResult = scenario_keys(&tty, sCfg, sRoot);
+    if (!nResult && bWorkers)
+    {
+        XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 1);
+        nResult = scenario_workers(&tty, sCfg, sRoot, bWorkersEnds);
+        XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 0);
+    }
+    if (!nResult && !bWorkers)
     {
         /* Remote operations meet a host that answers their offers: their data runs over a real data channel */
         XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 1);
         nResult = scenario_remote(&tty, sCfg, sRoot);
         XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 0);
     }
-    if (!nResult) nResult = scenario_login(&tty, sAcctCfg, sRoot);
-    if (!nResult) nResult = scenario_failures(&tty, sCfg, sRoot);
-    if (!nResult) nResult = scenario_bad_host(&tty, sCfg, sRoot);
-    if (!nResult) nResult = scenario_direct(&tty, sCfg);
-    if (!nResult) nResult = scenario_local(&tty, sCfg, sRoot);
-    if (!nResult) nResult = scenario_client_edges(&tty, sCfg, sRoot);
+    if (!nResult && !bWorkers) nResult = scenario_login(&tty, sAcctCfg, sRoot);
+    if (!nResult && !bWorkers) nResult = scenario_failures(&tty, sCfg, sRoot);
+    if (!nResult && !bWorkers) nResult = scenario_bad_host(&tty, sCfg, sRoot);
+    if (!nResult && !bWorkers) nResult = scenario_direct(&tty, sCfg);
+    if (!nResult && !bWorkers) nResult = scenario_local(&tty, sCfg, sRoot);
+    if (!nResult && !bWorkers) nResult = scenario_client_edges(&tty, sCfg, sRoot);
 
     if (nResult != 0)
     {
@@ -3695,6 +4939,6 @@ int main(void)
     tls_fixture_end(&tls);
 
     if (nResult != 0) return 1;
-    puts("client_e2e_smoke: OK");
+    printf("client_e2e_smoke%s%s: OK\n", *pMode ? " " : "", pMode);
     return 0;
 }

@@ -662,6 +662,7 @@ add_executable(dg
     ${CLIENT_DIR}/login.c
     ${CLIENT_DIR}/relay.c
     ${CLIENT_DIR}/mcp.c
+    ${CLIENT_DIR}/worker.c
     ${CLIENT_DIR}/remote.c
     ${CLIENT_DIR}/tree.c
     ${CLIENT_DIR}/webapi.c)
