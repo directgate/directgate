@@ -361,6 +361,114 @@ int main(void)
         CHECK(!DirectGate_Proto_IsClientPreAuthType("exec"), "a client never sends exec before authenticating");
     }
 
+    /* ---- forward: a request, its answers and a stream's bytes; every count a whole number that fits ---- */
+    {
+        xjson_obj_t *pHeader = DirectGate_Proto_BuildForward("open", 3, 9);
+        CHECK(pHeader != NULL, "forward open header");
+        XJSON_AddString(pHeader, "host", "localhost");
+        XJSON_AddU32(pHeader, "port", 65535);
+        XJSON_AddU32(pHeader, "window", 1048576);
+        CHECK(roundtrip(&pkg, &wire, pHeader, NULL, 0) == 0, "forward open");
+        CHECK(pkg.header.eType == DIRECTGATE_PKG_FORWARD && pkg.header.nSessionId == 9, "forward type and session");
+
+        directgate_pkg_forward_t *pFwd = (directgate_pkg_forward_t*)pkg.pPackage;
+        CHECK(pFwd != NULL && STREQ(pFwd->pAction, "open") && pFwd->nStream == 3, "forward action and stream");
+        CHECK(STREQ(pFwd->pHost, "localhost") && pFwd->nPort == 65535 && pFwd->nWindow == 1048576 && !pFwd->bBadNumber,
+            "forward target and window, the highest port included");
+        CHECK(!pFwd->nRef && !pFwd->nBytes && !pFwd->nStreams && !xstrused(pFwd->pStatus) && !xstrused(pFwd->pReason) &&
+            !pFwd->data.nPayloadLength, "what an open does not carry reads as none");
+        DirectGate_Package_Clear(&pkg);
+
+        pHeader = DirectGate_Proto_BuildForward("checked", 0, 9);
+        CHECK(pHeader != NULL, "forward checked header");
+        CHECK(XJSON_GetObject(pHeader, "stream") == NULL, "a message for no stream names none");
+        XJSON_AddU32(pHeader, "ref", 4);
+        XJSON_AddString(pHeader, "status", "failed");
+        XJSON_AddString(pHeader, "reason", "denied");
+        CHECK(roundtrip(&pkg, &wire, pHeader, NULL, 0) == 0, "forward checked");
+        pFwd = (directgate_pkg_forward_t*)pkg.pPackage;
+        CHECK(pFwd != NULL && !pFwd->nStream && pFwd->nRef == 4 && STREQ(pFwd->pStatus, "failed") &&
+            STREQ(pFwd->pReason, "denied"), "a check's answer carries its ref, status and reason, and no stream");
+        DirectGate_Package_Clear(&pkg);
+
+        pHeader = DirectGate_Proto_BuildForward("ready", 0, 9);
+        CHECK(pHeader != NULL, "forward ready header");
+        XJSON_AddU32(pHeader, "streams", 64);
+        CHECK(roundtrip(&pkg, &wire, pHeader, NULL, 0) == 0, "forward ready");
+        pFwd = (directgate_pkg_forward_t*)pkg.pPackage;
+        CHECK(pFwd != NULL && pFwd->nStreams == 64, "ready says how many streams a session may have");
+        DirectGate_Package_Clear(&pkg);
+
+        pHeader = DirectGate_Proto_BuildForward("window", 5, 9);
+        CHECK(pHeader != NULL, "forward window header");
+        XJSON_AddU32(pHeader, "bytes", 4294967295U);
+        CHECK(roundtrip(&pkg, &wire, pHeader, NULL, 0) == 0, "forward window");
+        pFwd = (directgate_pkg_forward_t*)pkg.pPackage;
+        CHECK(pFwd != NULL && pFwd->nStream == 5 && pFwd->nBytes == 4294967295U && !pFwd->bBadNumber,
+            "a grant is read whole, up to the largest 32-bit count");
+        DirectGate_Package_Clear(&pkg);
+
+        const uint8_t sBytes[4] = { 0x00, 0xff, '\n', 0x1b };
+        pHeader = DirectGate_Proto_BuildForward("data", 7, 9);
+        CHECK(pHeader != NULL, "forward data header");
+        CHECK(roundtrip(&pkg, &wire, pHeader, sBytes, sizeof(sBytes)) == 0, "forward data");
+        pFwd = (directgate_pkg_forward_t*)pkg.pPackage;
+        CHECK(pFwd != NULL && pFwd->data.nPayloadLength == sizeof(sBytes) && !memcmp(pFwd->data.pPayload, sBytes, sizeof(sBytes)),
+            "a stream's bytes, binary included, arrive as sent");
+        DirectGate_Package_Clear(&pkg);
+
+        /* Anything but a whole number that fits marks the message malformed, and reads as none: never truncated */
+        const char *pFields[] = { "stream", "ref", "port", "window", "bytes", "streams" };
+        for (size_t nField = 0; nField < sizeof(pFields) / sizeof(pFields[0]); nField++)
+        {
+            for (int i = 0; i < 6; i++)
+            {
+                pHeader = DirectGate_Proto_BuildForward("open", 0, 9);
+                CHECK(pHeader != NULL, "forward header with a malformed count");
+                if (i == 0) XJSON_AddString(pHeader, pFields[nField], "1");
+                else if (i == 1) XJSON_AddInt(pHeader, pFields[nField], -1);
+                else if (i == 2) XJSON_AddFloat(pHeader, pFields[nField], 2.5);
+                else if (i == 3) XJSON_AddU64(pHeader, pFields[nField], 4294967296ULL);
+                else if (i == 4) XJSON_AddBool(pHeader, pFields[nField], XTRUE);
+                else XJSON_AddNull(pHeader, pFields[nField]);
+
+                CHECK(roundtrip(&pkg, &wire, pHeader, NULL, 0) == 0, "forward with a malformed count");
+                pFwd = (directgate_pkg_forward_t*)pkg.pPackage;
+                if (pFwd == NULL || !pFwd->bBadNumber)
+                    fprintf(stderr, "protocol_builders_smoke: forward %s, case %d, not marked malformed\n", pFields[nField], i);
+                CHECK(pFwd != NULL && pFwd->bBadNumber, "a malformed count marks the message");
+                CHECK(!pFwd->nStream && !pFwd->nRef && !pFwd->nPort && !pFwd->nWindow && !pFwd->nBytes && !pFwd->nStreams,
+                    "and is read as none");
+                DirectGate_Package_Clear(&pkg);
+            }
+        }
+
+        /* A port past 65535 is no port: refused, never truncated into one */
+        pHeader = DirectGate_Proto_BuildForward("check", 0, 9);
+        CHECK(pHeader != NULL, "forward check header");
+        XJSON_AddU32(pHeader, "port", 65536 + 22);
+        CHECK(roundtrip(&pkg, &wire, pHeader, NULL, 0) == 0, "forward check past the last port");
+        pFwd = (directgate_pkg_forward_t*)pkg.pPackage;
+        CHECK(pFwd != NULL && pFwd->bBadNumber && pFwd->nPort == 0, "a port past 65535 is malformed, not port 22");
+        DirectGate_Package_Clear(&pkg);
+
+        /* A payload larger than the bytes that follow the header is refused, not read past */
+        pHeader = DirectGate_Proto_BuildForward("data", 7, 9);
+        CHECK(pHeader != NULL, "forward data header");
+        XByteBuffer_Reset(&wire);
+        CHECK(DirectGate_Proto_Build(&wire, pHeader, sBytes, sizeof(sBytes), XFALSE), "serialize forward data");
+        XJSON_FreeObject(pHeader);
+        CHECK(!DirectGate_Package_Parse(&pkg, wire.pData, wire.nUsed - 1), "a truncated forward payload is rejected");
+        CHECK(pkg.pPackage == NULL, "a rejected forward package leaves nothing allocated");
+        CHECK(DirectGate_Package_Parse(&pkg, wire.pData, wire.nUsed), "the complete forward data parses");
+        DirectGate_Package_Clear(&pkg);
+
+        /* Sealed always: never taken in the clear, never sent before authenticating */
+        CHECK(!DirectGate_Proto_ClientAcceptsPlain(DIRECTGATE_PKG_FORWARD, XFALSE), "forward is never taken plain pre-auth");
+        CHECK(!DirectGate_Proto_ClientAcceptsPlain(DIRECTGATE_PKG_FORWARD, XTRUE), "forward is never taken plain post-auth");
+        CHECK(!DirectGate_Proto_IsClientPreAuthType("forward"), "a client never sends forward before authenticating");
+    }
+
     /*
      * What a client is allowed to put on the wire before it authenticates.
      * The relay disconnects a client session that sends anything but role or

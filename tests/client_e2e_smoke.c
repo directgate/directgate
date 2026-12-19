@@ -20,14 +20,22 @@
  *     that cannot be connected, a wrong password, a config that does not load
  *   - a host that misbehaves: a challenge missing its parts, a proof that is
  *     not the host's, an auth error, a pre-logon host, a refused or already
- *     known key, sealed traffic that does not open or does not belong, plain
- *     traffic after the login, and a pushed file that tries to leave the
- *     working directory or replace one already there
+ *     known key, a frame the WebSocket protocol forbids, sealed traffic that
+ *     does not open or does not belong, plain traffic after the login, and a
+ *     pushed file that tries to leave the working directory or replace one
+ *     already there
  *   - a direct connection: the client's offer answered by the agent's own
  *     WebRTC code, and the session carried over the data channel
+ *   - port forwarding, run as a test of its own - "client_e2e_smoke forward":
+ *     a port here reaching the device's through the agent's own tunnel code,
+ *     over the data channel and over the relay, and a channel lost while bytes
+ *     flow ending it without moving to the relay
  *   - connections kept open between commands (workers), run as a test of its
  *     own - "client_e2e_smoke workers": every remote operation through one, what
  *     ends one, what is never run twice, and where it is not used
+ *   - stdin no event loop takes, run as a test of its own - "client_e2e_smoke
+ *     stdin": a file, /dev/null, a directory, /dev/zero and a descriptor with
+ *     nothing to read yet, fed to a terminal, a command and a session
  *
  * The host side is real too: the agent's own SRP verifier and key-auth code
  * check the client, and everything after the login is sealed under the E2E
@@ -48,6 +56,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -68,11 +77,21 @@
 #include "src/common/websock.h"
 
 #include "src/common/transfer.h"
+#include "src/common/tunnel.h"
 #include "src/client/remote.h"
 #include "src/client/worker.h"
 
 #include "tls_fixture.h"
 #include "webrtc_teardown.h"
+
+/* ASan keeps freed memory in quarantine: a process's resident size says nothing about what it holds */
+#if defined(__SANITIZE_ADDRESS__)
+#define CLI_SMOKE_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define CLI_SMOKE_ASAN 1
+#endif
+#endif
 
 #define CHECK(cond, msg) \
     do { \
@@ -111,6 +130,7 @@ typedef enum {
     FAULT_CHALLENGE_BAD_NONCE,
     FAULT_SEALED_BEFORE_AUTH,
     FAULT_NOT_A_MESSAGE,
+    FAULT_BAD_FRAME,
     FAULT_WRONG_M2,
     FAULT_AUTH_ERROR,
     FAULT_PRE_LOGON,
@@ -208,12 +228,24 @@ typedef struct {
     int nRemoteRelayMsgs;           /* ... and over the relay */
     int bClientUnavailable;         /* The client said WebRTC is impossible */
     xatomic_t nExecStarts;          /* Commands asked of the host; the scenario counts from where it likes */
+    xatomic_t nSinkBytes;           /* Input the "sink" command took in: slowly, and kept nowhere */
+    xatomic_t bTermFlood;           /* What is typed is counted in nTermBytes, and kept nowhere */
+    xatomic_t nTermBytes;
     int nHostPings;                 /* keepalive pings that reached it */
     int bHostMute;                  /* It leaves them unanswered, as a device that is gone */
     int bDropRelay;                 /* It hangs up on the relay connection on the next tick */
     xbool_t bInRtcData;             /* Server thread: the message being handled came over the data channel */
     xbool_t bDropChannel;           /* Server thread: tear the channel down on the next tick, outside its own dispatch */
     uint64_t nSlowStartDueMs;       /* Server thread: when the deferred start of "slow-start" is confirmed */
+
+    /* Port forwarding: what the host offers and allows, and which way the client's forward messages came */
+    xatomic_t bOfferForward;
+    xatomic_t nFwdAllowPort;        /* The one target port the host's list allows, on localhost */
+    xatomic_t nFwdRtcMsgs;
+    xatomic_t nFwdRelayMsgs;
+    xatomic_t nFwdViolations;       /* Messages the host's tunnel took for the client breaking the protocol */
+    xatomic_t bFwdDropOnData;       /* Tear the data channel down once a stream's first bytes have come over it */
+    xbool_t bFwdActive;             /* Server thread: the session is in forward mode */
 
     host_stage_t eStage;
     xbool_t bKeyMethod;
@@ -225,6 +257,9 @@ typedef struct {
 } cli_t;
 
 static cli_t g_cli;
+
+/* The host's side of a forward session: the agent's own tunnel code, on the server thread */
+static directgate_tunnel_t g_fwd;
 
 #define HOST_RTC_ANSWER 0           /* Answered: the operation runs over the data channel */
 #define HOST_RTC_REFUSE 1           /* Answered webrtc/unavailable, as an agent that cannot set WebRTC up */
@@ -294,6 +329,8 @@ static void reset_outputs(void)
     XSYNC_ATOMIC_SET(&g_cli.bSendClose, 0);
     XSYNC_ATOMIC_SET(&g_cli.bShortSession, 0);
     XSYNC_ATOMIC_SET(&g_cli.eFault, FAULT_NONE);
+    XSYNC_ATOMIC_SET(&g_cli.bTermFlood, 0);
+    XSYNC_ATOMIC_SET(&g_cli.nTermBytes, 0);
     XSYNC_ATOMIC_SET(&g_cli.bEmptyList, 0);
     XSYNC_ATOMIC_SET(&g_cli.bEnvelopeNoRk, 0);
     XSYNC_ATOMIC_SET(&g_cli.bWsPongSeen, 0);
@@ -308,6 +345,10 @@ static void reset_outputs(void)
     XSYNC_ATOMIC_SET(&g_cli.bExecSignalled, 0);
     XSYNC_ATOMIC_SET(&g_cli.bUploadDone, 0);
     XSYNC_ATOMIC_SET(&g_cli.nRemoteModes, 0);
+    XSYNC_ATOMIC_SET(&g_cli.nFwdRtcMsgs, 0);
+    XSYNC_ATOMIC_SET(&g_cli.nFwdRelayMsgs, 0);
+    XSYNC_ATOMIC_SET(&g_cli.nFwdViolations, 0);
+    XSYNC_ATOMIC_SET(&g_cli.bFwdDropOnData, 0);
 }
 
 static host_fault_t fault(void)
@@ -428,7 +469,8 @@ static int api_request(xapi_session_t *pSession)
 
 /* ---- the relay, standing in for the host too ------------------------------------ */
 
-static int host_send(xapi_session_t *pSession, xjson_obj_t *pHeader, const uint8_t *pPayload, size_t nPayload)
+/* As host_send, leaving the header to the caller */
+static int host_transmit(xapi_session_t *pSession, xjson_obj_t *pHeader, const uint8_t *pPayload, size_t nPayload)
 {
     if (pHeader == NULL) return XAPI_DISCONNECT;
 
@@ -451,8 +493,14 @@ static int host_send(xapi_session_t *pSession, xjson_obj_t *pHeader, const uint8
         else nStatus = DirectGate_WebSock_SendBuff(pSession, &packet);
     }
 
-    XJSON_FreeObject(pHeader);
     XByteBuffer_Clear(&packet);
+    return nStatus;
+}
+
+static int host_send(xapi_session_t *pSession, xjson_obj_t *pHeader, const uint8_t *pPayload, size_t nPayload)
+{
+    int nStatus = host_transmit(pSession, pHeader, pPayload, nPayload);
+    XJSON_FreeObject(pHeader);
     return nStatus;
 }
 
@@ -494,6 +542,15 @@ static int host_send_sealed(xapi_session_t *pSession, xjson_obj_t *pHeader, cons
     return nStatus;
 }
 
+/* Bytes on the wire as they are, outside any frame: the end of a message never begun is no WebSocket at all */
+static const uint8_t g_badFrame[] = { 0x80, 0x00 };
+
+static int host_send_raw(xapi_session_t *pSession, const uint8_t *pBytes, size_t nLength)
+{
+    if (XByteBuffer_Add(&pSession->txBuffer, pBytes, nLength) <= 0) return XAPI_DISCONNECT;
+    return XAPI_EnableEvent(pSession, XPOLLOUT);
+}
+
 /* A binary frame that is not a protocol message at all. */
 static int host_send_bytes(xapi_session_t *pSession, const char *pBytes)
 {
@@ -519,6 +576,7 @@ static xjson_obj_t* host_auth_ok(xjson_obj_t *pResult)
     if (pResult != NULL && XSYNC_ATOMIC_GET(&g_cli.bOfferExec)) XJSON_AddBool(pResult, "exec", XTRUE);
     if (pResult != NULL && XSYNC_ATOMIC_GET(&g_cli.bOfferExec) && !XSYNC_ATOMIC_GET(&g_cli.bNoRemote))
         XJSON_AddBool(pResult, "remote", XTRUE);
+    if (pResult != NULL && XSYNC_ATOMIC_GET(&g_cli.bOfferForward)) XJSON_AddBool(pResult, "forward", XTRUE);
     return pResult;
 }
 
@@ -546,6 +604,7 @@ static int host_srp(xapi_session_t *pSession, const directgate_pkg_auth_t *pAuth
         if (fault() == FAULT_SEALED_BEFORE_AUTH)
             return host_send(pSession, DirectGate_Proto_NewHeader("encrypted", CLI_SESSION_ID), (const uint8_t*)"xx", 2);
         if (fault() == FAULT_NOT_A_MESSAGE) return host_send_bytes(pSession, "this is not a protocol message");
+        if (fault() == FAULT_BAD_FRAME) return host_send_raw(pSession, g_badFrame, sizeof(g_badFrame));
 
         g_cli.eStage = HOST_WAIT_PROOF;
         return host_send(pSession, DirectGate_Proto_BuildAuthChallenge(g_cli.sSaltHex,
@@ -796,7 +855,8 @@ static int host_on_exec(xapi_session_t *pSession, const directgate_pkg_exec_t *p
         else if (strcmp(pCommand, "echo-input") != 0 && strcmp(pCommand, "check-input") != 0 &&
                  strcmp(pCommand, "flood") != 0 && strcmp(pCommand, "complain") != 0 &&
                  strcmp(pCommand, "wait-for-signal") != 0 && strcmp(pCommand, "stubborn") != 0 &&
-                 strcmp(pCommand, "drop-channel") != 0 && strcmp(pCommand, "slow-start") != 0)
+                 strcmp(pCommand, "drop-channel") != 0 && strcmp(pCommand, "slow-start") != 0 &&
+                 strcmp(pCommand, "sink") != 0)
             nStatus = host_exec_exit(pSession, 0, NULL, XFALSE);
 
         return nStatus;
@@ -804,6 +864,14 @@ static int host_on_exec(xapi_session_t *pSession, const directgate_pkg_exec_t *p
 
     if (strcmp(pAction, "input") == 0)
     {
+        /* "sink" stands for a slow link: about 16 MB a second, which a client that reads ahead of it outruns */
+        if (strcmp(pCommand, "sink") == 0)
+        {
+            XSYNC_ATOMIC_ADD(&g_cli.nSinkBytes, (xatomic_t)pExec->data.nPayloadLength);
+            usleep((useconds_t)(pExec->data.nPayloadLength / 16U));
+            return XAPI_CONTINUE;
+        }
+
         if (pExec->data.nPayloadLength) XByteBuffer_Add(&g_cli.execInput, pExec->data.pPayload, pExec->data.nPayloadLength);
         return XAPI_CONTINUE;
     }
@@ -830,7 +898,7 @@ static int host_on_exec(xapi_session_t *pSession, const directgate_pkg_exec_t *p
         XSYNC_ATOMIC_SET(&g_cli.bExecSignalled, 1);
 
         /* "stubborn" stands for a program that ignores the signal: the client has to give up on its own */
-        if (strcmp(pCommand, "wait-for-signal") == 0 || strcmp(pCommand, "slow-start") == 0)
+        if (strcmp(pCommand, "wait-for-signal") == 0 || strcmp(pCommand, "slow-start") == 0 || strcmp(pCommand, "sink") == 0)
             return host_exec_exit(pSession, 130, "INT", XFALSE);
     }
 
@@ -1159,6 +1227,126 @@ static void host_rtc_stop(void)
     g_cli.bRtcActive = XFALSE;
 }
 
+/* ---- port forwarding, as the agent does it: the shared tunnel, connecting to the one port the list allows ---- */
+
+static int host_fwd_send(void *pCtx, xjson_obj_t *pHeader, const uint8_t *pData, size_t nLength)
+{
+    (void)pCtx;
+    return g_cli.pRelay != NULL ? host_transmit(g_cli.pRelay, pHeader, pData, nLength) : XAPI_DISCONNECT;
+}
+
+static int host_fwd_answer(const char *pAction, uint32_t nStream, uint32_t nRef, const char *pStatus, const char *pReason,
+                           uint32_t nWindow)
+{
+    xjson_obj_t *pHeader = DirectGate_Proto_BuildForward(pAction, nStream, CLI_SESSION_ID);
+    if (pHeader == NULL || g_cli.pRelay == NULL)
+    {
+        XJSON_FreeObject(pHeader);
+        return XAPI_DISCONNECT;
+    }
+
+    if (nRef) XJSON_AddU32(pHeader, "ref", nRef);
+    XJSON_AddString(pHeader, "status", pStatus);
+    if (pReason != NULL) XJSON_AddString(pHeader, "reason", pReason);
+    if (nWindow) XJSON_AddU32(pHeader, "window", nWindow);
+    return host_send(g_cli.pRelay, pHeader, NULL, 0);
+}
+
+static XSTATUS host_fwd_connected(void *pCtx, directgate_tunnel_stream_t *pStream, int nError, XSOCKET *pRetry)
+{
+    (void)pCtx;
+    (void)pRetry;
+
+    if (nError)
+        return host_fwd_answer("opened", pStream->nId, 0, "failed", DirectGate_Tunnel_ConnectReason(nError), 0) < 0 ?
+            XSTDERR : XSTDOK;
+
+    pStream->nWindow = DirectGate_Tunnel_InitialWindow(&g_fwd);
+    return host_fwd_answer("opened", pStream->nId, 0, "ok", NULL, pStream->nWindow) < 0 ? XSTDERR : XSTDOK;
+}
+
+static void host_fwd_stop(void)
+{
+    DirectGate_Tunnel_Clear(&g_fwd);
+    g_cli.bFwdActive = XFALSE;
+}
+
+static void host_fwd_start(void)
+{
+    host_fwd_stop();
+    DirectGate_Tunnel_Init(&g_fwd);
+    g_fwd.pApi = &g_cli.api;
+    g_fwd.pEndpointData = &g_fwd;
+    g_fwd.nSessionId = CLI_SESSION_ID;
+    g_fwd.sendFn = host_fwd_send;
+    g_fwd.connectFn = host_fwd_connected;
+    g_cli.bFwdActive = XTRUE;
+}
+
+static int host_on_forward(const directgate_pkg_forward_t *pFwd)
+{
+    XSYNC_ATOMIC_ADD(g_cli.bInRtcData ? &g_cli.nFwdRtcMsgs : &g_cli.nFwdRelayMsgs, 1);
+    if (pFwd == NULL || pFwd->bBadNumber)
+    {
+        XSYNC_ATOMIC_ADD(&g_cli.nFwdViolations, 1);
+        return XAPI_CONTINUE;
+    }
+
+    uint16_t nAllowed = (uint16_t)XSYNC_ATOMIC_GET(&g_cli.nFwdAllowPort);
+    xbool_t bAllowed = (pFwd->nPort == nAllowed && (xstrcmp(pFwd->pHost, "localhost") || xstrcmp(pFwd->pHost, "127.0.0.1"))) ?
+        XTRUE : XFALSE;
+
+    if (xstrcmp(pFwd->pAction, "check"))
+        return host_fwd_answer("checked", 0, pFwd->nRef, bAllowed ? "ok" : "failed", bAllowed ? NULL : "denied", 0);
+
+    if (xstrcmp(pFwd->pAction, "open"))
+    {
+        if (!bAllowed) return host_fwd_answer("opened", pFwd->nStream, 0, "failed", "denied", 0);
+
+        xsock_t sock;
+        XSOCKET nFd = XSock_Create(&sock, XSOCK_TCP_CLIENT | XSOCK_NB | XSOCK_ASYNC, "127.0.0.1", nAllowed);
+        if (nFd == XSOCK_INVALID) return host_fwd_answer("opened", pFwd->nStream, 0, "failed", "refused", 0);
+
+        if (DirectGate_Tunnel_Add(&g_fwd, pFwd->nStream, nFd, DIRECTGATE_TUNNEL_CONNECTING, pFwd->nWindow, 0, "target") == NULL)
+            return host_fwd_answer("opened", pFwd->nStream, 0, "failed", "failed", 0);
+
+        return XAPI_CONTINUE;
+    }
+
+    /* A stream's first bytes over the channel: the scenario that loses the channel loses it now */
+    if (xstrcmp(pFwd->pAction, "data") && g_cli.bInRtcData && XSYNC_ATOMIC_GET(&g_cli.bFwdDropOnData))
+    {
+        XSYNC_ATOMIC_SET(&g_cli.bFwdDropOnData, 0);
+        g_cli.bDropChannel = XTRUE;
+    }
+
+    if (!g_fwd.bBroken && DirectGate_Tunnel_HandleMessage(&g_fwd, pFwd) == XSTDERR) XSYNC_ATOMIC_ADD(&g_cli.nFwdViolations, 1);
+    return XAPI_CONTINUE;
+}
+
+/* The tunnel's sockets on the server thread's event loop */
+static int host_fwd_event(xapi_ctx_t *pCtx, xapi_session_t *pSession)
+{
+    switch (pCtx->eCbType)
+    {
+        case XAPI_CB_REGISTERED:
+            DirectGate_Tunnel_OnRegistered(&g_fwd, pSession);
+            return XAPI_CONTINUE;
+        case XAPI_CB_READ:
+            return DirectGate_Tunnel_OnRead(&g_fwd, pSession);
+        case XAPI_CB_WRITE:
+            return DirectGate_Tunnel_OnWrite(&g_fwd, pSession);
+        case XAPI_CB_STATUS:
+            if (pCtx->eStatType == XAPI_SELF && pCtx->nStatus == XAPI_HUNGED) DirectGate_Tunnel_OnHangup(&g_fwd, pSession);
+            return XAPI_CONTINUE;
+        case XAPI_CB_CLOSED:
+            DirectGate_Tunnel_OnClosed(&g_fwd, pSession);
+            return XAPI_CONTINUE;
+        default:
+            return XAPI_CONTINUE;
+    }
+}
+
 static int host_on_sealed(xapi_session_t *pSession, directgate_pkg_t *pPkg)
 {
     xbyte_buffer_t inner;
@@ -1258,6 +1446,10 @@ static int host_on_sealed(xapi_session_t *pSession, directgate_pkg_t *pPkg)
     {
         nStatus = host_on_exec(pSession, (const directgate_pkg_exec_t*)msg.pPackage);
     }
+    else if (strcmp(pType, "forward") == 0 && g_cli.eStage == HOST_REMOTE && g_cli.bFwdActive)
+    {
+        nStatus = host_on_forward((const directgate_pkg_forward_t*)msg.pPackage);
+    }
     else if (strcmp(pType, "manager") == 0 && g_cli.eStage == HOST_REMOTE)
     {
         nStatus = host_on_manager(pSession, (const directgate_pkg_manager_t*)msg.pPackage);
@@ -1286,6 +1478,19 @@ static int host_on_sealed(xapi_session_t *pSession, directgate_pkg_t *pPkg)
         {
             XSYNC_ATOMIC_ADD(&g_cli.nRemoteModes, 1);
             g_cli.eStage = HOST_REMOTE;
+        }
+
+        /* Forward mode, as the agent starts it: "ready", sealed, before anything of the tunnel */
+        if (g_cli.eStage == HOST_WAIT_START && pAction != NULL && strcmp(pAction, "start") == 0 &&
+            pMode != NULL && strcmp(pMode, "forward") == 0)
+        {
+            XSYNC_ATOMIC_ADD(&g_cli.nRemoteModes, 1);
+            g_cli.eStage = HOST_REMOTE;
+            host_fwd_start();
+
+            xjson_obj_t *pReady = DirectGate_Proto_BuildForward("ready", 0, CLI_SESSION_ID);
+            if (pReady != NULL) XJSON_AddU32(pReady, "streams", DIRECTGATE_TUNNEL_STREAMS);
+            nStatus = host_send(pSession, pReady, NULL, 0);
         }
 
         if (g_cli.eStage == HOST_WAIT_START && pAction != NULL && strcmp(pAction, "start") == 0 &&
@@ -1340,6 +1545,11 @@ static int host_on_sealed(xapi_session_t *pSession, directgate_pkg_t *pPkg)
             XSYNC_ATOMIC_SET(&g_cli.bResizeSeen, 1);
             g_cli.eStage = HOST_DONE;
         }
+    }
+    else if (strcmp(pType, "data") == 0 && XSYNC_ATOMIC_GET(&g_cli.bTermFlood))
+    {
+        const directgate_pkg_data_t *pData = (const directgate_pkg_data_t*)msg.pPackage;
+        if (pData != NULL) XSYNC_ATOMIC_ADD(&g_cli.nTermBytes, (xatomic_t)pData->nPayloadLength);
     }
     else if (strcmp(pType, "data") == 0 && g_cli.eStage == HOST_WAIT_TYPED)
     {
@@ -1432,6 +1642,7 @@ static int host_frame(xapi_session_t *pSession)
 
 static int service_callback(xapi_ctx_t *pCtx, xapi_session_t *pSession)
 {
+    if (pSession != NULL && pSession->pSessionData == &g_fwd) return host_fwd_event(pCtx, pSession);
     xbool_t bRelay = pSession != NULL && pSession->eType == XAPI_WS;
 
     switch (pCtx->eCbType)
@@ -1441,6 +1652,7 @@ static int service_callback(xapi_ctx_t *pCtx, xapi_session_t *pSession)
             {
                 /* Every client connection starts the host's script over. */
                 host_rtc_stop();
+                host_fwd_stop();
                 g_cli.pRelay = pSession;
                 g_cli.eStage = HOST_WAIT_ROLE;
                 g_cli.bKeyMethod = XFALSE;
@@ -1460,10 +1672,19 @@ static int service_callback(xapi_ctx_t *pCtx, xapi_session_t *pSession)
         case XAPI_CB_COMPLETE:
             return bRelay ? XAPI_CONTINUE : XAPI_DISCONNECT;
         case XAPI_CB_CLOSED:
-            if (pSession == g_cli.pRelay) g_cli.pRelay = NULL;
+            if (pSession == g_cli.pRelay)
+            {
+                g_cli.pRelay = NULL;
+                host_fwd_stop();
+            }
             return XAPI_CONTINUE;
         case XAPI_CB_TICK:
             host_rtc_tick();
+            if (g_cli.bFwdActive)
+            {
+                DirectGate_Tunnel_CheckConnects(&g_fwd, XTime_GetMonoMs(), 10000U);
+                if (!g_fwd.bBroken) DirectGate_Tunnel_Pump(&g_fwd);
+            }
             if (g_cli.pRelay != NULL && XSYNC_ATOMIC_GET(&g_cli.bDropRelay))
             {
                 XSYNC_ATOMIC_SET(&g_cli.bDropRelay, 0);
@@ -1515,6 +1736,9 @@ typedef struct {
     /* When set, the client sees a display and finds programs here first. */
     const char *pDisplay;
     const char *pBinDir;
+    const char *pStdinPath;         /* Without a terminal, stdin is this file rather than /dev/null */
+    xbool_t bStdinFd;               /* Or, when set, nStdinFd: a descriptor no path opens again */
+    int nStdinFd;
     int nMaster;
     pid_t nPid;
     char sScreen[65536];
@@ -1578,7 +1802,8 @@ static int wait_flag(xatomic_t *pFlag, uint32_t nTimeoutMs, tty_t *pTty)
 }
 
 /* Starts dg with the given arguments. On a pseudo terminal unless bNoTty,
-   in which case stdin is /dev/null and output still lands on the master. */
+   in which case stdin is /dev/null (or pStdinPath, or nStdinFd) and output
+   still lands on the master. */
 static int tty_start(tty_t *pTty, const char *const *pArgs, xbool_t bNoTty)
 {
     struct winsize ws;
@@ -1614,8 +1839,9 @@ static int tty_start(tty_t *pTty, const char *const *pArgs, xbool_t bNoTty)
 
         if (bNoTty)
         {
-            int nNull = open("/dev/null", O_RDONLY);
-            if (nNull >= 0) dup2(nNull, STDIN_FILENO);
+            const char *pPath = pTty->pStdinPath != NULL ? pTty->pStdinPath : "/dev/null";
+            int nStdin = pTty->bStdinFd ? pTty->nStdinFd : open(pPath, O_RDONLY);
+            if (nStdin < 0 || dup2(nStdin, STDIN_FILENO) < 0) _exit(126);
         }
 
         char *pArgv[32];
@@ -1667,6 +1893,30 @@ static void write_file(const char *pPath, const char *pText)
     if (pFile == NULL) return;
     fputs(pText, pFile);
     fclose(pFile);
+}
+
+static int write_bytes(const char *pPath, const uint8_t *pData, size_t nLength)
+{
+    FILE *pFile = fopen(pPath, "wb");
+    if (pFile == NULL) return 0;
+    size_t nWritten = fwrite(pData, 1, nLength, pFile);
+    return (fclose(pFile) == 0 && nWritten == nLength) ? 1 : 0;
+}
+
+/* A process's resident memory in kB, from /proc; -1 when it cannot be read */
+static long proc_rss_kb(pid_t nPid)
+{
+    char sPath[64], sLine[256];
+    snprintf(sPath, sizeof(sPath), "/proc/%d/status", (int)nPid);
+    FILE *pFile = fopen(sPath, "r");
+    if (pFile == NULL) return -1;
+
+    long nKb = -1;
+    while (nKb < 0 && fgets(sLine, sizeof(sLine), pFile) != NULL)
+        if (sscanf(sLine, "VmRSS: %ld kB", &nKb) != 1) nKb = -1;
+
+    fclose(pFile);
+    return nKb;
 }
 
 /* ---- scenarios -------------------------------------------------------------------- */
@@ -1880,25 +2130,45 @@ static int scenario_keys(tty_t *pTty, const char *pCfg, const char *pRoot)
 /* ---- remote operations: dg the way a script or an AI agent runs it ------------------ */
 
 /* No terminal, stdout and stderr kept apart, the exit code as the verdict. */
-/* dg with its arguments, the input it reads, and anything the environment should add (NULL: nothing) */
-static int cli_run_env(const tty_t *pTty, const char *const *pArgs, const char *pInput, size_t nInput,
-                       const char *const *pExtraEnv, xexec_result_t *pResult)
+/* dg's argv, and the program that runs it. A stdin opened from a path, as a shell's < opens it - a file, /dev/null,
+   /dev/zero - takes a shell that then becomes dg, with the path in DG_STDIN; with no path, dg runs alone. */
+static const char* cli_argv(char **pArgv, size_t nMax, const char *const *pArgs, const char *pStdinPath)
 {
-    char *pArgv[32];
     size_t n = 0;
-    pArgv[n++] = (char*)DIRECTGATE_CLIENT_BIN;
-    for (size_t i = 0; pArgs[i] != NULL && n + 1 < sizeof(pArgv) / sizeof(pArgv[0]); i++) pArgv[n++] = (char*)pArgs[i];
-    pArgv[n] = NULL;
+    if (pStdinPath != NULL)
+    {
+        pArgv[n++] = (char*)"sh";
+        pArgv[n++] = (char*)"-c";
+        pArgv[n++] = (char*)"exec \"$0\" \"$@\" < \"$DG_STDIN\"";
+    }
 
-    char sHome[600], sCert[600];
+    pArgv[n++] = (char*)DIRECTGATE_CLIENT_BIN;
+    for (size_t i = 0; pArgs[i] != NULL && n + 1 < nMax; i++) pArgv[n++] = (char*)pArgs[i];
+    pArgv[n] = NULL;
+    return pStdinPath != NULL ? "/bin/sh" : DIRECTGATE_CLIENT_BIN;
+}
+
+/* dg with its arguments, the input it reads - piped, or opened from pStdinPath when one is given - and anything the
+   environment should add (NULL: nothing) */
+static int cli_run_full(const tty_t *pTty, const char *const *pArgs, const char *pStdinPath, const char *pInput,
+                        size_t nInput, const char *const *pExtraEnv, xexec_result_t *pResult)
+{
+    char *pArgv[40];
+    const char *pPath = cli_argv(pArgv, sizeof(pArgv) / sizeof(pArgv[0]), pArgs, pStdinPath);
+
+    char sHome[600], sCert[600], sStdin[600];
     snprintf(sHome, sizeof(sHome), "HOME=%s", pTty->pRoot);
     snprintf(sCert, sizeof(sCert), "SSL_CERT_FILE=%s", pTty->pCert);
-    char *aEnv[8] = { sHome, sCert, (char*)"PATH=/usr/bin:/bin", NULL };
-    for (size_t i = 0, n = 3; pExtraEnv != NULL && pExtraEnv[i] != NULL && n + 1 < 8; i++) aEnv[n++] = (char*)pExtraEnv[i];
+    snprintf(sStdin, sizeof(sStdin), "DG_STDIN=%s", pStdinPath != NULL ? pStdinPath : "");
+    char *aEnv[9] = { sHome, sCert, (char*)"PATH=/usr/bin:/bin", NULL };
+    size_t nEnv = 3;
+    if (pStdinPath != NULL) aEnv[nEnv++] = sStdin;
+    for (size_t i = 0; pExtraEnv != NULL && pExtraEnv[i] != NULL && nEnv + 1 < 9; i++) aEnv[nEnv++] = (char*)pExtraEnv[i];
+    aEnv[nEnv] = NULL;
 
     xexec_opts_t opts;
     memset(&opts, 0, sizeof(opts));
-    opts.pPath = DIRECTGATE_CLIENT_BIN;
+    opts.pPath = pPath;
     opts.ppArgv = pArgv;
     opts.ppEnv = aEnv;
     opts.pWorkDir = pTty->pRoot;
@@ -1915,9 +2185,21 @@ static int cli_run_env(const tty_t *pTty, const char *const *pArgs, const char *
     return pResult->bTimedOut ? -2 : pResult->nExitCode;
 }
 
+static int cli_run_env(const tty_t *pTty, const char *const *pArgs, const char *pInput, size_t nInput,
+                       const char *const *pExtraEnv, xexec_result_t *pResult)
+{
+    return cli_run_full(pTty, pArgs, NULL, pInput, nInput, pExtraEnv, pResult);
+}
+
 static int cli_run(const tty_t *pTty, const char *const *pArgs, const char *pInput, size_t nInput, xexec_result_t *pResult)
 {
-    return cli_run_env(pTty, pArgs, pInput, nInput, NULL, pResult);
+    return cli_run_full(pTty, pArgs, NULL, pInput, nInput, NULL, pResult);
+}
+
+/* dg with its stdin opened from a path: a file or a device, which no event loop watches the way it watches a pipe */
+static int cli_run_stdin(const tty_t *pTty, const char *const *pArgs, const char *pStdinPath, xexec_result_t *pResult)
+{
+    return cli_run_full(pTty, pArgs, pStdinPath, NULL, 0, NULL, pResult);
 }
 
 static const char* out_of(const xbyte_buffer_t *pBuffer)
@@ -1925,23 +2207,22 @@ static const char* out_of(const xbyte_buffer_t *pBuffer)
     return pBuffer->pData != NULL ? (const char*)pBuffer->pData : "";
 }
 
-/* dg started in the background, for the cases that signal it while it runs. */
-static int cli_spawn(const tty_t *pTty, const char *const *pArgs, xexec_t *pExec)
+/* dg started in the background, for the cases that signal it while it runs. Its stdin is /dev/null, or opened from
+   pStdinPath when one is given. */
+static int cli_spawn_from(const tty_t *pTty, const char *const *pArgs, const char *pStdinPath, xexec_t *pExec)
 {
-    char *pArgv[32];
-    size_t n = 0;
-    pArgv[n++] = (char*)DIRECTGATE_CLIENT_BIN;
-    for (size_t i = 0; pArgs[i] != NULL && n + 1 < sizeof(pArgv) / sizeof(pArgv[0]); i++) pArgv[n++] = (char*)pArgs[i];
-    pArgv[n] = NULL;
+    char *pArgv[40];
+    const char *pPath = cli_argv(pArgv, sizeof(pArgv) / sizeof(pArgv[0]), pArgs, pStdinPath);
 
-    char sHome[600], sCert[600];
+    char sHome[600], sCert[600], sStdin[600];
     snprintf(sHome, sizeof(sHome), "HOME=%s", pTty->pRoot);
     snprintf(sCert, sizeof(sCert), "SSL_CERT_FILE=%s", pTty->pCert);
-    char *aEnv[] = { sHome, sCert, (char*)"PATH=/usr/bin:/bin", NULL };
+    snprintf(sStdin, sizeof(sStdin), "DG_STDIN=%s", pStdinPath != NULL ? pStdinPath : "");
+    char *aEnv[] = { sHome, sCert, (char*)"PATH=/usr/bin:/bin", pStdinPath != NULL ? sStdin : NULL, NULL };
 
     xexec_opts_t opts;
     memset(&opts, 0, sizeof(opts));
-    opts.pPath = DIRECTGATE_CLIENT_BIN;
+    opts.pPath = pPath;
     opts.ppArgv = pArgv;
     opts.ppEnv = aEnv;
     opts.pWorkDir = pTty->pRoot;
@@ -1950,10 +2231,21 @@ static int cli_spawn(const tty_t *pTty, const char *const *pArgs, xexec_t *pExec
     return XExec_Spawn(pExec, &opts) == XSTDOK;
 }
 
+static int cli_spawn(const tty_t *pTty, const char *const *pArgs, xexec_t *pExec)
+{
+    return cli_spawn_from(pTty, pArgs, NULL, pExec);
+}
+
 static int wait_atomic(xatomic_t *pFlag, uint32_t nTimeoutMs)
 {
     for (uint32_t nWaited = 0; nWaited < nTimeoutMs && !XSYNC_ATOMIC_GET(pFlag); nWaited += 10) usleep(10000);
     return XSYNC_ATOMIC_GET(pFlag) != 0;
+}
+
+static int wait_count(xatomic_t *pCount, xatomic_t nWant, uint32_t nTimeoutMs)
+{
+    for (uint32_t nWaited = 0; nWaited < nTimeoutMs && XSYNC_ATOMIC_GET(pCount) < nWant; nWaited += 10) usleep(10000);
+    return XSYNC_ATOMIC_GET(pCount) >= nWant;
 }
 
 /* Reads a spawned client's stdout until pText has appeared in it, bounded by time rather than by reads */
@@ -2982,6 +3274,476 @@ static int scenario_remote(tty_t *pTty, const char *pCfg, const char *pRoot)
     return 0;
 }
 
+/* ---- stdin that no event loop takes: a file, /dev/null, a directory, an endless device, a descriptor ---- */
+
+/*
+    A pipe, a socket and a terminal sit in dg's event loop; any other stdin is
+    read on the loop's passes instead, by a terminal, a command and a session
+    alike. A test of its own: its floods cost more under valgrind than the
+    whole run has to spare.
+*/
+static int scenario_stdin(tty_t *pTty, const char *pCfg, const char *pRoot)
+{
+    /* A client key of its own, authorized on the device: nothing here has a terminal to type a password on */
+    char sKey[256];
+    snprintf(sKey, sizeof(sKey), "%s/.config/directgate/auth/key.json", pRoot);
+
+    directgate_client_key_t key;
+    CHECK(DirectGate_KeyAuth_KeyGenerate(&key) && DirectGate_KeyAuth_KeySave(&key, sKey) &&
+        DirectGate_KeyAuth_Base64Encode(key.clientPub, sizeof(key.clientPub), g_cli.sAuthorizedKey,
+            sizeof(g_cli.sAuthorizedKey)), "make the client key, and authorize it");
+    DirectGate_KeyAuth_KeyCleanse(&key);
+
+    /* ---- a terminal ---- */
+
+    const char *keyed[] = { "-c", pCfg, "-k", sKey, CLI_DEVICE_ID, NULL };
+
+    /* A terminal whose stdin is a file: what it holds is typed once the session is signed in, and its end leaves the
+       terminal open, as a pipe's does - what was typed may end it, or the host */
+    reset_outputs();
+    char sTyped[600];
+    snprintf(sTyped, sizeof(sTyped), "%s/typed.txt", pRoot);
+    write_file(sTyped, CLI_TYPED "\r");
+    pTty->pStdinPath = sTyped;
+    int bStarted = tty_start(pTty, keyed, XTRUE);
+    pTty->pStdinPath = NULL;
+    CHECK(bStarted, "start a key login whose stdin is a file");
+    CHECK(wait_flag(&g_cli.bTypedSeen, 20000, pTty), "what the file holds reaches the session once it is signed in");
+    CHECK(wait_flag(&g_cli.bPongSeen, 20000, pTty), "and the session goes on after the file ended");
+    XSYNC_ATOMIC_SET(&g_cli.bSendClose, 1);
+    CHECK(tty_finish(pTty, 10000) == 0, "a session the host closes ends the client cleanly");
+    unlink(sTyped);
+
+    /* One it cannot read: the terminal says so, and stays open as for an input that ended */
+    reset_outputs();
+    pTty->pStdinPath = "/";
+    bStarted = tty_start(pTty, keyed, XTRUE);
+    pTty->pStdinPath = NULL;
+    CHECK(bStarted, "start a key login whose stdin is a directory");
+    CHECK(tty_expect(pTty, "Cannot read the terminal's input", 20000), "the terminal says it cannot read its input");
+    CHECK(tty_expect(pTty, CLI_GREETING, 20000), "and the session is open all the same");
+    XSYNC_ATOMIC_SET(&g_cli.bSendClose, 1);
+    CHECK(tty_finish(pTty, 10000) == 0, "until the host closes it");
+
+    /* A stdin with nothing to read yet - an eventfd, which no path opens again - holds nothing up:
+       no read waits on it, the session goes direct, and what the host sends over the data channel arrives */
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.eFault, FAULT_P2P);
+    int nEvent = eventfd(0, EFD_CLOEXEC);
+    CHECK(nEvent >= 0, "make a stdin that has nothing to read");
+    pTty->nStdinFd = nEvent;
+    pTty->bStdinFd = XTRUE;
+    bStarted = tty_start(pTty, keyed, XTRUE);
+    pTty->bStdinFd = XFALSE;
+    close(nEvent);
+    CHECK(bStarted, "start a key login whose stdin has nothing to read");
+    CHECK(wait_flag(&g_cli.bRtcConnected, 30000, pTty), "the session goes direct all the same");
+    CHECK(tty_expect(pTty, CLI_GREETING, 20000), "and what the host sends over the data channel reaches it");
+    XSYNC_ATOMIC_SET(&g_cli.bSendClose, 1);
+    CHECK(tty_finish(pTty, 10000) == 0, "until the host closes it");
+
+    /* An endless one into a terminal that went direct is read only as fast as the data channel takes it: /dev/zero,
+       and dg's memory stays where it was however much goes through. ASan holds on to what is freed: there it runs. */
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.eFault, FAULT_P2P);
+    XSYNC_ATOMIC_SET(&g_cli.bTermFlood, 1);
+    pTty->pStdinPath = "/dev/zero";
+    bStarted = tty_start(pTty, keyed, XTRUE);
+    pTty->pStdinPath = NULL;
+    CHECK(bStarted, "start a key login whose stdin is /dev/zero");
+    CHECK(wait_flag(&g_cli.bRtcConnected, 30000, pTty), "the session goes direct");
+    xatomic_t nDirect = XSYNC_ATOMIC_GET(&g_cli.nTermBytes);
+    CHECK(wait_count(&g_cli.nTermBytes, nDirect + 1024L * 1024L, 60000), "what it reads goes to the host");
+    long nTermRssBefore = proc_rss_kb(pTty->nPid);
+    CHECK(wait_count(&g_cli.nTermBytes, nDirect + 4L * 1024L * 1024L, 60000), "and goes on going");
+    long nTermRssAfter = proc_rss_kb(pTty->nPid);
+    XSYNC_ATOMIC_SET(&g_cli.bSendClose, 1);
+    CHECK(tty_finish(pTty, 10000) == 0, "until the host closes the session");
+#ifndef CLI_SMOKE_ASAN
+    if (nTermRssAfter - nTermRssBefore >= 3L * 1024L)
+        fprintf(stderr, "client_e2e_smoke: rss %ld kB -> %ld kB\n", nTermRssBefore, nTermRssAfter);
+    CHECK(nTermRssBefore > 0 && nTermRssAfter > 0 && nTermRssAfter - nTermRssBefore < 3L * 1024L,
+        "dg reads no further ahead than the data channel takes: 3 MB more went through, and its memory stayed put");
+#else
+    (void)nTermRssBefore;
+    (void)nTermRssAfter;
+#endif
+
+    /* ---- a command, and a session: their offers are the host's to meet ---- */
+
+    XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 1);
+    XSYNC_ATOMIC_SET(&g_cli.bOfferExec, 1);
+
+    xexec_result_t res;
+    int nCode = 0;
+    const char *echo[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "echo-input", NULL };
+
+    /* A file redirected to stdin reaches the command whole, and /dev/null is its end of file at once - with nothing on
+       stderr but the command's own. Neither can sit in an event loop as a pipe does: dg reads them on its passes. */
+    char sStdinFile[600];
+    const char *pFileText = "file line one\nfile line two\n";
+    snprintf(sStdinFile, sizeof(sStdinFile), "%s/stdin.txt", pRoot);
+    write_file(sStdinFile, pFileText);
+
+    reset_outputs();
+    nCode = cli_run_stdin(pTty, echo, sStdinFile, &res);
+    CHECK(nCode == 7 && g_cli.bExecStdin && strcmp(out_of(&res.output), pFileText) == 0,
+        "a file redirected to stdin reaches the command in full");
+    CHECK(strcmp(out_of(&res.errors), "warn\n") == 0, "and dg adds nothing of its own to stderr");
+    XExec_ResultClear(&res);
+    unlink(sStdinFile);
+
+    reset_outputs();
+    nCode = cli_run_stdin(pTty, echo, "/dev/null", &res);
+    CHECK(nCode == 7 && g_cli.bExecStdin && res.output.nUsed == 0, "a command whose stdin is /dev/null reads its end at once");
+    CHECK(strcmp(out_of(&res.errors), "warn\n") == 0, "and dg adds nothing of its own to stderr");
+    XExec_ResultClear(&res);
+
+    /* A stdin that cannot be read - a directory - is never taken for an end of file: the command would take what it
+       got for the whole of its input */
+    reset_outputs();
+    nCode = cli_run_stdin(pTty, echo, "/", &res);
+    CHECK(nCode == 255 && strstr(out_of(&res.errors), "dg: exec: cannot read stdin") != NULL,
+        "a stdin that cannot be read fails the operation, and dg says why");
+    CHECK(res.output.nUsed == 0 && strstr(out_of(&res.errors), "warn") == NULL, "and the command is never told its input ended");
+    XExec_ResultClear(&res);
+
+    /* More than the route may hold at once (DIRECTGATE_REMOTE_TX_WINDOW): read in turns, it arrives whole and in order */
+    char sFloodFile[600];
+    snprintf(sFloodFile, sizeof(sFloodFile), "%s/flood.bin", pRoot);
+    uint8_t *pFlood = (uint8_t*)malloc(CLI_FLOOD_BYTES);
+    CHECK(pFlood != NULL, "make a lot of input");
+    for (size_t i = 0; i < CLI_FLOOD_BYTES; i++) pFlood[i] = flood_byte(i);
+    int bWritten = write_bytes(sFloodFile, pFlood, CLI_FLOOD_BYTES);
+    free(pFlood);
+    CHECK(bWritten, "write it to a file");
+
+    reset_outputs();
+    const char *feed[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "check-input", NULL };
+    nCode = cli_run_stdin(pTty, feed, sFloodFile, &res);
+    CHECK(nCode == 6 && strlen(out_of(&res.errors)) == 0, "a file larger than the window arrives whole");
+    XExec_ResultClear(&res);
+    unlink(sFloodFile);
+
+    /* An endless stdin is read only as fast as the route takes it: /dev/zero into a command behind a slow link - the
+       relay, whose socket the host reads at about 16 MB a second - and dg's memory stays where it was, however much
+       goes through. ASan holds on to what is freed, so there it only runs. */
+    xexec_t sinking;
+    const char *sink[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "sink", NULL };
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.eRtcMode, HOST_RTC_REFUSE);
+    XSYNC_ATOMIC_SET(&g_cli.nSinkBytes, 0);
+    CHECK(cli_spawn_from(pTty, sink, "/dev/zero", &sinking), "start a command fed from /dev/zero");
+    CHECK(wait_count(&g_cli.nSinkBytes, 2L * 1024L * 1024L, 60000), "its input streams to the device");
+    long nRssBefore = proc_rss_kb(sinking.nPid);
+    CHECK(wait_count(&g_cli.nSinkBytes, 10L * 1024L * 1024L, 60000), "and goes on streaming");
+    long nRssAfter = proc_rss_kb(sinking.nPid);
+    int bKilled = XExec_Kill(&sinking, SIGINT) == XSTDOK;
+    int bEnded = bKilled && XExec_Wait(&sinking, 20000) == XSTDOK;
+    int nSinkExit = sinking.nExitCode;
+    XExec_Close(&sinking);
+    XSYNC_ATOMIC_SET(&g_cli.eRtcMode, HOST_RTC_ANSWER);
+
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nRemoteRtcMsgs) == 0, "all of it went over the relay");
+#ifndef CLI_SMOKE_ASAN
+    if (nRssAfter - nRssBefore >= 6L * 1024L) fprintf(stderr, "client_e2e_smoke: rss %ld kB -> %ld kB\n", nRssBefore, nRssAfter);
+    CHECK(nRssBefore > 0 && nRssAfter > 0 && nRssAfter - nRssBefore < 6L * 1024L,
+        "dg reads no further ahead than the route takes: 8 MB more went through, and its memory stayed where it was");
+#else
+    (void)nRssBefore;
+    (void)nRssAfter;
+#endif
+    CHECK(bEnded && nSinkExit == 130, "Ctrl-C ends it as it ends any command");
+
+    /* Requests from a file, as a shell's < gives them: read one line ahead of the operation that runs, a blank line
+       skipped, the last one taken without its newline, and the session ends with them */
+    char sRequests[600];
+    snprintf(sRequests, sizeof(sRequests), "%s/requests.jsonl", pRoot);
+    write_file(sRequests, "{\"argv\":[\"exec\",\"" CLI_DEVICE_ID "\",\"echo-input\"],\"stdin\":\"fed\\n\"}\n\n"
+        "{\"argv\":[\"exec\",\"" CLI_DEVICE_ID "\",\"fail\",\"3\"]}");
+
+    reset_outputs();
+    const char *fromFile[] = { "session", "-c", pCfg, CLI_DEVICE_ID, NULL };
+    nCode = cli_run_stdin(pTty, fromFile, sRequests, &res);
+    const char *pAnswers = "{\"ready\":true}\n{\"exitCode\":7,\"stdout\":4,\"stderr\":5,\"truncated\":false}\nfed\nwarn\n"
+        "{\"exitCode\":3,\"stdout\":0,\"stderr\":0,\"truncated\":false}\n";
+    int bAnswered = nCode == 0 && strcmp(out_of(&res.output), pAnswers) == 0;
+    if (!bAnswered)
+        fprintf(stderr, "---- session stdout ----\n%s\n---- stderr ----\n%s\n", out_of(&res.output), out_of(&res.errors));
+    XExec_ResultClear(&res);
+    unlink(sRequests);
+    CHECK(bAnswered, "a session reads its requests from a file and answers every one of them");
+
+    reset_outputs();
+    nCode = cli_run_stdin(pTty, fromFile, "/", &res);
+    CHECK(nCode == 255 && strstr(out_of(&res.errors), "Cannot read the session's requests") != NULL,
+        "a session whose requests cannot be read fails, and says why");
+    XExec_ResultClear(&res);
+
+    XSYNC_ATOMIC_SET(&g_cli.bOfferExec, 0);
+    XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 0);
+    return 0;
+}
+
+/* ---- port forwarding: a port on this machine reaching one on the device ---- */
+
+/* A loopback listener standing in for the service on the device */
+static int fwd_listen(uint16_t *pPort)
+{
+    int nFd = socket(AF_INET, SOCK_STREAM, 0);
+    if (nFd < 0) return -1;
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t nLen = sizeof(addr);
+
+    if (bind(nFd, (struct sockaddr*)&addr, sizeof(addr)) < 0 || listen(nFd, 16) < 0 ||
+        getsockname(nFd, (struct sockaddr*)&addr, &nLen) < 0)
+    {
+        close(nFd);
+        return -1;
+    }
+
+    *pPort = ntohs(addr.sin_port);
+    return nFd;
+}
+
+static int fwd_accept(int nListener, uint32_t nTimeoutMs)
+{
+    struct pollfd pfd = { nListener, POLLIN, 0 };
+    if (poll(&pfd, 1, (int)nTimeoutMs) <= 0) return -1;
+    return accept(nListener, NULL, NULL);
+}
+
+static int fwd_connect(uint16_t nPort)
+{
+    int nFd = socket(AF_INET, SOCK_STREAM, 0);
+    if (nFd < 0) return -1;
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(nPort);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (connect(nFd, (struct sockaddr*)&addr, sizeof(addr)) == 0) return nFd;
+    close(nFd);
+    return -1;
+}
+
+/* Reads exactly pText from a socket, then - with bEof - its end of file; bounded by time */
+static int fwd_expect(int nFd, const char *pText, xbool_t bEof, uint32_t nTimeoutMs)
+{
+    size_t nLength = strlen(pText), nDone = 0;
+    uint64_t nDeadline = XTime_GetMonoMs() + nTimeoutMs;
+    char sBuffer[256];
+
+    while (XTime_GetMonoMs() < nDeadline)
+    {
+        struct pollfd pfd = { nFd, POLLIN, 0 };
+        if (poll(&pfd, 1, 50) <= 0) continue;
+
+        ssize_t nRead = recv(nFd, sBuffer, nDone < nLength ? nLength - nDone : sizeof(sBuffer), 0);
+        if (nRead < 0 && errno == EINTR) continue;
+        if (nRead == 0) return bEof && nDone == nLength;
+        if (nRead < 0 || nDone + (size_t)nRead > nLength || memcmp(sBuffer, pText + nDone, (size_t)nRead)) return 0;
+
+        nDone += (size_t)nRead;
+        if (nDone == nLength && !bEof) return 1;
+    }
+
+    return 0;
+}
+
+/* The first line a spawned client prints on stdout */
+static int read_stdout_line(xexec_t *pExec, char *pLine, size_t nSize, uint32_t nTimeoutMs)
+{
+    uint64_t nDeadline = XTime_GetMonoMs() + nTimeoutMs;
+    size_t nUsed = 0;
+    pLine[0] = '\0';
+
+    while (strchr(pLine, '\n') == NULL && nUsed < nSize - 1 && XTime_GetMonoMs() < nDeadline)
+    {
+        struct pollfd pfd = { pExec->nStdOut, POLLIN, 0 };
+        if (poll(&pfd, 1, 50) <= 0) continue;
+
+        ssize_t nRead = read(pExec->nStdOut, pLine + nUsed, 1);
+        if (nRead < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+        if (nRead <= 0) break;
+
+        nUsed += (size_t)nRead;
+        pLine[nUsed] = '\0';
+    }
+
+    return strchr(pLine, '\n') != NULL;
+}
+
+/* What a spawned client wrote to stderr, once it has exited */
+static void read_stderr(xexec_t *pExec, char *pText, size_t nSize)
+{
+    size_t nUsed = 0;
+    pText[0] = '\0';
+
+    while (pExec->nStdErr >= 0 && nUsed < nSize - 1)
+    {
+        struct pollfd pfd = { pExec->nStdErr, POLLIN, 0 };
+        if (poll(&pfd, 1, 1000) <= 0) break;
+
+        ssize_t nRead = read(pExec->nStdErr, pText + nUsed, nSize - 1 - nUsed);
+        if (nRead < 0 && errno == EINTR) continue;
+        if (nRead <= 0) break;
+
+        nUsed += (size_t)nRead;
+        pText[nUsed] = '\0';
+    }
+}
+
+/* dg forwards a port, the bytes go both ways and each side's end of file reaches the other; a signal ends it with 0 */
+static int fwd_round_trip(tty_t *pTty, const char *pCfg, const char *pSpec, int nTarget, uint16_t nTargetPort, int nSignal,
+                          char *pErrors, size_t nErrors)
+{
+    xexec_t exec;
+    const char *args[] = { "forward", "-c", pCfg, CLI_DEVICE_ID, pSpec, NULL };
+    CHECK(cli_spawn(pTty, args, &exec), "start dg forward");
+
+    char sLine[256], sExpected[64];
+    unsigned int nPort = 0;
+    snprintf(sExpected, sizeof(sExpected), " -> localhost:%u\n", (unsigned)nTargetPort);
+    CHECK(read_stdout_line(&exec, sLine, sizeof(sLine), 30000), "dg prints where it listens, once the device agreed");
+    CHECK(sscanf(sLine, "127.0.0.1:%u", &nPort) == 1 && nPort > 0 && nPort < 65536 && strstr(sLine, sExpected) != NULL,
+        "the line names the local address, the port the system chose, and the target");
+
+    int nApp = fwd_connect((uint16_t)nPort);
+    CHECK(nApp >= 0, "an application connects to the forwarded port");
+    int nConn = fwd_accept(nTarget, 30000);
+    CHECK(nConn >= 0, "the device connects to the target");
+
+    CHECK(send(nApp, "ping", 4, MSG_NOSIGNAL) == 4 && fwd_expect(nConn, "ping", XFALSE, 30000),
+        "the application's bytes reach the target");
+    CHECK(send(nConn, "pong", 4, MSG_NOSIGNAL) == 4 && fwd_expect(nApp, "pong", XFALSE, 30000),
+        "the target's answer reaches the application");
+    CHECK(shutdown(nApp, SHUT_WR) == 0 && fwd_expect(nConn, "", XTRUE, 30000),
+        "the application's end of file reaches the target");
+    CHECK(send(nConn, "late", 4, MSG_NOSIGNAL) == 4 && fwd_expect(nApp, "late", XFALSE, 30000),
+        "the other direction carries on after it");
+    close(nConn);
+    CHECK(fwd_expect(nApp, "", XTRUE, 30000), "and the target's end of file reaches the application");
+    close(nApp);
+
+    CHECK(XExec_Kill(&exec, nSignal) == XSTDOK, "stop dg forward");
+    CHECK(XExec_Wait(&exec, 20000) == XSTDOK && exec.nExitCode == 0, "forwarding stopped by a signal is a success");
+    read_stderr(&exec, pErrors, nErrors);
+    XExec_Close(&exec);
+    return 0;
+}
+
+static int scenario_forward(tty_t *pTty, const char *pCfg, const char *pRoot)
+{
+    char sKey[256];
+    snprintf(sKey, sizeof(sKey), "%s/.config/directgate/auth/key.json", pRoot);
+
+    directgate_client_key_t key;
+    CHECK(DirectGate_KeyAuth_KeyGenerate(&key) && DirectGate_KeyAuth_KeySave(&key, sKey) &&
+        DirectGate_KeyAuth_Base64Encode(key.clientPub, sizeof(key.clientPub), g_cli.sAuthorizedKey,
+            sizeof(g_cli.sAuthorizedKey)), "make the client key, and authorize it for forwarding");
+    DirectGate_KeyAuth_KeyCleanse(&key);
+
+    uint16_t nTargetPort = 0;
+    int nTarget = fwd_listen(&nTargetPort);
+    CHECK(nTarget >= 0, "a target stands in for the service on the device");
+    XSYNC_ATOMIC_SET(&g_cli.nFwdAllowPort, nTargetPort);
+    XSYNC_ATOMIC_SET(&g_cli.bOfferExec, 1);
+
+    char sSpec[64], sDenied[64], sErrors[4096];
+    snprintf(sSpec, sizeof(sSpec), "0:localhost:%u", (unsigned)nTargetPort);
+    snprintf(sDenied, sizeof(sDenied), "0:localhost:%u", (unsigned)(nTargetPort == 1 ? 2 : 1));
+    xexec_result_t res;
+
+    /* An agent that does not offer forwarding is never asked for it */
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.bOfferForward, 0);
+    const char *noForward[] = { "forward", "-c", pCfg, CLI_DEVICE_ID, sSpec, NULL };
+    int nCode = cli_run(pTty, noForward, NULL, 0, &res);
+    CHECK(nCode == 255 && strstr(out_of(&res.errors), "cannot forward ports") != NULL,
+        "an agent without forwarding fails as dg's own failure, and says to update it");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nRemoteModes) == 0, "and forward mode is never asked for");
+    XExec_ResultClear(&res);
+    XSYNC_ATOMIC_SET(&g_cli.bOfferForward, 1);
+
+    /* A target the device's list does not allow: refused before anything listens */
+    reset_outputs();
+    const char *denied[] = { "forward", "-c", pCfg, CLI_DEVICE_ID, sDenied, NULL };
+    nCode = cli_run(pTty, denied, NULL, 0, &res);
+    CHECK(nCode == 255 && strstr(out_of(&res.errors), "allow list does not include it") != NULL,
+        "a target the device does not allow fails, and says why");
+    CHECK(strstr(out_of(&res.output), "->") == NULL, "nothing was listened on for it");
+    XExec_ResultClear(&res);
+
+    /* Over the data channel; Ctrl-C ends it */
+    reset_outputs();
+    if (fwd_round_trip(pTty, pCfg, sSpec, nTarget, nTargetPort, SIGINT, sErrors, sizeof(sErrors))) return 1;
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdRtcMsgs) > 0 && XSYNC_ATOMIC_GET(&g_cli.nFwdRelayMsgs) == 0,
+        "the streams go over the data channel, and none of them over the relay");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdViolations) == 0, "the client keeps to the protocol");
+    CHECK(strstr(sErrors, "through the relay") == NULL, "no word of the relay when the channel carries it");
+
+    /* On the relay, when the device cannot set WebRTC up: the same, with a word about it; SIGTERM ends it too */
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.eRtcMode, HOST_RTC_REFUSE);
+    if (fwd_round_trip(pTty, pCfg, sSpec, nTarget, nTargetPort, SIGTERM, sErrors, sizeof(sErrors))) return 1;
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdRelayMsgs) > 0 && XSYNC_ATOMIC_GET(&g_cli.nFwdRtcMsgs) == 0,
+        "without a channel the relay carries the streams");
+    CHECK(strstr(sErrors, "through the relay") != NULL, "and dg says the data goes through the relay");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdViolations) == 0, "the client keeps to the protocol on the relay too");
+
+    /* The channel goes while bytes flow: dg fails, and nothing of the streams moves over to the relay - where it
+       could reach the device ahead of what was lost with the channel */
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.bFwdDropOnData, 1);
+    xexec_t exec;
+    CHECK(cli_spawn(pTty, noForward, &exec), "start dg forward once more");
+    char sLine[256];
+    unsigned int nPort = 0;
+    CHECK(read_stdout_line(&exec, sLine, sizeof(sLine), 30000) && sscanf(sLine, "127.0.0.1:%u", &nPort) == 1,
+        "dg listens");
+
+    int nApp = fwd_connect((uint16_t)nPort);
+    CHECK(nApp >= 0, "an application connects");
+    int nConn = fwd_accept(nTarget, 30000);
+    CHECK(nConn >= 0, "the device connects to the target");
+
+    /* The application keeps writing as the channel goes, so that dg has bytes to send the moment it is gone */
+    char sChunk[1024];
+    memset(sChunk, 'f', sizeof(sChunk));
+    uint64_t nDeadline = XTime_GetMonoMs() + 30000;
+    int nExited = 0;
+    while (!nExited && XTime_GetMonoMs() < nDeadline)
+    {
+        struct pollfd pfd = { nApp, POLLOUT, 0 };
+        if (poll(&pfd, 1, 5) > 0 && (pfd.revents & POLLOUT)) send(nApp, sChunk, sizeof(sChunk), MSG_NOSIGNAL | MSG_DONTWAIT);
+
+        char sDrain[4096];
+        while (recv(nConn, sDrain, sizeof(sDrain), MSG_DONTWAIT) > 0) {}
+        nExited = XExec_Wait(&exec, 0) == XSTDOK;
+    }
+
+    CHECK(nExited && exec.nExitCode == 255, "forwarding whose data channel is lost fails");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdRelayMsgs) == 0, "and nothing of its streams moves to the relay");
+    XExec_Close(&exec);
+    close(nApp);
+    close(nConn);
+    close(nTarget);
+
+    /* The scenarios after this one sign in with the password, to a host that offers neither */
+    g_cli.sAuthorizedKey[0] = '\0';
+    XSYNC_ATOMIC_SET(&g_cli.bOfferForward, 0);
+    XSYNC_ATOMIC_SET(&g_cli.nFwdAllowPort, 0);
+    XSYNC_ATOMIC_SET(&g_cli.bOfferExec, 0);
+    return 0;
+}
+
 static int parse_login_url(const char *pScreen, uint16_t *pPort, char *pState, size_t nStateSize)
 {
     const char *pUrl = strstr(pScreen, "/cli-auth/start?");
@@ -3408,6 +4170,9 @@ static int scenario_bad_host(tty_t *pTty, const char *pCfg, const char *pRoot)
 
     CHECK(faulty_login(pTty, pCfg, FAULT_NOT_A_MESSAGE, NULL) != 0, "bytes that are no message fail the login");
     CHECK(strstr(pTty->sScreen, "Invalid protocol message") != NULL, "a frame that is no message is reported");
+
+    CHECK(faulty_login(pTty, pCfg, FAULT_BAD_FRAME, NULL) != 0, "a frame the WebSocket protocol forbids fails the login");
+    CHECK(strstr(pTty->sScreen, "Invalid or unsupported web socket frame") != NULL, "and it is reported");
 
     /* The host has to prove it holds the verifier; an "ok" alone is not enough. */
     CHECK(faulty_login(pTty, pCfg, FAULT_WRONG_M2, NULL) != 0, "a host that cannot prove itself fails the login");
@@ -4076,6 +4841,23 @@ static int worker_operations(tty_t *pTty, const char *pCfg, const char *pRoot)
         "piped input reaches the command and ends there");
     XExec_ResultClear(&res);
 
+    /* A file redirected to stdin and /dev/null take the kept connection the same way */
+    reset_outputs();
+    const char *pFileText = "file line one\nfile line two\n";
+    snprintf(sLocal, sizeof(sLocal), "%s/stdin.txt", pRoot);
+    write_file(sLocal, pFileText);
+    nCode = cli_run_stdin(pTty, echo, sLocal, &res);
+    unlink(sLocal);
+    CHECK(nCode == 7 && strcmp(out_of(&res.output), pFileText) == 0 && strcmp(out_of(&res.errors), "warn\n") == 0 &&
+        worker_reused(), "a file redirected to stdin reaches the command, and ends there");
+    XExec_ResultClear(&res);
+
+    reset_outputs();
+    nCode = cli_run_stdin(pTty, echo, "/dev/null", &res);
+    CHECK(nCode == 7 && res.output.nUsed == 0 && strcmp(out_of(&res.errors), "warn\n") == 0 && worker_reused(),
+        "so does /dev/null, as an end of file at once");
+    XExec_ResultClear(&res);
+
     reset_outputs();
     const char *slow[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "too", "slow", NULL };
     nCode = cli_run(pTty, slow, NULL, 0, &res);
@@ -4184,8 +4966,18 @@ static int worker_operations(tty_t *pTty, const char *pCfg, const char *pRoot)
     reset_outputs();
     const char *feed[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "check-input", NULL };
     nCode = cli_run(pTty, feed, pFlood, CLI_FLOOD_BYTES, &res);
-    free(pFlood);
     CHECK(nCode == 6 && worker_reused(), "a lot of input arrives whole");
+    XExec_ResultClear(&res);
+
+    snprintf(sLocal, sizeof(sLocal), "%s/flood.bin", pRoot);
+    int bWritten = write_bytes(sLocal, (const uint8_t*)pFlood, CLI_FLOOD_BYTES);
+    free(pFlood);
+    CHECK(bWritten, "write the same input to a file");
+
+    reset_outputs();
+    nCode = cli_run_stdin(pTty, feed, sLocal, &res);
+    unlink(sLocal);
+    CHECK(nCode == 6 && worker_reused(), "and from a file, more than the window arrives whole");
     XExec_ResultClear(&res);
 
     /* Ctrl-C goes to the command, and its exit leaves the connection as it was */
@@ -5033,6 +5825,9 @@ int main(int argc, char *argv[])
 {
     const char *pMode = argc > 1 ? argv[1] : "";
     xbool_t bWorkers = strncmp(pMode, "workers", 7) == 0;
+    xbool_t bForward = strcmp(pMode, "forward") == 0;
+    xbool_t bStdin = strcmp(pMode, "stdin") == 0;
+    xbool_t bWhole = !bWorkers && !bForward && !bStdin;
     workers_part_t eWorkersPart = WORKERS_USE;
     if (strcmp(pMode, "workers-ends") == 0) eWorkersPart = WORKERS_ENDS;
     if (strcmp(pMode, "workers-names") == 0) eWorkersPart = WORKERS_NAMES;
@@ -5099,27 +5894,35 @@ int main(int argc, char *argv[])
     tty.pRoot = sRoot;
     tty.pCert = tls.sCert;
 
-    int nResult = bWorkers ? 0 : scenario_password_session(&tty, sCfg);
-    if (!nResult && !bWorkers) nResult = scenario_keys(&tty, sCfg, sRoot);
+    int nResult = bWhole ? scenario_password_session(&tty, sCfg) : 0;
+    if (!nResult && bWhole) nResult = scenario_keys(&tty, sCfg, sRoot);
     if (!nResult && bWorkers)
     {
         XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 1);
         nResult = scenario_workers(&tty, sCfg, sRoot, eWorkersPart);
         XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 0);
     }
-    if (!nResult && !bWorkers)
+    if (!nResult && bForward)
+    {
+        /* Forwarding meets a host that answers its offer too: over a real data channel, then without one */
+        XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 1);
+        nResult = scenario_forward(&tty, sCfg, sRoot);
+        XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 0);
+    }
+    if (!nResult && bStdin) nResult = scenario_stdin(&tty, sCfg, sRoot);
+    if (!nResult && bWhole)
     {
         /* Remote operations meet a host that answers their offers: their data runs over a real data channel */
         XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 1);
         nResult = scenario_remote(&tty, sCfg, sRoot);
         XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 0);
     }
-    if (!nResult && !bWorkers) nResult = scenario_login(&tty, sAcctCfg, sRoot);
-    if (!nResult && !bWorkers) nResult = scenario_failures(&tty, sCfg, sRoot);
-    if (!nResult && !bWorkers) nResult = scenario_bad_host(&tty, sCfg, sRoot);
-    if (!nResult && !bWorkers) nResult = scenario_direct(&tty, sCfg);
-    if (!nResult && !bWorkers) nResult = scenario_local(&tty, sCfg, sRoot);
-    if (!nResult && !bWorkers) nResult = scenario_client_edges(&tty, sCfg, sRoot);
+    if (!nResult && bWhole) nResult = scenario_login(&tty, sAcctCfg, sRoot);
+    if (!nResult && bWhole) nResult = scenario_failures(&tty, sCfg, sRoot);
+    if (!nResult && bWhole) nResult = scenario_bad_host(&tty, sCfg, sRoot);
+    if (!nResult && bWhole) nResult = scenario_direct(&tty, sCfg);
+    if (!nResult && bWhole) nResult = scenario_local(&tty, sCfg, sRoot);
+    if (!nResult && bWhole) nResult = scenario_client_edges(&tty, sCfg, sRoot);
 
     if (nResult != 0)
     {
@@ -5138,6 +5941,7 @@ int main(int argc, char *argv[])
     XSYNC_ATOMIC_SET(&g_cli.bStop, 1);
     XThread_Join(&thread);
     host_rtc_stop();
+    host_fwd_stop();
     XAPI_Destroy(&g_cli.api);
     webrtc_cleanup_settled();
 

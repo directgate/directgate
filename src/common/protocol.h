@@ -49,7 +49,8 @@ typedef enum {
     DIRECTGATE_PKG_VERIFY,
     DIRECTGATE_PKG_WEBRTC,
     DIRECTGATE_PKG_ADMIN,
-    DIRECTGATE_PKG_EXEC
+    DIRECTGATE_PKG_EXEC,
+    DIRECTGATE_PKG_FORWARD
 } directgate_pkg_type_t;
 
 typedef struct directgate_pkg_header_ {
@@ -62,7 +63,7 @@ typedef struct directgate_pkg_header_ {
 
 typedef struct directgate_pkg_auth_ {
     const char *pAction;
-    const char *pMethod;       /* "srp" (default) or "key" */
+    const char *pMethod;         /* "srp" (default) or "key" */
     const char *pDeviceId;
     /* SRP-specific */
     const char *pA;
@@ -87,6 +88,7 @@ typedef struct directgate_pkg_auth_ {
     xbool_t bPreLogon;           /* Agent result: only "desktop" mode is available. */
     xbool_t bExec;               /* Agent result: the agent runs non-interactive commands (mode "exec"). */
     xbool_t bRemote;             /* Agent result: the agent keeps remote sessions (mode "remote"). */
+    xbool_t bForward;            /* Agent result: the agent forwards connections (mode "forward"); a hint only */
 } directgate_pkg_auth_t;
 
 typedef struct directgate_pkg_verify_ {
@@ -212,6 +214,23 @@ typedef struct directgate_pkg_exec_ {
     xbool_t bTruncated;             /* exit: output past outputMax was dropped */
 } directgate_pkg_exec_t;
 
+/* Port forwarding (session mode "forward"): connections the device opens for the client and the bytes of each, see
+   docs/protocol.md. A number field that is present but not a whole number in range is reported, never read as 0. */
+typedef struct directgate_pkg_forward_ {
+    directgate_pkg_data_t data;     /* data: the stream's bytes */
+    const char *pAction;            /* ready, check, checked, open, opened, data, window, eof, close */
+    const char *pHost;              /* check, open: the address to connect to, numeric or "localhost" */
+    const char *pStatus;            /* checked, opened: ok or failed */
+    const char *pReason;            /* checked and opened that failed, close: why */
+    uint32_t nStream;               /* open .. close: the stream, chosen by the client */
+    uint32_t nRef;                  /* check, checked: which request the answer is for */
+    uint32_t nPort;                 /* check, open: 1 to 65535, 0 when missing or out of range */
+    uint32_t nWindow;               /* open, opened: credit granted for the other side's first bytes */
+    uint32_t nBytes;                /* window: credit added */
+    uint32_t nStreams;              /* ready: streams one session may have open at once */
+    xbool_t bBadNumber;
+} directgate_pkg_forward_t;
+
 typedef struct directgate_pkg_ {
     directgate_pkg_header_t header;
     xjson_t jsonHeader;
@@ -298,6 +317,9 @@ xjson_obj_t* DirectGate_Proto_BuildManager(const char *pAction, const char *pSta
 
 xjson_obj_t* DirectGate_Proto_BuildExec(const char *pAction, const char *pStatus,
                                         const char *pReason, uint32_t nSessionId);
+
+/* A "forward" header with its action and, when not 0, its stream: the caller adds what the action carries */
+xjson_obj_t* DirectGate_Proto_BuildForward(const char *pAction, uint32_t nStream, uint32_t nSessionId);
 
 xjson_obj_t* DirectGate_Proto_BuildAdmin(const char *pAction, const char *pClientPub,
                                          const char *pStatus, const char *pReason,

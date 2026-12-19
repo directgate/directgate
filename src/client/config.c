@@ -103,28 +103,29 @@ static const directgate_help_line_t g_helpLines[] = {
 
     HELP_HEAD("KEYS - DEVICES WITHOUT A PASSWORD"),
     HELP_ITEM("-g [-k <file>]", "Make a client key, then exit"),
-    HELP_ITEM("-A -d <device> [-k <file>]", "Authorize the key on a device, then exit; the"),
-    HELP_MORE("device's password is asked this once"),
-    HELP_ITEM("   -S <scope>", "with -A: only exec, files, terminal or desktop,"),
-    HELP_MORE("comma separated; full, the default, is all of them"),
+    HELP_ITEM("-A -d <device> [-k <file>]", "Authorize the key on a device, then exit;"),
+    HELP_MORE("the device's password is asked this once"),
+    HELP_ITEM("   -S <scope>", "with -A: only exec, files, terminal, desktop"),
+    HELP_MORE("or forward, comma separated; full, the default,"),
+    HELP_MORE("is all of them"),
     HELP_ITEM("   -L <label>", "with -A: what the device lists the key as"),
-    HELP_ITEM("-k <file>", "Use this key, and never a password. Without -k the"),
-    HELP_MORE("default key is tried first, when there is one"),
+    HELP_ITEM("-k <file>", "Use this key, and never a password. Without -k"),
+    HELP_MORE("the default key is tried first, when there is one"),
     HELP_HINT("Without a terminal dg never asks for a password: scripts and AI agents need a key."),
 
     HELP_HEAD("REMOTE OPERATIONS - ONE, THEN EXIT, AS SSH AND SCP DO"),
     HELP_ITEM("exec [-t <sec>] [-C <dir>] [-o <size>] <device> <command...>", "Run a command. Its stdout and stderr stay apart,"),
-    HELP_MORE("piped stdin goes to it, and dg exits with its code."),
+    HELP_MORE("stdin goes to it, and dg exits with its code."),
     HELP_MORE("The words after the device are the command's own;"),
     HELP_MORE("-- may separate them"),
     HELP_ITEM("   -t <sec>", "kill the command after this many seconds"),
     HELP_ITEM("   -C <dir>", "run it in this directory"),
     HELP_ITEM("   -o <size>", "keep at most this much of each stream (K, M, G);"),
     HELP_MORE("the rest is dropped on the device"),
-    HELP_ITEM("cp [-f] <device>:<path> <local>", "Download a file. <local> may be a directory, or -"),
+    HELP_ITEM("cp [-f] <device>:<path> <local>", "Download a file. <local> may be a directory, or"),
     HELP_MORE("for stdout"),
     HELP_ITEM("cp [-f] <local> <device>:<path>", "Upload a file. <local> may be - for stdin; a path"),
-    HELP_MORE("that ends in / is a directory: the file keeps its name"),
+    HELP_MORE("that ends in / is a directory: file keeps its name"),
     HELP_ITEM("cp -r [-f] <from> <to>", "Copy a directory and all in it, either way; links"),
     HELP_MORE("are copied as links"),
     HELP_ITEM("ls [-j] <device>:<path>", "List a directory, -j as JSON"),
@@ -138,6 +139,8 @@ static const directgate_help_line_t g_helpLines[] = {
     HELP_ITEM("disconnect [<device>]", "End the connection kept open to a device, or all of"),
     HELP_MORE("them: see WORKERS"),
     HELP_ITEM("session [-t <sec>] <device>", "Many operations on one connection: see SESSION"),
+    HELP_ITEM("forward <device> <spec...>", "Reach ports on the device from local ones, until"),
+    HELP_MORE("Ctrl-C: see FORWARD"),
     HELP_ITEM("mcp [--root <dir>]", "Serve these operations to an AI agent: see MCP"),
     HELP_HINT("<device>:<path> is on the device, and absolute. Any other path is local, C:\\dir too;"),
     HELP_HINT("./a:b names a local file whose name holds a colon."),
@@ -146,20 +149,20 @@ static const directgate_help_line_t g_helpLines[] = {
 
     HELP_HEAD("EXIT CODES AND OUTPUT"),
     HELP_ITEM("0", "Done"),
-    HELP_ITEM("1", "A file operation was refused, by the device or by a"),
-    HELP_MORE("local file in the way"),
+    HELP_ITEM("1", "A file operation was refused, by the device or by"),
+    HELP_MORE("a local file in the way"),
     HELP_ITEM("255", "dg failed: arguments, sign-in, connection, device"),
     HELP_ITEM("exec", "The command's own code; 128+N when signal N ended"),
     HELP_MORE("it, 137 when -t did"),
     HELP_HINT("stdout carries only the result - output, a file, a listing; dg's own words go to stderr."),
 
     HELP_HEAD("WORKERS - LINUX AND MACOS, OFF UNTIL TURNED ON"),
-    HELP_TEXT("With this in the config file, the first remote operation leaves its connection open in the"),
-    HELP_TEXT("background, with a worker, and the next ones on that device use it: no new sign-in, no"),
-    HELP_TEXT("password again."),
+    HELP_TEXT("With this in the config file, the first remote operation leaves its connection open in"),
+    HELP_TEXT("the background, with a worker, and the next ones on that device use it: no new sign-in,"),
+    HELP_TEXT("no password again."),
     HELP_CODE("\"workers\": {\"count\": 2, \"idleSec\": 300, \"maxSec\": 1800}", ""),
-    HELP_TEXT("count is how many there may be for all devices together, 16 at most. 0 turns them off, and"),
-    HELP_TEXT("so does \"enabled\": false beside it. A worker ends after idleSec seconds without an"),
+    HELP_TEXT("count is how many there may be for all devices together, 16 at most. 0 turns them off,"),
+    HELP_TEXT("and so does \"enabled\": false beside it. A worker ends after idleSec seconds without an"),
     HELP_TEXT("operation, after maxSec in all (both 1800 at most), and at dg disconnect and dg logout."),
     HELP_TEXT("It serves one operation at a time: another one meanwhile starts a worker too. With count"),
     HELP_TEXT("of them there, the longest idle one ends to make room, and with none idle the operation"),
@@ -175,6 +178,20 @@ static const directgate_help_line_t g_helpLines[] = {
     HELP_TEXT("(text, for exec and cp -) and \"max\" (bytes kept of each stream, 16M at most) may be"),
     HELP_TEXT("added. It ends at end of input, after 10 minutes idle (-t: fewer seconds) or after 30"),
     HELP_TEXT("minutes in all."),
+
+    HELP_HEAD("FORWARD - dg forward <device> <spec...>"),
+    HELP_TEXT("dg listens here, and each connection that comes is made on the device to the target."),
+    HELP_TEXT("Up to 16 specs, as ssh -L takes them, IPv6 addresses in brackets:"),
+    HELP_ITEM("<port>", "127.0.0.1:<port> reaches localhost:<port>"),
+    HELP_ITEM("<local port>:<port>", "... from another local port; 0: any free one"),
+    HELP_ITEM("<local port>:<host>:<port>", "... to an address the device reaches"),
+    HELP_ITEM("<bind>:<local port>:<host>:<port>", "... listening on <bind>: localhost, * or an IP"),
+    HELP_ITEM("<path>:[<host>:]<port>", "... on a local socket, private to you (not Windows)"),
+    HELP_TEXT("<host> is localhost or an IP address: the device resolves no names. It connects only"),
+    HELP_TEXT("where its operator's allow list lets it - localhost unless it says more - and every"),
+    HELP_TEXT("target is checked before anything listens. Once it does, stdout has a line for each spec:"),
+    HELP_CODE("  127.0.0.1:15432 -> localhost:5432", ""),
+    HELP_TEXT("It runs until Ctrl-C or SIGTERM, which exit 0; 255 when it fails or the device is lost."),
 
     HELP_HEAD("MCP - dg mcp [--root <dir>] [-c <file>] [-k <file>] [-a <url>] [-w <url>]"),
     HELP_TEXT("Serves list_devices, exec, list_directory, read_file, write_file, upload, download,"),
@@ -215,6 +232,7 @@ static const directgate_help_line_t g_helpLines[] = {
     HELP_CODE("dg cp -r ./site homelab:/srv/", "upload a directory into /srv"),
     HELP_CODE("dg mv homelab:/tmp/build ./build", "move it here, once it is verified"),
     HELP_CODE("dg ls -j homelab:/etc", "a listing, as JSON"),
+    HELP_CODE("dg forward homelab 15432:5432", "its PostgreSQL at 127.0.0.1:15432"),
     HELP_CODE("dg -g && dg -A -d homelab -S exec,files", "a key for scripts: commands and files")
 };
 
@@ -860,7 +878,8 @@ XSTATUS DirectGate_ParseArgs(directgate_cfg_t *pCfg, int argc, char *argv[])
             case 'S':
                 if (!DirectGate_KeyScope_Parse(optarg, &pCfg->nAddKeyScope))
                 {
-                    fprintf(stderr, "dg: -S takes full, or any of exec, files, terminal and desktop, separated by commas\n");
+                    fprintf(stderr, "dg: -S takes full, or any of exec, files, "
+                        "terminal,  desktop and forward, separated by  commas\n");
                     return XSTDEXC;
                 }
                 pCfg->bAddKeyScope = XTRUE;
@@ -973,10 +992,13 @@ XSTATUS DirectGate_ParseArgs(directgate_cfg_t *pCfg, int argc, char *argv[])
 
     if (eRemoteOp != DIRECTGATE_REMOTE_NONE)
     {
-        /* exec and session take their device first - unless -d already named it - the file operations in
+        /* exec, session and forward take their device first - unless -d already named it - the file operations in
            <device>:<path> */
         int nArg = optind;
-        xbool_t bDeviceFirst = (eRemoteOp == DIRECTGATE_REMOTE_EXEC || eRemoteOp == DIRECTGATE_REMOTE_SESSION) ? XTRUE : XFALSE;
+        xbool_t bDeviceFirst = (eRemoteOp == DIRECTGATE_REMOTE_EXEC ||
+                                eRemoteOp == DIRECTGATE_REMOTE_SESSION ||
+                                eRemoteOp == DIRECTGATE_REMOTE_FORWARD) ? XTRUE : XFALSE;
+
         if (bDeviceFirst && !xstrused(pCfg->sDeviceQuery))
         {
             if (nArg >= argc || !xstrused(argv[nArg]))

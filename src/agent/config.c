@@ -758,6 +758,7 @@ void DirectGate_InitConfig(directgate_cfg_t *pCfg)
     pCfg->desktop.bElevatedInput = XTRUE;
     pCfg->desktop.bLockScreen = XTRUE;
     pCfg->desktop.bPreLogon = XTRUE;
+    DirectGate_FwdPolicy_Init(&pCfg->forward);
 
     pCfg->nKAInterval = DIRECTGATE_KA_INTERVAL_SEC;
     pCfg->bRotateAgentKey = XFALSE;
@@ -796,6 +797,54 @@ void DirectGate_InitConfig(directgate_cfg_t *pCfg)
 #endif
 
     DirectGate_SetDefaultConfigPath(pCfg);
+}
+
+static void DirectGate_AddForwardRule(directgate_cfg_t *pCfg, xjson_obj_t *pItem)
+{
+    const char *pText = (pItem != NULL && pItem->nType == XJSON_TYPE_STRING) ? XJSON_GetString(pItem) : NULL;
+    if (pText == NULL)
+    {
+        xlogw("Ignoring a forward.allow entry that is not a string: cfg(%s)", pCfg->sCfgPath);
+        return;
+    }
+
+    char sError[XSTR_TINY] = { 0 };
+    XSTATUS nStatus = DirectGate_FwdPolicy_AddText(&pCfg->forward, pText, sError, sizeof(sError));
+
+    if (nStatus == XSTDNON)
+    {
+        xlogw("Ignoring a forward.allow entry past the first %u: cfg(%s), entry(%.64s)",
+            DIRECTGATE_FWD_RULES_MAX, pCfg->sCfgPath, pText);
+    }
+    else if (nStatus != XSTDOK)
+    {
+        xlogw("Ignoring a forward.allow entry, it allows nothing: cfg(%s), entry(%.64s), reason(%s)",
+            pCfg->sCfgPath, pText, sError);
+    }
+}
+
+/* An "allow" given replaces the default list - an empty one allows nothing. A single string is taken as a list of
+   one: the operator who wrote it meant that entry, not the default. */
+static void DirectGate_LoadForwardConfig(directgate_cfg_t *pCfg, xjson_obj_t *pForward)
+{
+    pCfg->forward.bConfigured = XTRUE;
+
+    xjson_obj_t *pEnabled = XJSON_GetObject(pForward, "enabled");
+    if (pEnabled != NULL) pCfg->forward.bEnabled = XJSON_GetBool(pEnabled);
+
+    xjson_obj_t *pAllow = XJSON_GetObject(pForward, "allow");
+    if (pAllow == NULL) return;
+
+    DirectGate_FwdPolicy_ClearRules(&pCfg->forward);
+
+    if (pAllow->nType != XJSON_TYPE_ARRAY)
+    {
+        DirectGate_AddForwardRule(pCfg, pAllow);
+        return;
+    }
+
+    size_t nCount = XJSON_GetArrayLength(pAllow);
+    for (size_t i = 0; i < nCount; i++) DirectGate_AddForwardRule(pCfg, XJSON_GetArrayItem(pAllow, i));
 }
 
 xbool_t DirectGate_LoadConfig(directgate_cfg_t *pCfg, const char *pPath)
@@ -870,6 +919,9 @@ xbool_t DirectGate_LoadConfig(directgate_cfg_t *pCfg, const char *pPath)
         if (pPreLogon != NULL) pCfg->desktop.bPreLogon = XJSON_GetBool(pPreLogon);
     }
 
+    xjson_obj_t *pForward = XJSON_GetObject(pRoot, "forward");
+    if (pForward != NULL && pForward->nType == XJSON_TYPE_OBJECT) DirectGate_LoadForwardConfig(pCfg, pForward);
+
     xjson_obj_t *pEnroll = XJSON_GetObject(pRoot, "enrollment");
     if (pEnroll != NULL && pEnroll->nType == XJSON_TYPE_OBJECT)
     {
@@ -877,8 +929,7 @@ xbool_t DirectGate_LoadConfig(directgate_cfg_t *pCfg, const char *pPath)
         if (xstrused(pApiUrl)) xstrncpy(pCfg->enroll.sApiUrl, sizeof(pCfg->enroll.sApiUrl), pApiUrl);
 
         const char *pOrganizationId = XJSON_GetString(XJSON_GetObject(pEnroll, "organizationId"));
-        if (xstrused(pOrganizationId))
-            xstrncpy(pCfg->enroll.sOrganizationId, sizeof(pCfg->enroll.sOrganizationId), pOrganizationId);
+        if (xstrused(pOrganizationId)) xstrncpy(pCfg->enroll.sOrganizationId, sizeof(pCfg->enroll.sOrganizationId), pOrganizationId);
 
         const char *pAccToken = XJSON_GetString(XJSON_GetObject(pEnroll, "accessToken"));
         if (xstrused(pAccToken)) xstrncpy(pCfg->enroll.sAccessToken, sizeof(pCfg->enroll.sAccessToken), pAccToken);
@@ -1082,6 +1133,20 @@ xbool_t DirectGate_SaveConfig(const directgate_cfg_t *pCfg)
         XJSON_AddBool(pDesktop, "elevatedInput", pCfg->desktop.bElevatedInput);
         XJSON_AddBool(pDesktop, "lockScreen", pCfg->desktop.bLockScreen);
         XJSON_AddBool(pDesktop, "preLogon", pCfg->desktop.bPreLogon);
+    }
+
+    /* The operator's own, written back as it was read: never the defaults, which a later version may change */
+    xjson_obj_t *pForward = pCfg->forward.bConfigured ? XJSON_GetOrCreateObject(pRoot, "forward", 1) : NULL;
+    if (pForward != NULL)
+    {
+        XJSON_AddBool(pForward, "enabled", pCfg->forward.bEnabled);
+        xjson_obj_t *pAllow = pCfg->forward.bTextSet ? XJSON_GetOrCreateArray(pForward, "allow", 1) : NULL;
+
+        for (uint32_t i = 0; pAllow != NULL && i < pCfg->forward.nTextCount; i++)
+        {
+            xjson_obj_t *pItem = XJSON_NewString(pAllow->pPool, NULL, pCfg->forward.sText[i]);
+            if (pItem != NULL) XJSON_AddObject(pAllow, pItem);
+        }
     }
 
     if (xstrused(pCfg->enroll.sApiUrl) ||

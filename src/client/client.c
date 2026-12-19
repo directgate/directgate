@@ -30,6 +30,7 @@
 #include "websock.h"
 #include "webrtc.h"
 #include "remote.h"
+#include "forward.h"
 #include "login.h"
 #include "worker.h"
 #include "relay.h"
@@ -149,6 +150,7 @@ typedef struct directgate_client_ctx_ {
     xbyte_buffer_t serveStdin;
     directgate_remote_req_t serveReq;
     XSOCKET nStdinFd;               /* The event loop's copy of stdin, while registered */
+    xbool_t bStdinDirect;           /* stdin the event loop cannot watch (a file, /dev/null): read on its passes instead */
 
     /* An operation on a worker's connection (worker.h): pWsSession is then the link to that process, which
        adds the counter, encrypts and routes. Everything else is as on a connection of its own. */
@@ -564,6 +566,12 @@ static int DirectGate_Client_Transfer_SendCb(xjson_obj_t *pHeader, const uint8_t
     XCHECK((pCli != NULL), XSTDERR);
     XCHECK((pHeader != NULL), XSTDERR);
 
+    /* Forwarded streams that started on the data channel go over it or not at all: carried by the relay once the
+       channel went, a message could reach the device ahead of bytes lost with the channel - a hole in a stream,
+       or an end of file that cuts it short unnoticed. The agent holds its side to the same rule. */
+    if (pCli->bChannelUsed && pCli->pRemote != NULL && pCli->pRemote->pForward != NULL &&
+        !DirectGate_WebRTC_IsConnected(&pCli->webrtc)) return XSTDERR;
+
     int nStatus = DirectGate_Client_SendMsg(pCli, pHeader, pPayload, nLen);
     return (nStatus >= 0) ? XSTDOK : XSTDERR;
 }
@@ -800,7 +808,16 @@ static int DirectGate_Client_BeginRemote(directgate_ctx_t *pCli)
     pCli->bChannelUsed = (!pCli->bRelayOnly && DirectGate_WebRTC_IsConnected(&pCli->webrtc)) ? XTRUE : XFALSE;
     if (pCli->pWorker != NULL) return DirectGate_Client_WorkerReady(pCli);
     if (pCli->bServe) return DirectGate_Client_ServeReady(pCli);
-    if (DirectGate_Remote_Start(pCli->pRemote) != XSTDOK) return DirectGate_Client_EndRemote(pCli);
+
+    /* A forward's sockets go on this event loop, and it says when its data takes the slower relay */
+    pCli->pRemote->pApi = pCli->pWsSession != NULL ? pCli->pWsSession->pApi : NULL;
+    pCli->pRemote->bRelayRoute = pCli->bChannelUsed ? XFALSE : XTRUE;
+
+    if (DirectGate_Remote_Start(pCli->pRemote) != XSTDOK)
+        return DirectGate_Client_EndRemote(pCli);
+
+    /* A forward runs until it is stopped: Ctrl-C or SIGTERM is that, and ends it as done */
+    if (pCli->pRemote->pReq->eOp == DIRECTGATE_REMOTE_FORWARD) g_bRemoteSignals = 1;
 
     /* Input is read only once the command exists to take it: nothing typed or piped is dropped meanwhile */
     if (pCli->pRemote->pReq->eOp == DIRECTGATE_REMOTE_EXEC)
@@ -862,9 +879,9 @@ static int DirectGate_Client_StartSession(directgate_ctx_t *pCli, const directga
 
     if (pCli->pRemote != NULL)
     {
-        /* The mode first: the agent sets WebRTC up for a session only once its mode is active. A command for an agent
-           that runs none fails here, with no channel set up for it. */
-        if (DirectGate_Remote_OpenMode(pCli->pRemote, pCli->nSessionId, pAuth->bExec, pAuth->bRemote) != XSTDOK)
+        /* The mode first: the agent sets WebRTC up for a session only once its mode is active.
+           A command for an agent that runs none fails here, with no channel set up for it. */
+        if (DirectGate_Remote_OpenMode(pCli->pRemote, pCli->nSessionId, pAuth->bExec, pAuth->bRemote, pAuth->bForward) != XSTDOK)
         {
             g_bFinish = XTRUE;
             return XAPI_DISCONNECT;
@@ -1417,6 +1434,7 @@ static int DirectGate_Client_DispatchRemote(directgate_ctx_t *pCli, directgate_p
     switch (pMsg->header.eType)
     {
         case DIRECTGATE_PKG_EXEC:
+        case DIRECTGATE_PKG_FORWARD:
         case DIRECTGATE_PKG_MANAGER:
         case DIRECTGATE_PKG_FILE:
         case DIRECTGATE_PKG_ERROR:
@@ -1906,39 +1924,14 @@ static int DirectGate_Client_HandshakeResponse(xapi_ctx_t *pCtx, xapi_session_t 
     return XAPI_CONTINUE;
 }
 
-static int DirectGate_Client_HandleStdin(xapi_session_t *pSession)
+/* What was read from stdin goes where this run takes it: a session's requests, a remote command's input,
+   or what is typed into the terminal. nRead 0 is its end, and XAPI_DISCONNECT ends the reading of it. */
+static int DirectGate_Client_TakeStdin(directgate_ctx_t *pCli, const uint8_t *pData, size_t nRead)
 {
-    XCHECK((pSession != NULL), XAPI_DISCONNECT);
-    XCHECK((pSession->pSessionData != NULL), XAPI_DISCONNECT);
-
-    directgate_ctx_t *pCli = (directgate_ctx_t*)pSession->pSessionData;
-    XCHECK((pCli->pWsSession != NULL), XAPI_DISCONNECT);
-
-    /* One read per wakeup: the poll is level triggered, so whatever is left fires again, and a second read in a
-       row would block the whole loop whenever stdin is not in non-blocking mode (it is not a tty, raw mode was
-       never entered). */
-    uint8_t sBuffer[XSTR_BIG];
-#ifdef _WIN32
-    int nRead = recv(g_nStdinBridge[0], (char*)sBuffer, (int)sizeof(sBuffer), 0);
-#else
-    ssize_t nRead = read(STDIN_FILENO, sBuffer, sizeof(sBuffer));
-#endif
-
     if (nRead == 0 && pCli->pRemote == NULL)
     {
         g_bFinish = XTRUE;
         return XAPI_CONTINUE;
-    }
-
-    if (nRead < 0)
-    {
-#ifdef _WIN32
-        int nError = WSAGetLastError();
-        if (nError == WSAEINTR || nError == WSAEWOULDBLOCK) return XAPI_CONTINUE;
-#else
-        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return XAPI_CONTINUE;
-#endif
-        return XAPI_DISCONNECT;
     }
 
     /* A session's requests: kept until a line is complete, a bounded amount at a time */
@@ -1950,8 +1943,8 @@ static int DirectGate_Client_HandleStdin(xapi_session_t *pSession)
             return XAPI_DISCONNECT;
         }
 
-        if (pCli->serveIn.nUsed + (size_t)nRead > DIRECTGATE_REMOTE_REQUEST_MAX ||
-            XByteBuffer_Add(&pCli->serveIn, sBuffer, (size_t)nRead) <= 0)
+        if (pCli->serveIn.nUsed + nRead > DIRECTGATE_REMOTE_REQUEST_MAX ||
+            XByteBuffer_Add(&pCli->serveIn, pData, nRead) <= 0)
         {
             xloge("A session request is larger than %u bytes", DIRECTGATE_REMOTE_REQUEST_MAX);
             pCli->nServeExit = DIRECTGATE_REMOTE_EXIT_FAILED;
@@ -1962,8 +1955,8 @@ static int DirectGate_Client_HandleStdin(xapi_session_t *pSession)
         return XAPI_CONTINUE;
     }
 
-    /* A remote command's input: registered only once it runs. End of file closes this copy of stdin, and the
-       command reads its own end of file; the session goes on until the command exits. */
+    /* A remote command's input: read only once it runs. End of file ends the reading of stdin,
+       and the command reads its own end of file; the session goes on until the command exits. */
     if (pCli->pRemote != NULL)
     {
         if (nRead == 0)
@@ -1972,7 +1965,7 @@ static int DirectGate_Client_HandleStdin(xapi_session_t *pSession)
             return XAPI_DISCONNECT;
         }
 
-        return DirectGate_Remote_SendInput(pCli->pRemote, sBuffer, (size_t)nRead) == XSTDOK ? XAPI_CONTINUE : XAPI_DISCONNECT;
+        return DirectGate_Remote_SendInput(pCli->pRemote, pData, nRead) == XSTDOK ? XAPI_CONTINUE : XAPI_DISCONNECT;
     }
 
     if (!pCli->pWsSession->bHandshakeDone) return XAPI_CONTINUE;
@@ -1991,7 +1984,136 @@ static int DirectGate_Client_HandleStdin(xapi_session_t *pSession)
         return XAPI_CONTINUE;
     }
 
-    return DirectGate_Client_SendData(pCli, sBuffer, (size_t)nRead) < 0 ? XAPI_DISCONNECT : XAPI_CONTINUE;
+    return DirectGate_Client_SendData(pCli, pData, nRead) < 0 ? XAPI_DISCONNECT : XAPI_CONTINUE;
+}
+
+/* stdin is over, read to its end or failed: a session takes no more requests, and a remote command reads end of file */
+static void DirectGate_Client_EndStdin(directgate_ctx_t *pCli)
+{
+    if (pCli->bServe) pCli->bServeEof = XTRUE;
+    else if (pCli->pRemote != NULL && !g_bFinish) DirectGate_Remote_SendEof(pCli->pRemote);
+}
+
+/* Reads a stdin the event loop cannot watch, never waiting for it: -1 with EAGAIN when it has nothing yet. A file or
+   /dev/null always has something, if only its end; any other device is asked first, so the loop never blocks on it. */
+static int DirectGate_Client_ReadDirect(uint8_t *pBuffer, size_t nSize)
+{
+#ifdef _WIN32
+    /* The pump thread reads every kind of stdin there: none is read this way */
+    (void)pBuffer;
+    (void)nSize;
+    errno = EBADF;
+    return -1;
+#else
+    struct pollfd pfd = { STDIN_FILENO, POLLIN, 0 };
+    int nReady = poll(&pfd, 1, 0);
+    if (nReady == 0) errno = EAGAIN;
+    if (nReady <= 0) return -1;
+
+    return (int)read(STDIN_FILENO, pBuffer, nSize);
+#endif
+}
+
+/* What the route of this run's messages holds unsent, decided as DirectGate_Client_SendMsg decides it: the data
+   channel's buffer while the channel carries them, else the relay socket's - or the link's to a worker */
+static size_t DirectGate_Client_GetQueued(const directgate_ctx_t *pCli)
+{
+    if (!pCli->bLink && !pCli->bRelayOnly && DirectGate_WebRTC_IsConnected(&pCli->webrtc))
+    {
+        int nBuffered = DirectGate_WebRTC_GetBufferedAmount(&pCli->webrtc);
+        return nBuffered > 0 ? (size_t)nBuffered : 0;
+    }
+
+    return pCli->pWsSession != NULL ? pCli->pWsSession->txBuffer.nUsed : 0;
+}
+
+/*
+    A stdin the event loop cannot watch (bStdinDirect) is read on its passes
+    instead. A session's requests are read one line ahead of the operation
+    that runs; anything else while the route it takes holds less than the
+    window, as an upload is read - nQueued is what that route holds. A pipe
+    or a terminal is read on its own events, by DirectGate_Client_HandleStdin.
+*/
+static void DirectGate_Client_PumpStdin(directgate_ctx_t *pCli, size_t nQueued)
+{
+    for (int nRound = 0; nRound < 64 && pCli->bStdinDirect && !g_bFinish; nRound++)
+    {
+        if (pCli->bServe)
+        {
+            const xbyte_buffer_t *pIn = &pCli->serveIn;
+            if (pCli->bServeBusy || (pIn->nUsed && memchr(pIn->pData, '\n', pIn->nUsed) != NULL)) return;
+        }
+        else if (nQueued >= DIRECTGATE_REMOTE_TX_WINDOW || DirectGate_Remote_IsDone(pCli->pRemote)) return;
+
+        uint8_t sBuffer[XFILE_CHUNK_SIZE];
+        int nRead = DirectGate_Client_ReadDirect(sBuffer, sizeof(sBuffer));
+        if (nRead < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return;
+
+        /* An error is never taken for an end of file, which would hand the command input cut short as if whole:
+           the command's operation fails, so does a session, and a terminal reads no more of it */
+        if (nRead < 0)
+        {
+            const char *pError = strerror(errno);
+            char sReason[XSTR_MID];
+            xstrncpyf(sReason, sizeof(sReason), "cannot read stdin: %s", pError);
+
+            if (pCli->bServe)
+            {
+                xloge("Cannot read the session's requests: %s", pError);
+                pCli->nServeExit = DIRECTGATE_REMOTE_EXIT_FAILED;
+                g_bFinish = XTRUE;
+            }
+            else if (pCli->pRemote != NULL) DirectGate_Remote_Abort(pCli->pRemote, sReason);
+            else xloge("Cannot read the terminal's input: %s", pError);
+        }
+
+        /* A terminal's input that ends is closed as a pipe's is, and the terminal stays open: what was typed may end it */
+        int nStatus = XAPI_DISCONNECT;
+        if (nRead > 0 || (nRead == 0 && pCli->pRemote != NULL))
+            nStatus = DirectGate_Client_TakeStdin(pCli, sBuffer, (size_t)nRead);
+
+        if (nRead > 0 && nStatus != XAPI_DISCONNECT)
+        {
+            nQueued += (size_t)nRead;
+            continue;
+        }
+
+        pCli->bStdinDirect = XFALSE;
+        if (nStatus == XAPI_DISCONNECT) DirectGate_Client_EndStdin(pCli);
+        return;
+    }
+}
+
+static int DirectGate_Client_HandleStdin(xapi_session_t *pSession)
+{
+    XCHECK((pSession != NULL), XAPI_DISCONNECT);
+    XCHECK((pSession->pSessionData != NULL), XAPI_DISCONNECT);
+
+    directgate_ctx_t *pCli = (directgate_ctx_t*)pSession->pSessionData;
+    XCHECK((pCli->pWsSession != NULL), XAPI_DISCONNECT);
+
+    /* One read per wakeup: the poll is level triggered, so whatever is left fires again, and a second read in a
+       row would block the whole loop whenever stdin is not in non-blocking mode (it is not a tty, raw mode was
+       never entered). */
+    uint8_t sBuffer[XSTR_BIG];
+#ifdef _WIN32
+    int nRead = recv(g_nStdinBridge[0], (char*)sBuffer, (int)sizeof(sBuffer), 0);
+#else
+    ssize_t nRead = read(STDIN_FILENO, sBuffer, sizeof(sBuffer));
+#endif
+
+    if (nRead < 0)
+    {
+#ifdef _WIN32
+        int nError = WSAGetLastError();
+        if (nError == WSAEINTR || nError == WSAEWOULDBLOCK) return XAPI_CONTINUE;
+#else
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return XAPI_CONTINUE;
+#endif
+        return XAPI_DISCONNECT;
+    }
+
+    return DirectGate_Client_TakeStdin(pCli, sBuffer, (size_t)nRead);
 }
 
 /* From the worker that keeps the connection: the device's messages, already decrypted, and the connection's end */
@@ -2137,10 +2259,7 @@ static int DirectGate_Client_DestroySession(xapi_ctx_t *pCtx, xapi_session_t *pS
             if (pSession->sock.nFD == pCli->nStdinFd)
             {
                 pCli->nStdinFd = XSOCK_INVALID;
-
-                /* A session's stdin carries its requests, not a command's input: its end is the end of them */
-                if (pCli->bServe) pCli->bServeEof = XTRUE;
-                else if (pCli->pRemote != NULL && !g_bFinish) DirectGate_Remote_SendEof(pCli->pRemote);
+                DirectGate_Client_EndStdin(pCli);
             }
         }
 
@@ -2199,7 +2318,9 @@ static int DirectGate_Client_DestroySession(xapi_ctx_t *pCtx, xapi_session_t *pS
 static int DirectGate_Client_ServiceSession(directgate_ctx_t *pCli)
 {
     if (!pCli->bServeReady) return XAPI_CONTINUE;
+    DirectGate_Client_PumpStdin(pCli, 0);
     DirectGate_Client_ServeNext(pCli);
+
     if (g_bFinish) return XAPI_DISCONNECT;
     if (pCli->bServeBusy) return XAPI_CONTINUE;
 
@@ -2218,15 +2339,21 @@ static int DirectGate_Client_ServiceSession(directgate_ctx_t *pCli)
 }
 
 /* How long the loop may sleep. A data channel draining says nothing, so an upload on it is paced by the loop - as the
-   agent paces its own downloads; every other wake-up is an event, or the 100 ms the loop has always kept. */
+   agent paces its own downloads - and so are forwarded connections the transport holds back, on either route: they
+   resume below a low water, which no event marks. Every other wake-up is an event, or the 100 ms the loop has always
+   kept. */
 static int DirectGate_Client_GetWaitMs(const directgate_ctx_t *pCli)
 {
     if (pCli != NULL && pCli->pWorker != NULL) return DirectGate_Worker_GetWaitMs(pCli->pWorker);
 
-    xbool_t bChannelUpload = (pCli != NULL && pCli->pRemote != NULL && pCli->bChannelUsed &&
-        DirectGate_Remote_IsSending(pCli->pRemote)) ? XTRUE : XFALSE;
+    const directgate_remote_t *pRemote = pCli != NULL ? pCli->pRemote : NULL;
+    xbool_t bPaced = (pRemote != NULL && (pCli->bChannelUsed || pRemote->pForward != NULL) &&
+        DirectGate_Remote_IsSending(pRemote)) ? XTRUE : XFALSE;
 
-    return bChannelUpload ? DIRECTGATE_CLIENT_TRANSFER_WAIT_MS : DIRECTGATE_CLIENT_LOOP_WAIT_MS;
+    /* A command's stdin read on the passes, not on events, is paced the same way while the channel carries it */
+    if (pRemote != NULL && pCli->bChannelUsed && pCli->bStdinDirect && !pCli->bServe) bPaced = XTRUE;
+
+    return bPaced ? DIRECTGATE_CLIENT_TRANSFER_WAIT_MS : DIRECTGATE_CLIENT_LOOP_WAIT_MS;
 }
 
 /* Every pass of a worker: whoever started it may have gone before the connection was made, the connection may have
@@ -2296,6 +2423,7 @@ static int DirectGate_Client_ServiceRemote(directgate_ctx_t *pCli)
         int nBuffered = pCli->bChannelUsed ? DirectGate_WebRTC_GetBufferedAmount(&pCli->webrtc) : 0;
         size_t nQueued = pCli->bChannelUsed ? (nBuffered > 0 ? (size_t)nBuffered : 0) : pCli->pWsSession->txBuffer.nUsed;
         DirectGate_Remote_Pump(pRemote, nQueued);
+        if (!pCli->bServe) DirectGate_Client_PumpStdin(pCli, nQueued);
     }
 
     if (pCli->bServe) return DirectGate_Client_ServiceSession(pCli);
@@ -2333,6 +2461,10 @@ static int DirectGate_Client_Tick(xapi_ctx_t *pCtx)
         xlogt("Tick event: advancing active file transfer");
         DirectGate_Transfer_SendNext(&pCli->transfer, DirectGate_Client_Transfer_SendCb, pCli);
     }
+
+    /* A terminal's stdin that the event loop cannot watch is read once it is signed in: before, input is dropped */
+    if (pCli != NULL && pCli->bStdinDirect && pCli->bAuthDone && pCli->pWsSession != NULL)
+        DirectGate_Client_PumpStdin(pCli, DirectGate_Client_GetQueued(pCli));
 
 #ifdef _WIN32
     /*
@@ -2385,6 +2517,10 @@ static int DirectGate_Client_ServiceCallback(xapi_ctx_t *pCtx, xapi_session_t *p
     const directgate_ctx_t *pOwner = (const directgate_ctx_t*)pCtx->pApi->pUserCtx;
     if (pOwner != NULL && DirectGate_Worker_Owns(pOwner->pWorker, pSession))
         return DirectGate_Worker_OnEvent(pOwner->pWorker, pCtx, pSession);
+
+    /* A forward's listeners and the connections they took */
+    if (pOwner != NULL && DirectGate_Forward_Owns(pOwner->pRemote, pSession))
+        return DirectGate_Forward_OnEvent(pOwner->pRemote, pCtx, pSession);
 
     switch (pCtx->eCbType)
     {
@@ -2843,6 +2979,18 @@ static XSTATUS DirectGate_Client_Prepare(directgate_ctx_t *pCli, directgate_cfg_
     return nStatus == XSTDOK ? DirectGate_Client_PrepareSecret(pCli, pCfg, &device) : nStatus;
 }
 
+#ifndef _WIN32
+/* A pipe, a socket and a terminal sit in the event loop. epoll takes no file, no directory and no device that is not a
+   terminal - /dev/null is the common one (EPERM) - and those are read on the loop's passes: DirectGate_Client_PumpStdin */
+static xbool_t DirectGate_Client_IsStdinPollable(void)
+{
+    struct stat st;
+    if (fstat(STDIN_FILENO, &st) != 0) return XTRUE;
+    if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return XTRUE;
+    return (S_ISCHR(st.st_mode) && isatty(STDIN_FILENO)) ? XTRUE : XFALSE;
+}
+#endif
+
 static XSTATUS DirectGate_Client_OpenStdin(directgate_ctx_t *pCli, xapi_t *pApi)
 {
     xapi_endpoint_t stdinEndpt;
@@ -2880,6 +3028,12 @@ static XSTATUS DirectGate_Client_OpenStdin(directgate_ctx_t *pCli, xapi_t *pApi)
 
     stdinEndpt.nFD = g_nStdinBridge[0];
 #else
+    if (!DirectGate_Client_IsStdinPollable())
+    {
+        pCli->bStdinDirect = XTRUE;
+        return XSTDOK;
+    }
+
     int nStdinFd = dup(STDIN_FILENO);
     if (nStdinFd < 0)
     {
@@ -3544,7 +3698,11 @@ int main(int argc, char* argv[])
     xbool_t bPrepared = XFALSE;
     XSTATUS nOnWorker = XSTDNON;
 
-    if (DIRECTGATE_WORKERS_SUPPORTED && args.workers.bEnabled && bRemote && args.remote.eOp != DIRECTGATE_REMOTE_SESSION)
+    /* Not a session or a forward: both are long-lived connections of their own, nothing a worker would hand on */
+    xbool_t bOneShot = (args.remote.eOp != DIRECTGATE_REMOTE_SESSION &&
+                        args.remote.eOp != DIRECTGATE_REMOTE_FORWARD) ? XTRUE : XFALSE;
+
+    if (DIRECTGATE_WORKERS_SUPPORTED && args.workers.bEnabled && bRemote && bOneShot)
         nOnWorker = DirectGate_Client_RunOnWorker(&client, &args, &account, &bPrepared);
 
     nStatus = (nOnWorker != XSTDNON || bPrepared) ? XSTDOK : DirectGate_Client_Prepare(&client, &args, &account);

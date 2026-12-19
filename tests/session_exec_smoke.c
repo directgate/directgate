@@ -790,6 +790,35 @@ int main(void)
         replies_clear(&replies);
     }
 
+    /* ---- a command its own signal ends: one the agent has a name for is named, any other told by its code ------- */
+    {
+        static const struct {
+            uint32_t nSessionId;
+            const char *pCommand;
+            const char *pSignal;
+            int nExitCode;
+        } selfSignals[] = {
+            { 36, "kill -HUP $$", "HUP", 128 + SIGHUP },
+            { 37, "kill -PIPE $$", "PIPE", 128 + SIGPIPE },
+            { 38, "kill -USR1 $$", "", 128 + SIGUSR1 }
+        };
+
+        for (size_t i = 0; i < XARR_SIZE(selfSignals); i++)
+        {
+            uint32_t nSessionId = selfSignals[i].nSessionId;
+            directgate_session_t *pSession = exec_session(&fix, nSessionId, sRoot);
+            CHECK(pSession != NULL, "an exec session for a command that signals itself");
+            xjson_obj_t *pStart = exec_start(nSessionId, selfSignals[i].pCommand, NULL, 0, XFALSE);
+            CHECK(deliver(&fix, pStart, XTRUE, NULL, 0) == XAPI_CONTINUE, "a command that signals itself is accepted");
+            CHECK(run_until_exit(&fix, &api, &replies, 20000), "the command that signals itself ends");
+            CHECK(!strcmp(replies.sSignal, selfSignals[i].pSignal) && replies.nExitCode == selfSignals[i].nExitCode &&
+                !replies.bTimedOut, "the exit names a signal the agent knows, and gives the code of one it does not");
+            DirectGate_SessionMgr_Remove(&fix.conn.mgr, pSession);
+            collect(&fix, &replies);
+            replies_clear(&replies);
+        }
+    }
+
     /* ---- output held open by something the command started does not hold up the exit ---------------------- */
     {
         directgate_session_t *pSession = exec_session(&fix, 33, sRoot);

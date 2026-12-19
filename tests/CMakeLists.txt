@@ -151,18 +151,19 @@ if(OPENSSL_VERSION VERSION_GREATER_EQUAL "3.0")
 endif()
 
 # Agent tests that also compile specific agent sources.
-directgate_smoke(enroll_smoke        ${AGENT_DIR}/config.c ${AGENT_DIR}/enroll.c)
-directgate_smoke(enroll_edge_smoke   ${AGENT_DIR}/config.c ${AGENT_DIR}/enroll.c)
-directgate_smoke(enroll_transport_smoke ${AGENT_DIR}/config.c ${AGENT_DIR}/enroll.c)
-directgate_smoke(enroll_api_smoke    ${AGENT_DIR}/config.c ${AGENT_DIR}/enroll.c)
-directgate_smoke(enroll_guards_smoke ${AGENT_DIR}/config.c)
+directgate_smoke(enroll_smoke        ${AGENT_DIR}/config.c ${AGENT_DIR}/fwdpolicy.c ${AGENT_DIR}/enroll.c)
+directgate_smoke(enroll_edge_smoke   ${AGENT_DIR}/config.c ${AGENT_DIR}/fwdpolicy.c ${AGENT_DIR}/enroll.c)
+directgate_smoke(enroll_transport_smoke ${AGENT_DIR}/config.c ${AGENT_DIR}/fwdpolicy.c ${AGENT_DIR}/enroll.c)
+directgate_smoke(enroll_api_smoke    ${AGENT_DIR}/config.c ${AGENT_DIR}/fwdpolicy.c ${AGENT_DIR}/enroll.c)
+directgate_smoke(enroll_guards_smoke ${AGENT_DIR}/config.c ${AGENT_DIR}/fwdpolicy.c)
 set_tests_properties(enroll_api_smoke PROPERTIES SKIP_RETURN_CODE 77)
-directgate_smoke(add_key_smoke       ${AGENT_DIR}/config.c ${AGENT_DIR}/enroll.c)
-directgate_smoke(config_smoke        ${AGENT_DIR}/config.c ${AGENT_DIR}/enroll.c)
-directgate_smoke(config_extra_smoke  ${AGENT_DIR}/config.c ${AGENT_DIR}/enroll.c)
-directgate_smoke(config_args_smoke   ${AGENT_DIR}/config.c ${AGENT_DIR}/enroll.c)
-directgate_smoke(keyfile_apply_smoke ${AGENT_DIR}/config.c ${AGENT_DIR}/enroll.c)
-directgate_smoke(keymgr_smoke        ${AGENT_DIR}/config.c ${AGENT_DIR}/enroll.c ${AGENT_DIR}/keymgr.c)
+directgate_smoke(add_key_smoke       ${AGENT_DIR}/config.c ${AGENT_DIR}/fwdpolicy.c ${AGENT_DIR}/enroll.c)
+directgate_smoke(config_smoke        ${AGENT_DIR}/config.c ${AGENT_DIR}/fwdpolicy.c ${AGENT_DIR}/enroll.c)
+directgate_smoke(fwdpolicy_smoke     ${AGENT_DIR}/fwdpolicy.c)
+directgate_smoke(config_extra_smoke  ${AGENT_DIR}/config.c ${AGENT_DIR}/fwdpolicy.c ${AGENT_DIR}/enroll.c)
+directgate_smoke(config_args_smoke   ${AGENT_DIR}/config.c ${AGENT_DIR}/fwdpolicy.c ${AGENT_DIR}/enroll.c)
+directgate_smoke(keyfile_apply_smoke ${AGENT_DIR}/config.c ${AGENT_DIR}/fwdpolicy.c ${AGENT_DIR}/enroll.c)
+directgate_smoke(keymgr_smoke        ${AGENT_DIR}/config.c ${AGENT_DIR}/fwdpolicy.c ${AGENT_DIR}/enroll.c ${AGENT_DIR}/keymgr.c)
 set_tests_properties(keymgr_smoke PROPERTIES SKIP_RETURN_CODE 77)
 directgate_smoke(search_smoke        ${AGENT_DIR}/search.c ${AGENT_DIR}/files.c)
 directgate_smoke(search_criteria_smoke)
@@ -223,6 +224,16 @@ if(UNIX AND NOT APPLE)
     add_test(NAME client_workers_names_e2e_smoke COMMAND client_e2e_smoke workers-names)
     set_tests_properties(client_workers_e2e_smoke client_workers_ends_e2e_smoke client_workers_names_e2e_smoke PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS "e2e")
+
+    # The same host, forwarding a port with the agent's own tunnel code: over the data channel, over the relay, and a
+    # channel lost while bytes flow
+    add_test(NAME client_forward_e2e_smoke COMMAND client_e2e_smoke forward)
+    set_tests_properties(client_forward_e2e_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS "e2e")
+
+    # The same host, fed a stdin no event loop takes: a file, /dev/null, a directory, /dev/zero and a descriptor with
+    # nothing to read yet, by a terminal, a command and a session
+    add_test(NAME client_stdin_e2e_smoke COMMAND client_e2e_smoke stdin)
+    set_tests_properties(client_stdin_e2e_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS "e2e")
 
     directgate_smoke(openh264_smoke ${AGENT_DIR}/desktop/openh264.c)
     target_include_directories(openh264_smoke PRIVATE ${AGENT_DIR}/openh264)
@@ -462,7 +473,7 @@ if(UNIX AND NOT APPLE)
     target_compile_definitions(desktop_x11_smoke PRIVATE DIRECTGATE_TESTING)
     set_tests_properties(desktop_x11_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
 endif()
-directgate_smoke(enroll_prompt_smoke ${AGENT_DIR}/enroll.c)
+directgate_smoke(enroll_prompt_smoke ${AGENT_DIR}/enroll.c ${AGENT_DIR}/fwdpolicy.c)
 directgate_smoke(files_smoke         ${AGENT_DIR}/files.c)
 directgate_smoke(session_smoke       ${AGENT_DIR}/session.c)
 target_compile_definitions(session_smoke PRIVATE DIRECTGATE_TESTING)
@@ -471,7 +482,7 @@ target_compile_definitions(session_smoke PRIVATE DIRECTGATE_TESTING)
 directgate_smoke(client_devices_smoke ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_pick_smoke    ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_config_smoke  ${CLIENT_DIR}/config.c ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/remote.c
-    ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/webapi.c)
+    ${CLIENT_DIR}/forward.c ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_login_smoke   ${CLIENT_DIR}/login.c ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_login_guards_smoke ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_relay_smoke   ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/webapi.c)
@@ -482,16 +493,28 @@ directgate_smoke(client_mcp_smoke     ${CLIENT_DIR}/mcp.c)
 # and everything dg refuses.
 if(NOT WIN32)
     directgate_smoke(client_io_smoke ${CLIENT_DIR}/config.c ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/login.c
-        ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/mcp.c ${CLIENT_DIR}/worker.c
-        ${CLIENT_DIR}/webapi.c)
+        ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/forward.c ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/mcp.c
+        ${CLIENT_DIR}/worker.c ${CLIENT_DIR}/webapi.c)
     directgate_smoke(client_guards_smoke ${CLIENT_DIR}/config.c ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/login.c
-        ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/mcp.c ${CLIENT_DIR}/worker.c
-        ${CLIENT_DIR}/webapi.c)
+        ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/forward.c ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/mcp.c
+        ${CLIENT_DIR}/worker.c ${CLIENT_DIR}/webapi.c)
 endif()
 
 # cp -r and mv between the two sides, against a stand-in device acting on a real directory
 if(NOT WIN32)
-    directgate_smoke(client_tree_smoke ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/tree.c)
+    directgate_smoke(client_tree_smoke ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/forward.c ${CLIENT_DIR}/tree.c)
+endif()
+
+# dg forward against a device played by the agent's tunnel code: listeners, checks, connections over TCP and a local
+# socket, refusals, the stream limit, a device that breaks the protocol, a transport that fails. Unix only, as the
+# test's local sockets are; with a clock the test moves for the deadlines, where the linker wraps.
+if(NOT WIN32)
+    directgate_smoke(client_forward_smoke ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/forward.c ${CLIENT_DIR}/tree.c)
+    target_include_directories(client_forward_smoke PRIVATE ${CLIENT_DIR})
+    if(NOT APPLE)
+        target_link_options(client_forward_smoke PRIVATE -Wl,--wrap=XTime_GetMonoMs)
+        target_compile_definitions(client_forward_smoke PRIVATE FWD_SMOKE_CLOCK)
+    endif()
 endif()
 
 # Workers, which keep connections open between commands: one on a real event loop and socket, with a stand-in for the
@@ -521,6 +544,7 @@ endforeach()
 # needs the same source set as the lifecycle test.
 directgate_smoke(session_files_smoke
     ${AGENT_DIR}/config.c
+    ${AGENT_DIR}/fwdpolicy.c
     ${AGENT_DIR}/desktop/desktop.c
     ${AGENT_DIR}/desktop/display.c
     ${AGENT_DIR}/desktop/input.c
@@ -532,6 +556,7 @@ directgate_smoke(session_files_smoke
     ${AGENT_DIR}/session.c
     ${AGENT_DIR}/term.c
     ${AGENT_DIR}/command.c
+    ${AGENT_DIR}/forward.c
     ${AGENT_DIR}/directgate.c)
 directgate_smoke_desktop(session_files_smoke)
 target_compile_definitions(session_files_smoke PRIVATE DIRECTGATE_TESTING)
@@ -543,25 +568,7 @@ endif()
 # handlers, so it is not among the sources.
 directgate_smoke(directgate_guards_smoke
     ${AGENT_DIR}/config.c
-    ${AGENT_DIR}/desktop/desktop.c
-    ${AGENT_DIR}/desktop/display.c
-    ${AGENT_DIR}/desktop/input.c
-    ${AGENT_DIR}/desktop/stream.c
-    ${AGENT_DIR}/enroll.c
-    ${AGENT_DIR}/keymgr.c
-    ${AGENT_DIR}/files.c
-    ${AGENT_DIR}/search.c
-    ${AGENT_DIR}/session.c
-    ${AGENT_DIR}/term.c
-    ${AGENT_DIR}/command.c)
-directgate_smoke_desktop(directgate_guards_smoke)
-target_compile_definitions(directgate_guards_smoke PRIVATE DIRECTGATE_TESTING)
-if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(directgate_guards_smoke PRIVATE -Wno-unused-function)
-endif()
-
-directgate_smoke(auth_flow_smoke
-    ${AGENT_DIR}/config.c
+    ${AGENT_DIR}/fwdpolicy.c
     ${AGENT_DIR}/desktop/desktop.c
     ${AGENT_DIR}/desktop/display.c
     ${AGENT_DIR}/desktop/input.c
@@ -573,6 +580,28 @@ directgate_smoke(auth_flow_smoke
     ${AGENT_DIR}/session.c
     ${AGENT_DIR}/term.c
     ${AGENT_DIR}/command.c
+    ${AGENT_DIR}/forward.c)
+directgate_smoke_desktop(directgate_guards_smoke)
+target_compile_definitions(directgate_guards_smoke PRIVATE DIRECTGATE_TESTING)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(directgate_guards_smoke PRIVATE -Wno-unused-function)
+endif()
+
+directgate_smoke(auth_flow_smoke
+    ${AGENT_DIR}/config.c
+    ${AGENT_DIR}/fwdpolicy.c
+    ${AGENT_DIR}/desktop/desktop.c
+    ${AGENT_DIR}/desktop/display.c
+    ${AGENT_DIR}/desktop/input.c
+    ${AGENT_DIR}/desktop/stream.c
+    ${AGENT_DIR}/enroll.c
+    ${AGENT_DIR}/keymgr.c
+    ${AGENT_DIR}/files.c
+    ${AGENT_DIR}/search.c
+    ${AGENT_DIR}/session.c
+    ${AGENT_DIR}/term.c
+    ${AGENT_DIR}/command.c
+    ${AGENT_DIR}/forward.c
     ${AGENT_DIR}/directgate.c)
 directgate_smoke_desktop(auth_flow_smoke)
 target_compile_definitions(auth_flow_smoke PRIVATE DIRECTGATE_TESTING)
@@ -585,6 +614,7 @@ endif()
 if(UNIX AND NOT APPLE)
     directgate_smoke(alloc_fail_agent_smoke
         ${AGENT_DIR}/config.c
+        ${AGENT_DIR}/fwdpolicy.c
         ${AGENT_DIR}/desktop/desktop.c
         ${AGENT_DIR}/desktop/display.c
         ${AGENT_DIR}/desktop/input.c
@@ -596,6 +626,7 @@ if(UNIX AND NOT APPLE)
         ${AGENT_DIR}/session.c
         ${AGENT_DIR}/term.c
         ${AGENT_DIR}/command.c
+        ${AGENT_DIR}/forward.c
         ${AGENT_DIR}/directgate.c)
     directgate_smoke_desktop(alloc_fail_agent_smoke)
     target_compile_definitions(alloc_fail_agent_smoke PRIVATE DIRECTGATE_TESTING)
@@ -608,6 +639,7 @@ endif()
 
 directgate_smoke(connection_lifecycle_smoke
     ${AGENT_DIR}/config.c
+    ${AGENT_DIR}/fwdpolicy.c
     ${AGENT_DIR}/desktop/desktop.c
     ${AGENT_DIR}/desktop/display.c
     ${AGENT_DIR}/desktop/input.c
@@ -619,6 +651,7 @@ directgate_smoke(connection_lifecycle_smoke
     ${AGENT_DIR}/session.c
     ${AGENT_DIR}/term.c
     ${AGENT_DIR}/command.c
+    ${AGENT_DIR}/forward.c
     ${AGENT_DIR}/directgate.c)
 directgate_smoke_desktop(connection_lifecycle_smoke)
 target_compile_definitions(connection_lifecycle_smoke PRIVATE DIRECTGATE_TESTING)
@@ -630,6 +663,7 @@ endif()
 # HTTPS API; needs the whole connection layer, like the lifecycle test above.
 directgate_smoke(relay_reprobe_smoke
     ${AGENT_DIR}/config.c
+    ${AGENT_DIR}/fwdpolicy.c
     ${AGENT_DIR}/desktop/desktop.c
     ${AGENT_DIR}/desktop/display.c
     ${AGENT_DIR}/desktop/input.c
@@ -641,6 +675,7 @@ directgate_smoke(relay_reprobe_smoke
     ${AGENT_DIR}/session.c
     ${AGENT_DIR}/term.c
     ${AGENT_DIR}/command.c
+    ${AGENT_DIR}/forward.c
     ${AGENT_DIR}/directgate.c)
 directgate_smoke_desktop(relay_reprobe_smoke)
 target_compile_definitions(relay_reprobe_smoke PRIVATE DIRECTGATE_TESTING)
@@ -652,6 +687,7 @@ endif()
 # that can hold its answer; needs the whole connection layer as well.
 directgate_smoke(token_refresh_smoke
     ${AGENT_DIR}/config.c
+    ${AGENT_DIR}/fwdpolicy.c
     ${AGENT_DIR}/desktop/desktop.c
     ${AGENT_DIR}/desktop/display.c
     ${AGENT_DIR}/desktop/input.c
@@ -663,6 +699,7 @@ directgate_smoke(token_refresh_smoke
     ${AGENT_DIR}/session.c
     ${AGENT_DIR}/term.c
     ${AGENT_DIR}/command.c
+    ${AGENT_DIR}/forward.c
     ${AGENT_DIR}/directgate.c)
 directgate_smoke_desktop(token_refresh_smoke)
 target_compile_definitions(token_refresh_smoke PRIVATE DIRECTGATE_TESTING)
@@ -674,6 +711,7 @@ endif()
 # dispatch layer, and one case runs a real shell behind a PTY endpoint.
 directgate_smoke(session_lifetime_smoke
     ${AGENT_DIR}/config.c
+    ${AGENT_DIR}/fwdpolicy.c
     ${AGENT_DIR}/desktop/desktop.c
     ${AGENT_DIR}/desktop/display.c
     ${AGENT_DIR}/desktop/input.c
@@ -685,6 +723,7 @@ directgate_smoke(session_lifetime_smoke
     ${AGENT_DIR}/session.c
     ${AGENT_DIR}/term.c
     ${AGENT_DIR}/command.c
+    ${AGENT_DIR}/forward.c
     ${AGENT_DIR}/directgate.c)
 directgate_smoke_desktop(session_lifetime_smoke)
 target_compile_definitions(session_lifetime_smoke PRIVATE DIRECTGATE_TESTING)
@@ -697,6 +736,7 @@ endif()
 if(UNIX)
     directgate_smoke(session_exec_smoke
         ${AGENT_DIR}/config.c
+        ${AGENT_DIR}/fwdpolicy.c
         ${AGENT_DIR}/desktop/desktop.c
         ${AGENT_DIR}/desktop/display.c
         ${AGENT_DIR}/desktop/input.c
@@ -708,6 +748,7 @@ if(UNIX)
         ${AGENT_DIR}/session.c
         ${AGENT_DIR}/term.c
         ${AGENT_DIR}/command.c
+        ${AGENT_DIR}/forward.c
         ${AGENT_DIR}/directgate.c)
     directgate_smoke_desktop(session_exec_smoke)
     target_compile_definitions(session_exec_smoke PRIVATE DIRECTGATE_TESTING)
@@ -716,6 +757,43 @@ if(UNIX)
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(session_exec_smoke PRIVATE -Wno-unused-function)
     endif()
+endif()
+
+# Port forwarding ("forward" sessions): the agent's side, through the dispatch layer, to real loopback targets; with a
+# clock the test holds where a minute of refusals has to pass, where the linker wraps.
+if(UNIX)
+    directgate_smoke(session_forward_smoke
+        ${AGENT_DIR}/config.c
+        ${AGENT_DIR}/fwdpolicy.c
+        ${AGENT_DIR}/desktop/desktop.c
+        ${AGENT_DIR}/desktop/display.c
+        ${AGENT_DIR}/desktop/input.c
+        ${AGENT_DIR}/desktop/stream.c
+        ${AGENT_DIR}/enroll.c
+        ${AGENT_DIR}/keymgr.c
+        ${AGENT_DIR}/files.c
+        ${AGENT_DIR}/search.c
+        ${AGENT_DIR}/session.c
+        ${AGENT_DIR}/term.c
+        ${AGENT_DIR}/command.c
+        ${AGENT_DIR}/forward.c
+        ${AGENT_DIR}/directgate.c)
+    directgate_smoke_desktop(session_forward_smoke)
+    target_compile_definitions(session_forward_smoke PRIVATE DIRECTGATE_TESTING)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(session_forward_smoke PRIVATE -Wno-unused-function)
+    endif()
+    if(NOT APPLE)
+        target_link_options(session_forward_smoke PRIVATE -Wl,--wrap=XTime_GetMonoMs)
+        target_compile_definitions(session_forward_smoke PRIVATE SESSION_FWD_CLOCK)
+    endif()
+endif()
+
+# The streams of a "forward" session, both ends of the tunnel back to back on real loopback sockets
+if(UNIX)
+    directgate_smoke(tunnel_smoke)
+    # Megabytes through deliberately small socket buffers: tens of seconds of it under valgrind
+    set_tests_properties(tunnel_smoke PROPERTIES TIMEOUT 300)
 endif()
 
 # Every test runs with a home directory of its own. Code under test that falls back to a default path - the agent's
@@ -738,7 +816,7 @@ if(DIRECTGATE_BUILD_FUZZERS)
     endif()
     add_executable(fuzz_wire fuzz_wire.c
         ${COMMON_DIR}/protocol.c ${COMMON_DIR}/webrtc.c
-        ${AGENT_DIR}/keymgr.c ${AGENT_DIR}/enroll.c ${AGENT_DIR}/config.c
+        ${AGENT_DIR}/keymgr.c ${AGENT_DIR}/enroll.c ${AGENT_DIR}/config.c ${AGENT_DIR}/fwdpolicy.c
         ${CMAKE_SOURCE_DIR}/libxutils/src/data/json.c
         ${CMAKE_SOURCE_DIR}/libxutils/src/net/ws.c)
     target_include_directories(fuzz_wire PRIVATE ${CMAKE_SOURCE_DIR} ${AGENT_DIR})

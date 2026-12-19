@@ -48,12 +48,14 @@ extern "C" {
    authorizedKeys. FULL is a key without one - every key added before scopes existed - and opens everything,
    admin actions included; a scoped key opens only its modes, never administers the device, and its sessions end
    when the key is removed or its scope changes. A remote session needs exec or files, and each request in it
-   the one it is. Written as names: "full", or any of "exec", "files", "terminal", "desktop". */
+   the one it is. Written as names: "full", or any of "exec", "files", "terminal", "desktop", "forward". An agent
+   older than a name skips the key that carries it, so a new scope never opens more on an old device. */
 #define DIRECTGATE_KEY_SCOPE_FULL               0x00U
 #define DIRECTGATE_KEY_SCOPE_EXEC               0x01U
 #define DIRECTGATE_KEY_SCOPE_FILES              0x02U
 #define DIRECTGATE_KEY_SCOPE_TERMINAL           0x04U
 #define DIRECTGATE_KEY_SCOPE_DESKTOP            0x08U
+#define DIRECTGATE_KEY_SCOPE_FORWARD            0x10U
 
 /* A key's label, for people to tell keys apart: bytes, terminator not counted */
 #define DIRECTGATE_KEY_LABEL_MAX                64

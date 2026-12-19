@@ -58,8 +58,25 @@ typedef enum directgate_remote_op_ {
     DIRECTGATE_REMOTE_MKDIR,                /* mkdir <device>:<path> */
     DIRECTGATE_REMOTE_MOVE,                 /* mv <device>:<path> <device>:<path>: a rename on the device; mv across
                                                the two sides is parsed into GET or PUT with bMove */
-    DIRECTGATE_REMOTE_SESSION               /* session <device>: the others, one after another on one connection */
+    DIRECTGATE_REMOTE_SESSION,              /* session <device>: the others, one after another on one connection */
+    DIRECTGATE_REMOTE_FORWARD               /* forward <device> <spec...>: local ports that reach ports on the device,
+                                               until it is stopped (forward.h) */
 } directgate_remote_op_t;
+
+/* forward: ports one run listens on at most, and the longest local socket path - what macOS holds, Linux more */
+#define DIRECTGATE_REMOTE_FORWARDS_MAX  16
+#define DIRECTGATE_FORWARD_LISTEN_MAX   104
+#define DIRECTGATE_FORWARD_HOST_MAX     64
+
+/* One forward as the command line gave it: where dg listens, and what the device connects to for each connection
+   that comes there */
+typedef struct directgate_forward_spec_ {
+    char sListen[DIRECTGATE_FORWARD_LISTEN_MAX];    /* The local address, or with bUnix the socket's path */
+    char sHost[DIRECTGATE_FORWARD_HOST_MAX];        /* On the device: "localhost", or an IP address with no brackets */
+    uint16_t nListenPort;                           /* 0: one the system picks, said once it is listening */
+    uint16_t nPort;
+    xbool_t bUnix;
+} directgate_forward_spec_t;
 
 /* A session's operation keeps at most this much of each output stream unless its request asks for less */
 #define DIRECTGATE_REMOTE_CAPTURE_MAX   (16U * 1024U * 1024U)
@@ -90,12 +107,15 @@ typedef struct directgate_remote_req_ {
     xbool_t bRecursive;                     /* rm -r: a directory with everything in it; cp -r: a directory tree */
     xbool_t bMove;                          /* mv across the two sides: the source goes once all of it is verified */
     xbool_t bJson;                          /* ls -j: the listing as JSON */
+    directgate_forward_spec_t forwards[DIRECTGATE_REMOTE_FORWARDS_MAX];
+    uint32_t nForwards;
 } directgate_remote_req_t;
 
 /* Sends one protocol message on the session: the caller adds the counter, encrypts and routes it. */
 typedef directgate_file_send_fn directgate_remote_send_fn;
 
 typedef struct directgate_tree_ directgate_tree_t;
+typedef struct directgate_forward_ directgate_forward_t;
 
 typedef struct directgate_remote_ {
     const directgate_remote_req_t *pReq;
@@ -108,6 +128,12 @@ typedef struct directgate_remote_ {
     const char *pName;                      /* A file a tree copies: what dg's messages call the operation. Its
                                                paths are exact - never completed with a name - and its errors name
                                                the path they are about. */
+
+    /* forward: the listeners and their connections (forward.c), on the event loop the session runs on,
+       and whether its data takes the relay - slower, which dg says */
+    directgate_forward_t *pForward;
+    xapi_t *pApi;
+    xbool_t bRelayRoute;
 
     directgate_transfer_t transfer;
     char sFinalPath[XPATH_MAX];             /* get: where the verified download goes */
@@ -172,7 +198,7 @@ void DirectGate_Remote_Clear(directgate_remote_t *pRemote);
    bExecCapable is what the host's auth result said: a command is never sent to a host that did not offer it.
    XSTDOK, or XSTDERR when the operation ended here (bDone is set and the exit code says how). */
 XSTATUS DirectGate_Remote_OpenMode(directgate_remote_t *pRemote, uint32_t nSessionId, xbool_t bExecCapable,
-                                   xbool_t bRemoteCapable);
+                                   xbool_t bRemoteCapable, xbool_t bForwardCapable);
 
 /* Sends the operation itself, on the route already decided */
 XSTATUS DirectGate_Remote_Start(directgate_remote_t *pRemote);

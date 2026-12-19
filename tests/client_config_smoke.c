@@ -217,6 +217,21 @@ static int remote_cases(const char *pConfig)
             "a second -c is refused, not ignored" },
         { { "ls", "-fc", "/nonexistent" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL,
             "a -c the config scan cannot see is refused, not ignored" },
+        { { "forward", "box", "15432:5432" }, XSTDOK, DIRECTGATE_REMOTE_FORWARD, "box", NULL, NULL, 0, 0, NULL,
+            "forward <device> <spec>" },
+        { { "forward", "-d", "box", "22" }, XSTDOK, DIRECTGATE_REMOTE_FORWARD, "box", NULL, NULL, 0, 0, NULL, "forward -d" },
+        { { "forward", "Test Box", "22", "8080:80" }, XSTDOK, DIRECTGATE_REMOTE_FORWARD, "Test Box", NULL, NULL, 0, 0, NULL,
+            "forward with a device name with a space, and two specs" },
+        { { "forward" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "forward without a device" },
+        { { "forward", "box" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "forward without a port" },
+        { { "forward", "box", "nope" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "forward with a spec that is not one" },
+        { { "forward", "box", "22", "70000" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL,
+            "forward refuses the whole command for one bad spec" },
+        { { "forward", "-t", "5", "box", "22" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "forward -t is refused" },
+        { { "forward", "-f", "box", "22" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "forward -f is refused" },
+        { { "forward", "-C", "/srv", "box", "22" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "forward -C is refused" },
+        { { "forward", "-o", "1K", "box", "22" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "forward -o is refused" },
+        { { "forward", "-j", "box", "22" }, XSTDEXC, 0, NULL, NULL, NULL, 0, 0, NULL, "forward -j is refused" },
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
@@ -324,6 +339,7 @@ static int request_cases(void)
         { "{\"argv\":[\"exec\",\"box\",1]}", XSTDERR, 0, NULL, NULL, 0, "every word of argv is a string" },
         { "{\"argv\":[\"login\"]}", XSTDERR, 0, NULL, NULL, 0, "the first word is the operation" },
         { "{\"argv\":[\"session\",\"box\"]}", XSTDERR, 0, NULL, NULL, 0, "the first word is the operation" },
+        { "{\"argv\":[\"forward\",\"box\",\"22\"]}", XSTDERR, 0, NULL, NULL, 0, "the first word is the operation" },
         { "{\"argv\":[\"exec\",\"-x\",\"box\",\"ls\"]}", XSTDERR, 0, NULL, NULL, 0, "not an option" },
         { "{\"argv\":[\"exec\",\"-t\"]}", XSTDERR, 0, NULL, NULL, 0, "not an option" },
         { "{\"argv\":[\"exec\",\"-t\",\"soon\",\"box\",\"ls\"]}", XSTDERR, 0, NULL, NULL, 0, "-t takes whole seconds" },
@@ -483,6 +499,142 @@ static XSTATUS parse_quietly(void *pCtx)
     return DirectGate_ParseArgs(pCall->pCfg, pCall->argc, pCall->argv);
 }
 
+/* ... and with stderr in a file: what dg says when it refuses a command line */
+static int with_stderr(const char *pPath, XSTATUS (*pFn)(void *), void *pCtx)
+{
+    int nFd = open(pPath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (nFd < 0) return -1;
+
+    fflush(stderr);
+    int nSaved = dup(STDERR_FILENO);
+    if (nSaved < 0 || dup2(nFd, STDERR_FILENO) < 0)
+    {
+        if (nSaved >= 0) close(nSaved);
+        close(nFd);
+        return -1;
+    }
+
+    int nStatus = pFn(pCtx);
+    fflush(stderr);
+    dup2(nSaved, STDERR_FILENO);
+    close(nSaved);
+    close(nFd);
+    return nStatus;
+}
+
+static size_t read_text(const char *pPath, char *pText, size_t nSize)
+{
+    FILE *pFile = fopen(pPath, "rb");
+    size_t nText = pFile != NULL ? fread(pText, 1, nSize - 1, pFile) : 0;
+    if (pFile != NULL) fclose(pFile);
+    pText[nText] = '\0';
+    return nText;
+}
+
+/* forward <device> <spec>...: every spec reaches the request, up to 16; one that is not a spec refuses the command
+   and is named in what dg says, safe to print whatever it held */
+static int forward_cases(const char *pConfig, const char *pRoot)
+{
+    char *pArgv[32];
+    int nArgc = 0;
+    pArgv[nArgc++] = (char*)"dg";
+    pArgv[nArgc++] = (char*)"forward";
+    pArgv[nArgc++] = (char*)"-c";
+    pArgv[nArgc++] = (char*)pConfig;
+    pArgv[nArgc++] = (char*)"box";
+    pArgv[nArgc++] = (char*)"15432:5432";
+    pArgv[nArgc++] = (char*)"/tmp/dg-pg.sock:10.0.0.5:5432";
+    pArgv[nArgc] = NULL;
+
+    directgate_cfg_t cfg;
+    getopt_restart();
+    XSTATUS nStatus = DirectGate_ParseArgs(&cfg, nArgc, pArgv);
+    const directgate_remote_req_t *pReq = &cfg.remote;
+    int bPass = nStatus == XSTDOK && pReq->eOp == DIRECTGATE_REMOTE_FORWARD && pReq->nForwards == 2 &&
+        !pReq->forwards[0].bUnix && !strcmp(pReq->forwards[0].sListen, "127.0.0.1") && pReq->forwards[0].nListenPort == 15432 &&
+        !strcmp(pReq->forwards[0].sHost, "localhost") && pReq->forwards[0].nPort == 5432 &&
+        pReq->forwards[1].bUnix && !strcmp(pReq->forwards[1].sListen, "/tmp/dg-pg.sock") &&
+        !strcmp(pReq->forwards[1].sHost, "10.0.0.5") && pReq->forwards[1].nPort == 5432;
+    DirectGate_Remote_ReqClear(&cfg.remote);
+    if (!bPass) fprintf(stderr, "client_config_smoke: forward's specs reach the request (status %d)\n", (int)nStatus);
+    if (!bPass) return 0;
+
+    /* Sixteen at most */
+    static char sPorts[DIRECTGATE_REMOTE_FORWARDS_MAX + 1][8];
+    nArgc = 5;
+    for (int i = 0; i < DIRECTGATE_REMOTE_FORWARDS_MAX; i++)
+    {
+        snprintf(sPorts[i], sizeof(sPorts[i]), "%d", 2200 + i);
+        pArgv[nArgc++] = sPorts[i];
+    }
+
+    pArgv[nArgc] = NULL;
+    getopt_restart();
+    nStatus = DirectGate_ParseArgs(&cfg, nArgc, pArgv);
+    bPass = nStatus == XSTDOK && cfg.remote.nForwards == DIRECTGATE_REMOTE_FORWARDS_MAX &&
+        cfg.remote.forwards[DIRECTGATE_REMOTE_FORWARDS_MAX - 1].nPort == 2200 + DIRECTGATE_REMOTE_FORWARDS_MAX - 1;
+    DirectGate_Remote_ReqClear(&cfg.remote);
+    if (!bPass) fprintf(stderr, "client_config_smoke: forward takes 16 specs (status %d)\n", (int)nStatus);
+    if (!bPass) return 0;
+
+    char sErrPath[XPATH_MAX], sErr[1024];
+    snprintf(sErrPath, sizeof(sErrPath), "%s/forward-err.txt", pRoot);
+
+    snprintf(sPorts[DIRECTGATE_REMOTE_FORWARDS_MAX], sizeof(sPorts[0]), "%d", 2300);
+    pArgv[nArgc++] = sPorts[DIRECTGATE_REMOTE_FORWARDS_MAX];
+    pArgv[nArgc] = NULL;
+    parse_call_t call = { &cfg, nArgc, pArgv };
+    getopt_restart();
+    nStatus = with_stderr(sErrPath, parse_quietly, &call);
+    read_text(sErrPath, sErr, sizeof(sErr));
+    DirectGate_Remote_ReqClear(&cfg.remote);
+    bPass = nStatus == XSTDEXC && strstr(sErr, "dg: forward: at most 16 ports at once\n") != NULL;
+    if (!bPass) fprintf(stderr, "client_config_smoke: forward refuses a 17th spec (status %d): %s\n", (int)nStatus, sErr);
+    if (!bPass) return 0;
+
+    /* A bad spec is named, as it can be printed: a control character in it never reaches the terminal */
+    pArgv[5] = (char*)"22";
+    pArgv[6] = (char*)"80:\x1b[2Jlocalhost:80";
+    pArgv[7] = NULL;
+    call.argc = 7;
+    getopt_restart();
+    nStatus = with_stderr(sErrPath, parse_quietly, &call);
+    read_text(sErrPath, sErr, sizeof(sErr));
+    unlink(sErrPath);
+    DirectGate_Remote_ReqClear(&cfg.remote);
+    bPass = nStatus == XSTDEXC && strstr(sErr, "dg: forward: 80:") != NULL && strstr(sErr, "localhost:80: ") != NULL &&
+        strchr(sErr, '\x1b') == NULL;
+    if (!bPass) fprintf(stderr, "client_config_smoke: a bad forward spec is named, safely (status %d): %s\n", (int)nStatus, sErr);
+    if (!bPass) return 0;
+
+    /* -S, with -A: the scope a key added to a device has; forward is one of them */
+    const struct { const char *pScope; XSTATUS nStatus; uint8_t nScope; } scopes[] = {
+        { "forward", XSTDOK, DIRECTGATE_KEY_SCOPE_FORWARD },
+        { "files,forward", XSTDOK, DIRECTGATE_KEY_SCOPE_FILES | DIRECTGATE_KEY_SCOPE_FORWARD },
+        { "full", XSTDOK, DIRECTGATE_KEY_SCOPE_FULL },
+        { "forwards", XSTDEXC, 0 }
+    };
+
+    for (size_t i = 0; i < sizeof(scopes) / sizeof(scopes[0]); i++)
+    {
+        char *pScopeArgv[] = { (char*)"dg", (char*)"-c", (char*)pConfig, (char*)"-A", (char*)"-S", (char*)scopes[i].pScope,
+                               (char*)"box", NULL };
+        parse_call_t scopeCall = { &cfg, 7, pScopeArgv };
+        getopt_restart();
+        nStatus = with_stderr(sErrPath, parse_quietly, &scopeCall);
+        read_text(sErrPath, sErr, sizeof(sErr));
+        unlink(sErrPath);
+
+        bPass = nStatus == scopes[i].nStatus && (nStatus != XSTDOK ||
+            (cfg.bAddKey && cfg.bAddKeyScope && cfg.nAddKeyScope == scopes[i].nScope));
+        if (bPass && nStatus != XSTDOK) bPass = strstr(sErr, "desktop and forward") != NULL;
+        if (!bPass) fprintf(stderr, "client_config_smoke: -S %s (status %d): %s\n", scopes[i].pScope, (int)nStatus, sErr);
+        if (!bPass) return 0;
+    }
+
+    return 1;
+}
+
 /* The help is all an AI agent is told to read: every option, command, tool and rule has to be in it, as plain text */
 static int help_cases(const char *pRoot)
 {
@@ -494,7 +646,8 @@ static int help_cases(const char *pRoot)
         { (char*)"dg", (char*)"login", (char*)"--help", NULL },
         { (char*)"dg", (char*)"ls", (char*)"-h", NULL },
         { (char*)"dg", (char*)"mcp", (char*)"--help", NULL },
-        { (char*)"dg", (char*)"session", (char*)"-h", NULL }
+        { (char*)"dg", (char*)"session", (char*)"-h", NULL },
+        { (char*)"dg", (char*)"forward", (char*)"--help", NULL }
     };
 
     for (size_t i = 0; i < sizeof(helpWords) / sizeof(helpWords[0]); i++)
@@ -561,7 +714,8 @@ static int help_cases(const char *pRoot)
         "{\"ready\":true}", "\"argv\"", "\"stdin\"", "\"max\"", "\"exitCode\"", "\"truncated\"", "255", "137",
         "128+N", "stderr", "SHA-256", "DIRECTGATE_API_URL", "DIRECTGATE_WEB_URL", "NO_COLOR", "EXAMPLES",
         "WORKERS - LINUX", "\"workers\": {\"count\": 2, \"idleSec\": 300, \"maxSec\": 1800}", "\"enabled\": false",
-        "DIRECTGATE_WORKERS",
+        "DIRECTGATE_WORKERS", "forward ", "FORWARD - dg forward", "ssh -L", "allow list", "127.0.0.1:15432 -> localhost:5432",
+        "SIGTERM", "dg forward homelab 15432:5432",
         "~/.config/directgate/client.json", "~/.config/directgate/auth/key.json", "~/.config/directgate/devices"
     };
 
@@ -923,6 +1077,7 @@ int main(void)
 
     CHECK(remote_cases(sValid), "remote operations parse as documented");
     CHECK(output_cases(sValid), "exec -o parses as documented");
+    CHECK(forward_cases(sValid, sRoot), "forward parses as documented");
     CHECK(request_cases(), "session requests parse as documented");
     CHECK(response_cases(), "session answers are written as documented");
 

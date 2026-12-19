@@ -1,8 +1,9 @@
 /*
  * What dg refuses or ignores: every send and handler without its context, configuration or socket, messages
  * with nothing parsed in them or no action, anything but role and auth before the login, the terminal and pipe
- * endpoints without their client, and the event loop callbacks once the client is finishing. Compiled straight
- * from client.c, its main renamed away, as client_io_smoke is.
+ * endpoints without their client, the event loop callbacks once the client is finishing, and a forward that
+ * started on the data channel kept off the relay once the channel is gone. Compiled straight from client.c, its
+ * main renamed away, as client_io_smoke is.
  */
 
 #include <stdio.h>
@@ -356,6 +357,68 @@ static int check_session(void)
     return 0;
 }
 
+/* A forward that started on the data channel keeps to it: once the channel is gone nothing of it reaches the relay,
+   where it could arrive ahead of bytes lost with the channel. What started on the relay, and every other operation,
+   still goes over it. */
+static int check_forward_route(void)
+{
+    directgate_remote_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.eOp = DIRECTGATE_REMOTE_FORWARD;
+    directgate_remote_t fwd;
+    DirectGate_Remote_Init(&fwd, &req, NULL, NULL);
+    CHECK(DirectGate_Forward_Prepare(&fwd) == XSTDOK && fwd.pForward != NULL, "a forward with nothing to listen on");
+
+    directgate_remote_req_t execReq;
+    memset(&execReq, 0, sizeof(execReq));
+    execReq.eOp = DIRECTGATE_REMOTE_EXEC;
+    directgate_remote_t exec;
+    DirectGate_Remote_Init(&exec, &execReq, NULL, NULL);
+
+    xapi_session_t ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.sock.nFD = XSOCK_INVALID;
+
+    directgate_ctx_t cli;
+    memset(&cli, 0, sizeof(cli));
+    DirectGate_WebRTC_Init(&cli.webrtc);
+    cli.pCfg = &g_cfg;
+    cli.pWsSession = &ws;
+    cli.bAuthDone = XTRUE;
+    cli.pRemote = &fwd;
+
+    xjson_obj_t *pData = DirectGate_Proto_BuildForward("data", 1, 1);
+    CHECK(pData != NULL, "a forward data header");
+
+    cli.bChannelUsed = XTRUE;
+    CHECK(DirectGate_Client_Transfer_SendCb(pData, (const uint8_t*)"x", 1, &cli) == XSTDERR && ws.txBuffer.nUsed == 0,
+        "a forward that started on the channel fails once it is gone, with nothing given to the relay");
+
+    cli.bChannelUsed = XFALSE;
+    DirectGate_Client_Transfer_SendCb(pData, (const uint8_t*)"x", 1, &cli);
+    CHECK(ws.txBuffer.nUsed > 0, "one that started on the relay goes on over it");
+    XByteBuffer_Clear(&ws.txBuffer);
+
+    cli.bChannelUsed = XTRUE;
+    cli.pRemote = &exec;
+    DirectGate_Client_Transfer_SendCb(pData, (const uint8_t*)"x", 1, &cli);
+    CHECK(ws.txBuffer.nUsed > 0, "other operations are not held to the channel here: their own pass ends them");
+    XByteBuffer_Clear(&ws.txBuffer);
+    XJSON_FreeObject(pData);
+
+    /* A forward nothing holds back sleeps the whole wait, on either route */
+    cli.pRemote = &fwd;
+    cli.bChannelUsed = XFALSE;
+    CHECK(DirectGate_Client_GetWaitMs(&cli) == DIRECTGATE_CLIENT_LOOP_WAIT_MS, "an idle forward sleeps the whole wait");
+    cli.bChannelUsed = XTRUE;
+    CHECK(DirectGate_Client_GetWaitMs(&cli) == DIRECTGATE_CLIENT_LOOP_WAIT_MS, "on the channel too");
+
+    DirectGate_WebRTC_Clear(&cli.webrtc);
+    DirectGate_Remote_Clear(&exec);
+    DirectGate_Remote_Clear(&fwd);
+    return 0;
+}
+
 int main(void)
 {
     memset(&g_cfg, 0, sizeof(g_cfg));
@@ -363,7 +426,7 @@ int main(void)
     g_cli.pCfg = &g_cfg;
     DirectGate_WebRTC_Init(&g_cli.webrtc);
 
-    int nFailed = check_sending() || check_handlers() || check_loop() || check_session();
+    int nFailed = check_sending() || check_handlers() || check_loop() || check_session() || check_forward_route();
 
     DirectGate_WebRTC_Clear(&g_cli.webrtc);
     if (nFailed) return 1;

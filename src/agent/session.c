@@ -63,6 +63,7 @@ static void DirectGate_Session_Destroy(directgate_session_t *pSession)
     DirectGate_Term_RequestStop(&pSession->term);
     DirectGate_Term_Clear(&pSession->term);
     DirectGate_CMD_Clear(&pSession->command);
+    DirectGate_Forward_Clear(&pSession->forward);
     DirectGate_E2E_Clear(&pSession->e2e);
     DirectGate_SRP_Destroy(&pSession->srp);
     DirectGate_KeyAuth_Cleanse(&pSession->keyauth);
@@ -238,6 +239,7 @@ directgate_session_t* DirectGate_SessionMgr_Create(directgate_session_mgr_t *pMg
 
     DirectGate_Term_Init(&pSession->term);
     DirectGate_CMD_Init(&pSession->command);
+    DirectGate_Forward_Init(&pSession->forward);
     DirectGate_E2E_Init(&pSession->e2e);
     DirectGate_WebRTC_Init(&pSession->webrtc);
     DirectGate_Search_Init(&pSession->search);
@@ -571,7 +573,8 @@ void DirectGate_SessionMgr_SetRelayLimit(directgate_session_mgr_t *pMgr, uint32_
 }
 
 static int DirectGate_Session_SendVia(directgate_session_t *pSession, xjson_obj_t *pHeader,
-                                      const uint8_t *pPayload, size_t nPayloadLength, xbool_t bRelayOnly)
+                                      const uint8_t *pPayload, size_t nPayloadLength,
+                                      xbool_t bRelayOnly, xbool_t bChannelOnly)
 {
     XCHECK((pSession != NULL), XAPI_DISCONNECT);
     XCHECK((pHeader != NULL), XAPI_DISCONNECT);
@@ -621,6 +624,13 @@ static int DirectGate_Session_SendVia(directgate_session_t *pSession, xjson_obj_
         DirectGate_WebRTC_NoteSendFailure(pRTC);
     }
 
+    /* A stream's bytes go over the channel or nowhere (DirectGate_Session_SendStream) */
+    if (bChannelOnly)
+    {
+        XByteBuffer_Clear(&msg);
+        return XAPI_DISCONNECT;
+    }
+
     /* Nowhere else to go: the relay may have handed this session's id to another client */
     if (pSession->bDetached)
     {
@@ -642,7 +652,7 @@ int DirectGate_Session_Send(directgate_session_t *pSession, xjson_obj_t *pHeader
 {
     XCHECK((pSession != NULL), XAPI_DISCONNECT);
     xbool_t bRelayOnly = pSession->eBulkPin == DIRECTGATE_BULK_RELAY ? XTRUE : XFALSE;
-    return DirectGate_Session_SendVia(pSession, pHeader, pPayload, nPayloadLength, bRelayOnly);
+    return DirectGate_Session_SendVia(pSession, pHeader, pPayload, nPayloadLength, bRelayOnly, XFALSE);
 }
 
 directgate_bulk_route_t DirectGate_Session_GetBulkRoute(directgate_session_t *pSession, uint64_t nNowMs)
@@ -710,11 +720,47 @@ int DirectGate_Session_SendBulk(directgate_session_t *pSession, directgate_bulk_
     return DirectGate_Session_Send(pSession, pHeader, pPayload, nPayloadLength);
 }
 
+int DirectGate_Session_SendStream(directgate_session_t *pSession, directgate_bulk_route_t eRoute,
+                                  xjson_obj_t *pHeader, const uint8_t *pPayload, size_t nPayloadLength)
+{
+    XCHECK((pSession != NULL), XAPI_DISCONNECT);
+    XCHECK((eRoute != DIRECTGATE_BULK_WAIT), XAPI_DISCONNECT);
+
+    if (pSession->eBulkPin == DIRECTGATE_BULK_WAIT) pSession->eBulkPin = eRoute;
+    xbool_t bRelayOnly = pSession->eBulkPin == DIRECTGATE_BULK_RELAY ? XTRUE : XFALSE;
+    xbool_t bChannelOnly = pSession->eBulkPin == DIRECTGATE_BULK_CHANNEL ? XTRUE : XFALSE;
+    return DirectGate_Session_SendVia(pSession, pHeader, pPayload, nPayloadLength, bRelayOnly, bChannelOnly);
+}
+
 xbool_t DirectGate_Session_HasBulk(const directgate_session_t *pSession)
 {
     XCHECK_NL((pSession != NULL), XFALSE);
-    return (pSession->transfer.eState == XTRANSFER_STATE_SENDING || pSession->bPendingOpen ||
-            DirectGate_CMD_IsRunning(&pSession->command)) ? XTRUE : XFALSE;
+    return (pSession->transfer.eState == XTRANSFER_STATE_SENDING ||
+            pSession->bPendingOpen ||
+            DirectGate_CMD_IsRunning(&pSession->command) ||
+            DirectGate_Forward_IsActive(&pSession->forward)) ? XTRUE : XFALSE;
+}
+
+xbool_t DirectGate_Session_IsBulkBacklogged(const directgate_session_t *pSession, size_t nLimit)
+{
+    XCHECK_NL((pSession != NULL), XFALSE);
+
+    /* The transport the bulk data takes: pinned to the relay, it is the relay's queue that counts */
+    if (pSession->eBulkPin != DIRECTGATE_BULK_RELAY && DirectGate_WebRTC_IsConnected(&pSession->webrtc))
+    {
+        int nBuffered = DirectGate_WebRTC_GetBufferedAmount(&pSession->webrtc);
+        return (nBuffered > 0 && (size_t)nBuffered > nLimit) ? XTRUE : XFALSE;
+    }
+
+    return (pSession->pWsSession != NULL && pSession->pWsSession->txBuffer.nUsed > nLimit) ? XTRUE : XFALSE;
+}
+
+/* Bulk data on the relay keeps below the relay's limit: the session's bucket says when the next may go */
+xbool_t DirectGate_Session_IsBulkPaced(const directgate_session_t *pSession)
+{
+    XCHECK_NL((pSession != NULL && pSession->eBulkPin == DIRECTGATE_BULK_RELAY), XFALSE);
+    XCHECK_NL((pSession->pMgr != NULL && pSession->pMgr->nRelayRateBytes), XFALSE);
+    return DirectGate_Session_GetRelayWaitMs(pSession, XTime_GetMonoMs()) ? XTRUE : XFALSE;
 }
 
 void DirectGate_Session_ReleaseBulk(directgate_session_t *pSession)
@@ -763,6 +809,9 @@ directgate_session_mode_t DirectGate_SessionMode_FromString(const char *pMode)
     if (xstrused(pMode) && xstrcmp(pMode, "remote"))
         return DIRECTGATE_SESSION_MODE_REMOTE;
 
+    if (xstrused(pMode) && xstrcmp(pMode, "forward"))
+        return DIRECTGATE_SESSION_MODE_FORWARD;
+
     return DIRECTGATE_SESSION_MODE_NONE;
 }
 
@@ -786,6 +835,7 @@ const char* DirectGate_SessionMode_ToString(directgate_session_mode_t eMode)
     if (eMode == DIRECTGATE_SESSION_MODE_DESKTOP) return "desktop";
     if (eMode == DIRECTGATE_SESSION_MODE_REMOTE) return "remote";
     if (eMode == DIRECTGATE_SESSION_MODE_EXEC) return "exec";
+    if (eMode == DIRECTGATE_SESSION_MODE_FORWARD) return "forward";
     return "none";
 }
 
@@ -864,6 +914,10 @@ int DirectGate_Session_SendAuthResp(directgate_session_t *pSession, const char *
     {
         XJSON_AddBool(pHeader, "exec", XTRUE);
         XJSON_AddBool(pHeader, "remote", XTRUE);
+
+        /* Port forwarding, where the operator has not turned it off. Only a hint, as all of these are: the relay
+           could add it, and only the sealed "ready" the mode's start answers with tells a client it is real. */
+        if (pSession->pCfg != NULL && pSession->pCfg->forward.bEnabled) XJSON_AddBool(pHeader, "forward", XTRUE);
     }
 
     int nStatus = DirectGate_Session_Send(pSession, pHeader, NULL, XSTDNON);
@@ -898,8 +952,8 @@ int DirectGate_Session_SendManagerResp(directgate_session_t *pSession,
 }
 
 int DirectGate_Session_SendManagerData(directgate_session_t *pSession, const char *pAction,
-                                   const char *pStatus, const char *pPath,
-                                   const uint8_t *pPayload, size_t nPayloadLen)
+                                       const char *pStatus, const char *pPath,
+                                       const uint8_t *pPayload, size_t nPayloadLen)
 {
     XCHECK_NL((pSession != NULL), xthrowr(XAPI_CONTINUE, "Invalid session data"));
     XCHECK_NL((xstrused(pAction)), xthrowr(XAPI_CONTINUE, "Manager response action is required"));
@@ -950,8 +1004,8 @@ static int DirectGate_Session_AddRTCPipeEndpoint(directgate_session_t *pSession)
         xloge("Failed to register WebRTC pipe endpoint: sid(%u), wsfd(%d), pipefd(%d)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), nPipeFd);
 
-        /* A failed registration has already closed the descriptor; closing it again at teardown could hit
-           whatever another thread opened under the same number in between. */
+        /* A failed registration has already closed the descriptor; closing it again at
+           teardown could hit whatever another thread opened under the same number in between. */
         pSession->webrtc.nPipeFds[0] = XSOCK_INVALID;
         DirectGate_Session_Close(pSession, "pipe registration failed");
         return XAPI_DISCONNECT;
@@ -1096,6 +1150,7 @@ static uint8_t DirectGate_Session_ScopeFor(directgate_session_mode_t eMode)
         case DIRECTGATE_SESSION_MODE_FILE_MANAGER: return DIRECTGATE_KEY_SCOPE_FILES;
         case DIRECTGATE_SESSION_MODE_TERMINAL: return DIRECTGATE_KEY_SCOPE_TERMINAL;
         case DIRECTGATE_SESSION_MODE_DESKTOP: return DIRECTGATE_KEY_SCOPE_DESKTOP;
+        case DIRECTGATE_SESSION_MODE_FORWARD: return DIRECTGATE_KEY_SCOPE_FORWARD;
         case DIRECTGATE_SESSION_MODE_REMOTE: return DIRECTGATE_KEY_SCOPE_EXEC | DIRECTGATE_KEY_SCOPE_FILES;
         default: return 0;
     }
@@ -1191,6 +1246,13 @@ int DirectGate_Session_StartMode(directgate_session_t *pSession, directgate_sess
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
         return XAPI_CONTINUE;
+    }
+
+    if (eMode == DIRECTGATE_SESSION_MODE_FORWARD)
+    {
+        if (DirectGate_Session_AddRTCPipeEndpoint(pSession) < 0) return XAPI_DISCONNECT;
+        pSession->eActiveMode = DIRECTGATE_SESSION_MODE_FORWARD;
+        return DirectGate_Forward_Start(pSession);
     }
 
     if (eMode == DIRECTGATE_SESSION_MODE_DESKTOP)

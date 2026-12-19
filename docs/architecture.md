@@ -67,6 +67,17 @@ DirectGate supports multiple concurrent PTY sessions over a single WebSocket or 
 - Better scalability under high session counts
 - Efficient use of a single WebRTC data channel
 
+## Port forwarding
+
+A `forward` session (`dg forward`) carries any number of TCP connections over the session's one transport, each a stream with flow control of its own, the way SSH channels share one connection. The client listens and initiates; the agent only connects out, on request, to targets its operator's allow list names, so a forward opens nothing on the agent's machine that anyone else could reach. The pieces:
+
+- `src/common/tunnel.c` - the streams, used by both ends: per-stream windows, half-close, resets, and the budget that bounds what either side holds.
+- `src/agent/fwdpolicy.c` - the allow list: parsing `forward.allow` and judging a target against it, link-local and the other fixed refusals included.
+- `src/agent/forward.c` - the agent's side: checks and opens, non-blocking connects with their 10 s limit, the `localhost` fallback to ::1, logging, and pacing below the relay's limit.
+- `src/client/forward.c` - `dg forward`: spec parsing, binding every local port first, accepting connections and opening a stream for each.
+
+The target sockets live on the agent's event loop like every other socket, so a busy forward costs the desktop and terminal paths nothing beyond its share of the loop. Its bytes are bulk data: they take the data channel, and the relay only when WebRTC cannot be established for the session.
+
 ## See also
 
 - [Security model](security.md) - cryptography, authentication, and trust assumptions

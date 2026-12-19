@@ -7,6 +7,7 @@
 #include "src/common/protocol.h"
 #include "src/common/webrtc.h"
 #include "src/agent/keymgr.h"
+#include "src/agent/fwdpolicy.h"
 
 /* Messages are formatted and dropped: a log argument that points into freed memory is caught by ASan
    only when the message is actually written. */
@@ -95,10 +96,81 @@ static void check_cc(const uint8_t *header, size_t size)
     }
 }
 
+/* Loopback, as the default allow list means it: 127.0.0.0/8 and ::1 */
+static int fwd_is_loopback(const directgate_fwd_target_t *target)
+{
+    static const uint8_t loopback6[16] = { [15] = 1 };
+    if (target->eKind == DIRECTGATE_FWD_IPV4) return target->addr[0] == 127;
+    return target->eKind == DIRECTGATE_FWD_IPV6 && !memcmp(target->addr, loopback6, 16);
+}
+
+/* What no entry wider than link-local may reach: written apart from fwdpolicy.c, so the two must agree */
+static int fwd_never_wide(const directgate_fwd_target_t *target)
+{
+    static const uint8_t zero[16] = { 0 };
+    static const uint8_t mapped[12] = { [10] = 0xFF, [11] = 0xFF };
+    const uint8_t *a = target->addr;
+
+    if (target->eKind == DIRECTGATE_FWD_IPV4) return a[0] == 0 || a[0] >= 224 || (a[0] == 169 && a[1] == 254);
+    if (!memcmp(a, mapped, 12)) return 1;                         /* IPv4-mapped: judged as IPv4, never as IPv6 */
+    if (!memcmp(a, zero, 12)) return a[12] || a[13] || a[14] || a[15] != 1;  /* ::, ::a.b.c.d; ::1 is fine */
+    return a[0] == 0xFF || (a[0] == 0xFE && (a[1] & 0xC0) == 0x80);
+}
+
+/* A target as a client names it, and an allow-list entry as an operator writes one */
+static void check_forward(const uint8_t *data, size_t size)
+{
+    if (size < 2) return;
+    uint32_t port = ((uint32_t)data[0] << 8) | data[1];
+    char *text = malloc(size - 1);
+    if (!text) return;
+    memcpy(text, data + 2, size - 2);
+    text[size - 2] = 0;
+
+    char error[128];
+    const char *reason = NULL;
+    directgate_fwd_target_t target;
+    directgate_fwd_policy_t *policy = malloc(sizeof(*policy));
+    if (!policy)
+    {
+        free(text);
+        return;
+    }
+
+    DirectGate_FwdPolicy_Init(policy);
+    if (DirectGate_FwdPolicy_ParseTarget(text, port, &target, &reason) == XSTDOK)
+    {
+        if (!port || target.nPort != port || !target.sAddr[0]) abort();
+        if (DirectGate_FwdPolicy_Allows(policy, &target, &reason) && !fwd_is_loopback(&target)) abort();
+
+        DirectGate_FwdPolicy_ClearRules(policy);
+        if (DirectGate_FwdPolicy_AddText(policy, "0.0.0.0/0", error, sizeof(error)) != XSTDOK ||
+            DirectGate_FwdPolicy_AddText(policy, "::/0", error, sizeof(error)) != XSTDOK) abort();
+        if (DirectGate_FwdPolicy_Allows(policy, &target, &reason) && fwd_never_wide(&target)) abort();
+    }
+
+    directgate_fwd_rule_t rule;
+    if (DirectGate_FwdPolicy_ParseRule(text, &rule, error, sizeof(error)) == XSTDOK)
+    {
+        unsigned bits = rule.eKind == DIRECTGATE_FWD_IPV4 ? 32 : 128;
+        if (!rule.nPortMin || rule.nPortMin > rule.nPortMax) abort();
+        if (rule.eKind != DIRECTGATE_FWD_LOCALHOST && rule.nPrefix > bits) abort();
+
+        /* The network is stored masked to its prefix */
+        for (unsigned bit = rule.nPrefix; rule.eKind != DIRECTGATE_FWD_LOCALHOST && bit < bits; bit++)
+        {
+            if (rule.addr[bit / 8] & (0x80 >> (bit % 8))) abort();
+        }
+    }
+
+    free(policy);
+    free(text);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (!size) return 0;
-    unsigned mode = *data++ % 7;
+    unsigned mode = *data++ % 8;
     size--;
     if (mode == 0)
     {
@@ -161,6 +233,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         DirectGate_KeyManager_FreeLease(&lease);
         char reason[64];
         (void)DirectGate_KeyManager_Classify(403, data, size, reason, sizeof(reason));
+    }
+    else if (mode == 7)
+    {
+        check_forward(data, size);
     }
     else if (mode == 4)
     {

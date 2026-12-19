@@ -21,6 +21,7 @@
 
 #include "remote.h"
 #include "common.h"
+#include "forward.h"
 #include "tree.h"
 
 #ifdef _WIN32
@@ -41,7 +42,8 @@ static const struct {
     { "rm", DIRECTGATE_REMOTE_REMOVE },
     { "mkdir", DIRECTGATE_REMOTE_MKDIR },
     { "mv", DIRECTGATE_REMOTE_MOVE },
-    { "session", DIRECTGATE_REMOTE_SESSION }
+    { "session", DIRECTGATE_REMOTE_SESSION },
+    { "forward", DIRECTGATE_REMOTE_FORWARD }
 };
 
 xbool_t DirectGate_Remote_ParseOp(const char *pArg, directgate_remote_op_t *pOp)
@@ -132,9 +134,15 @@ static const char* DirectGate_Remote_Name(const directgate_remote_t *pRemote)
 
 static int DirectGate_Remote_FailCode(const directgate_remote_t *pRemote)
 {
-    /* A command's own codes are its program's, and a session's are the operations': dg failing is 255 for both */
-    return (pRemote->pReq != NULL && (pRemote->pReq->eOp == DIRECTGATE_REMOTE_EXEC ||
-            pRemote->pReq->eOp == DIRECTGATE_REMOTE_SESSION)) ? DIRECTGATE_REMOTE_EXIT_FAILED : DIRECTGATE_REMOTE_EXIT_ERROR;
+    /* A command's own codes are its program's, and a session's are the operations':
+       dg failing is 255 for both, and for a forward, which runs until it is stopped */
+    directgate_remote_op_t eOp = pRemote->pReq != NULL ? pRemote->pReq->eOp : DIRECTGATE_REMOTE_NONE;
+
+    return (eOp == DIRECTGATE_REMOTE_EXEC ||
+            eOp == DIRECTGATE_REMOTE_SESSION ||
+            eOp == DIRECTGATE_REMOTE_FORWARD) ?
+                DIRECTGATE_REMOTE_EXIT_FAILED :
+                DIRECTGATE_REMOTE_EXIT_ERROR;
 }
 
 /* Ends the operation as failed, after saying why on stderr. Always XAPI_DISCONNECT, for the callers' returns.
@@ -276,8 +284,7 @@ static XSTATUS DirectGate_Remote_TakeRemote(const char *pArg, char *pPath, size_
     if (nStatus == XSTDERR) return DirectGate_Remote_Usage(pOp, "the device name is too long");
     if (nStatus != XSTDOK) return DirectGate_Remote_Usage(pOp, "name the remote side as <device>:<path>");
     if (strlen(sDevice) >= nDeviceSize) return DirectGate_Remote_Usage(pOp, "the device name is too long");
-    if (xstrused(pDevice) && strcmp(pDevice, sDevice))
-        return DirectGate_Remote_Usage(pOp, "both paths must be on the same device");
+    if (xstrused(pDevice) && strcmp(pDevice, sDevice)) return DirectGate_Remote_Usage(pOp, "both paths must be on the same device");
     if (!xstrused(pRemote)) return DirectGate_Remote_Usage(pOp, "a remote path is required after the device");
 
     xstrncpy(pDevice, nDeviceSize, sDevice);
@@ -342,6 +349,27 @@ XSTATUS DirectGate_Remote_ParseArgs(directgate_remote_req_t *pReq, directgate_re
     {
         if (nArgs > 0) return DirectGate_Remote_Usage(pOp, "takes nothing after the device; operations come on stdin");
         if (pReq->nTimeoutMs > DIRECTGATE_REMOTE_IDLE_MS) return DirectGate_Remote_Usage(pOp, "-t is at most 600 seconds");
+        return XSTDOK;
+    }
+
+    /* forward <device> <spec>...: the ports, each one checked here and bound before a connection is opened */
+    if (eOp == DIRECTGATE_REMOTE_FORWARD)
+    {
+        if (nArgs < 1) return DirectGate_Remote_Usage(pOp, "a port is required, as [<bind>:]<local port>:<host>:<port>");
+        if (nArgs > DIRECTGATE_REMOTE_FORWARDS_MAX) return DirectGate_Remote_Usage(pOp, "at most 16 ports at once");
+
+        for (int i = 0; i < nArgs; i++)
+        {
+            char sError[XSTR_MIN];
+            char sMessage[XSTR_MID];
+
+            if (DirectGate_Forward_ParseSpec(ppArgs[i], &pReq->forwards[i], sError, sizeof(sError)) == XSTDOK) continue;
+            DirectGate_CopyDisplaySafe(sMessage, sizeof(sMessage), ppArgs[i]);
+            xstrncat(sMessage, sizeof(sMessage), ": %s", sError);
+            return DirectGate_Remote_Usage(pOp, sMessage);
+        }
+
+        pReq->nForwards = (uint32_t)nArgs;
         return XSTDOK;
     }
 
@@ -529,7 +557,9 @@ XSTATUS DirectGate_Remote_ParseRequest(directgate_remote_req_t *pReq, const char
 
         directgate_remote_op_t eOp = DIRECTGATE_REMOTE_NONE;
         if (!strcmp(pWords[0], "ls")) eOp = DIRECTGATE_REMOTE_LIST;
-        else if (!DirectGate_Remote_ParseOp(pWords[0], &eOp) || eOp == DIRECTGATE_REMOTE_SESSION)
+        else if (!DirectGate_Remote_ParseOp(pWords[0], &eOp) ||
+                 eOp == DIRECTGATE_REMOTE_SESSION ||
+                 eOp == DIRECTGATE_REMOTE_FORWARD)
         {
             DirectGate_Remote_Usage("session", "the first word is the operation: exec, cp, ls, rm, mkdir or mv");
             break;
@@ -613,14 +643,15 @@ XSTATUS DirectGate_Remote_WriteReady(int nFd)
     return DirectGate_Remote_WriteAll(nFd, (const uint8_t*)sReady, sizeof(sReady) - 1) ? XSTDOK : XSTDERR;
 }
 
-XSTATUS DirectGate_Remote_WriteResponse(int nFd, int nExitCode, const xbyte_buffer_t *pOut, const xbyte_buffer_t *pErr,
-                                        xbool_t bTruncated)
+XSTATUS DirectGate_Remote_WriteResponse(int nFd, int nExitCode, const xbyte_buffer_t *pOut,
+                                        const xbyte_buffer_t *pErr, xbool_t bTruncated)
 {
     size_t nOut = pOut != NULL ? pOut->nUsed : 0;
     size_t nErr = pErr != NULL ? pErr->nUsed : 0;
 
     char sHeader[XSTR_TINY];
-    int nHeader = snprintf(sHeader, sizeof(sHeader), "{\"exitCode\":%d,\"stdout\":%zu,\"stderr\":%zu,\"truncated\":%s}\n",
+    int nHeader = snprintf(sHeader, sizeof(sHeader),
+        "{\"exitCode\":%d,\"stdout\":%zu,\"stderr\":%zu,\"truncated\":%s}\n",
         nExitCode, nOut, nErr, bTruncated ? "true" : "false");
 
     XCHECK_NL((nHeader > 0 && (size_t)nHeader < sizeof(sHeader)), XSTDERR);
@@ -667,6 +698,7 @@ void DirectGate_Remote_Clear(directgate_remote_t *pRemote)
     XCHECK_VOID_NL((pRemote != NULL));
 
     /* An inbound transfer that never verified removes its own partial file */
+    DirectGate_Forward_Clear(pRemote);
     DirectGate_Tree_Clear(pRemote);
     DirectGate_Transfer_Destroy(&pRemote->transfer);
     DirectGate_Remote_RemoveFile(pRemote->sTempPath, sizeof(pRemote->sTempPath));
@@ -900,7 +932,7 @@ XSTATUS DirectGate_Remote_Prepare(directgate_remote_t *pRemote)
 
     /* cp -r and every move across the two sides walk a tree, even when it is a single file */
     if (DirectGate_Tree_IsWanted(pRemote->pReq)) return DirectGate_Tree_Prepare(pRemote);
-
+    if (pRemote->pReq->eOp == DIRECTGATE_REMOTE_FORWARD) return DirectGate_Forward_Prepare(pRemote);
     if (pRemote->pReq->eOp == DIRECTGATE_REMOTE_GET) return DirectGate_Remote_PrepareGet(pRemote);
     if (pRemote->pReq->eOp == DIRECTGATE_REMOTE_PUT) return DirectGate_Remote_PreparePut(pRemote);
     return XSTDOK;
@@ -953,8 +985,8 @@ static xjson_obj_t* DirectGate_Remote_BuildRequest(const directgate_remote_t *pR
 {
     const directgate_remote_req_t *pReq = pRemote->pReq;
     uint32_t nSessionId = pRemote->nSessionId;
-    char sPath[XPATH_MAX];
     xjson_obj_t *pHeader = NULL;
+    char sPath[XPATH_MAX];
 
     if (pReq->eOp == DIRECTGATE_REMOTE_EXEC)
     {
@@ -978,9 +1010,12 @@ static xjson_obj_t* DirectGate_Remote_BuildRequest(const directgate_remote_t *pR
 
     /* rename, not move: an existing target is refused instead of being dodged with a "(2)" name */
     if (pReq->eOp == DIRECTGATE_REMOTE_MOVE) XJSON_AddString(pHeader, "targetPath", pReq->sTarget);
+
     /* "force" is the protocol's word for both: replace on save, recurse on delete */
-    if ((pReq->eOp == DIRECTGATE_REMOTE_PUT && pReq->bForce) || (pReq->eOp == DIRECTGATE_REMOTE_REMOVE && pReq->bRecursive))
+    if ((pReq->eOp == DIRECTGATE_REMOTE_PUT && pReq->bForce) ||
+        (pReq->eOp == DIRECTGATE_REMOTE_REMOVE && pReq->bRecursive))
         XJSON_AddBool(pHeader, "force", XTRUE);
+
     /* A tree keeps the source's permissions; the host gives them to a file it creates */
     if (pReq->eOp == DIRECTGATE_REMOTE_PUT) XJSON_AddStrIfUsed(pHeader, "permissions", pReq->sPermissions);
 
@@ -988,7 +1023,7 @@ static xjson_obj_t* DirectGate_Remote_BuildRequest(const directgate_remote_t *pR
 }
 
 XSTATUS DirectGate_Remote_OpenMode(directgate_remote_t *pRemote, uint32_t nSessionId, xbool_t bExecCapable,
-                                   xbool_t bRemoteCapable)
+                                   xbool_t bRemoteCapable, xbool_t bForwardCapable)
 {
     XCHECK_NL((pRemote != NULL && pRemote->pReq != NULL && pRemote->sendFn != NULL), XSTDINV);
     const directgate_remote_req_t *pReq = pRemote->pReq;
@@ -1006,8 +1041,16 @@ XSTATUS DirectGate_Remote_OpenMode(directgate_remote_t *pRemote, uint32_t nSessi
         return XSTDERR;
     }
 
+    if (pReq->eOp == DIRECTGATE_REMOTE_FORWARD && !bForwardCapable)
+    {
+        DirectGate_Remote_Fail(pRemote, "the agent on this device cannot forward ports; update it to a newer version");
+        return XSTDERR;
+    }
+
     const char *pMode = pReq->eOp == DIRECTGATE_REMOTE_EXEC ? "exec" :
-        pReq->eOp == DIRECTGATE_REMOTE_SESSION ? "remote" : "file-manager";
+        pReq->eOp == DIRECTGATE_REMOTE_SESSION ? "remote" :
+        pReq->eOp == DIRECTGATE_REMOTE_FORWARD ? "forward" : "file-manager";
+
     if (DirectGate_Remote_Send(pRemote, DirectGate_Proto_BuildCmd("start", NULL, NULL, pMode, nSessionId), NULL, 0) != XSTDOK)
     {
         DirectGate_Remote_Fail(pRemote, "cannot send the request");
@@ -1025,6 +1068,12 @@ XSTATUS DirectGate_Remote_Start(directgate_remote_t *pRemote)
     {
         pRemote->bStarted = XTRUE;
         return DirectGate_Tree_Start(pRemote);
+    }
+
+    if (pRemote->pForward != NULL)
+    {
+        pRemote->bStarted = XTRUE;
+        return DirectGate_Forward_Start(pRemote);
     }
 
     if (DirectGate_Remote_Send(pRemote, DirectGate_Remote_BuildRequest(pRemote), NULL, 0) != XSTDOK)
@@ -1400,17 +1449,24 @@ int DirectGate_Remote_HandleMessage(directgate_remote_t *pRemote, const directga
     XCHECK_NL((pMsg != NULL && pMsg->pPackage != NULL), XAPI_CONTINUE);
     if (pRemote->bDone) return XAPI_DISCONNECT;
 
+    /* Each operation takes its own messages, and only those */
+    directgate_remote_op_t eOp = pRemote->pReq->eOp;
+    xbool_t bFiles = (eOp != DIRECTGATE_REMOTE_EXEC && eOp != DIRECTGATE_REMOTE_FORWARD) ? XTRUE : XFALSE;
+
     switch (pMsg->header.eType)
     {
         case DIRECTGATE_PKG_EXEC:
-            if (pRemote->pReq->eOp != DIRECTGATE_REMOTE_EXEC) return XAPI_CONTINUE;
+            if (eOp != DIRECTGATE_REMOTE_EXEC) return XAPI_CONTINUE;
             return DirectGate_Remote_HandleExec(pRemote, pMsg);
+        case DIRECTGATE_PKG_FORWARD:
+            if (pRemote->pForward == NULL) return XAPI_CONTINUE;
+            return DirectGate_Forward_HandleMessage(pRemote, (const directgate_pkg_forward_t*)pMsg->pPackage);
         case DIRECTGATE_PKG_MANAGER:
-            if (pRemote->pReq->eOp == DIRECTGATE_REMOTE_EXEC) return XAPI_CONTINUE;
+            if (!bFiles) return XAPI_CONTINUE;
             if (pRemote->pTree != NULL) return DirectGate_Tree_HandleMessage(pRemote, pMsg);
             return DirectGate_Remote_HandleManager(pRemote, pMsg);
         case DIRECTGATE_PKG_FILE:
-            if (pRemote->pReq->eOp == DIRECTGATE_REMOTE_EXEC) return XAPI_CONTINUE;
+            if (!bFiles) return XAPI_CONTINUE;
             if (pRemote->pTree != NULL) return DirectGate_Tree_HandleMessage(pRemote, pMsg);
             return DirectGate_Remote_HandleFile(pRemote, pMsg);
         case DIRECTGATE_PKG_ERROR:
@@ -1446,8 +1502,12 @@ void DirectGate_Remote_HandleClosed(directgate_remote_t *pRemote)
     XCHECK_VOID_NL((pRemote != NULL && pRemote->pReq != NULL));
     if (pRemote->bDone) return;
 
-    DirectGate_Remote_Fail(pRemote, pRemote->pReq->eOp == DIRECTGATE_REMOTE_EXEC ?
-        "the session closed before the command finished" : "the session closed before the operation finished");
+    directgate_remote_op_t eOp = pRemote->pReq->eOp;
+    DirectGate_Remote_Fail(pRemote, eOp == DIRECTGATE_REMOTE_EXEC ?
+        "the session closed before the command finished" :
+        eOp == DIRECTGATE_REMOTE_FORWARD ?
+        "the session with the device closed" :
+        "the session closed before the operation finished");
 }
 
 XSTATUS DirectGate_Remote_SendInput(directgate_remote_t *pRemote, const uint8_t *pData, size_t nLength)
@@ -1473,6 +1533,7 @@ int DirectGate_Remote_Interrupt(directgate_remote_t *pRemote, xbool_t bTerminate
     XCHECK_NL((pRemote != NULL && pRemote->pReq != NULL), XAPI_DISCONNECT);
     if (pRemote->bDone) return XAPI_DISCONNECT;
     if (pRemote->pTree != NULL) return DirectGate_Tree_Interrupt(pRemote, bTerminate);
+    if (pRemote->pForward != NULL) return DirectGate_Forward_Interrupt(pRemote);
 
     if (pRemote->pReq->eOp == DIRECTGATE_REMOTE_EXEC && pRemote->bRunning)
     {
@@ -1500,6 +1561,12 @@ void DirectGate_Remote_Pump(directgate_remote_t *pRemote, size_t nQueued)
     if (pRemote->pTree != NULL)
     {
         DirectGate_Tree_Pump(pRemote, nQueued);
+        return;
+    }
+
+    if (pRemote->pForward != NULL)
+    {
+        DirectGate_Forward_Pump(pRemote, nQueued);
         return;
     }
 
@@ -1540,5 +1607,6 @@ xbool_t DirectGate_Remote_IsSending(const directgate_remote_t *pRemote)
 {
     XCHECK_NL((pRemote != NULL), XFALSE);
     if (pRemote->pTree != NULL) return DirectGate_Tree_IsSending(pRemote);
+    if (pRemote->pForward != NULL) return DirectGate_Forward_IsBlocked(pRemote);
     return pRemote->transfer.eState == XTRANSFER_STATE_SENDING ? XTRUE : XFALSE;
 }

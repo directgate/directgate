@@ -24,6 +24,7 @@ DirectGate uses a custom binary framing over WebSocket frames and the WebRTC dat
 | `manager`   | Client <-> Agent         | Remote file manager (list, search, mkdir, rename)  |
 | `admin`     | Client -> Agent          | Administrative ops (`add-key`, `list-keys`, `remove-key`) |
 | `exec`      | Client <-> Agent         | A non-interactive command: start, input, signal, output, exit |
+| `forward`   | Client <-> Agent         | Port forwarding: checks, streams, flow-control windows, half-close, reset |
 | `verify`    | Server <-> Agent         | Enrollment / token-update acknowledgement          |
 | `keepalive` | Bidirectional            | Connection keepalive                               |
 | `encrypted` | Client <-> Agent         | E2E envelope carrying an inner wire-format message |
@@ -46,11 +47,12 @@ Type-specific fields:
 - `auth`: SRP handshake metadata (`user`, `A`, `B`, `salt`, `nonce`, `suite`, `M1`, `M2`, `status`, `reason`). The `M1`/`M2` transcript binds both `nonce` values, so nonce tampering fails authentication (see [Security](security.md#srp-6a-authentication))
 - `auth` with `method=key`: a host whose operator allowed managed keys for its organization (`auth.key.managedOrganizationId`) also accepts the keys of its current managed-key lease, next to its local authorized keys; a device with neither answers `key auth not configured`. A managed key is checked at the hello and again after the proof (`client not authorized` when the lease dropped it in between). A session authenticated only by a managed key is closed when the lease drops the key, expires or changes organization
 - `auth` with `action=resume`: on a new relay socket, a client asks for a lost desktop session back (`resumeSid`, and a `proof` sealed with that session's keys). A host that can resume says so with `resume: true` on its `auth/result`; on a valid proof the session carries on under the new socket's id, keys, counters and data channel unchanged, and the host answers `ok` with `resumed: true` and a sealed `proof` of its own. Anything else is answered `failed` and the client authenticates afresh (see [Session Resume](../../docs/protocol.md#session-resume))
-- `cmd`: `action` (start/stop), `mode` (`terminal`, `file-manager`, `desktop`, `exec`), `status`, `reason`
-- `auth/result`: `exec: true` when the host runs non-interactive commands; a client asks only such a host for `mode: "exec"`
+- `cmd`: `action` (start/stop), `mode` (`terminal`, `file-manager`, `desktop`, `exec`, `remote`, `forward`), `status`, `reason`
+- `auth/result`: `exec: true` when the host runs non-interactive commands; a client asks only such a host for `mode: "exec"`. `forward: true` likewise for `mode: "forward"`, which the operator can turn off
 - `exec/start`: `command`, optional `cwd`, `timeoutMs`, `outputMax` (bytes of each stream to send), `stdin`; answered by `exec/started` (`status`, `pid` or `reason`)
 - `exec/input` (payload), `exec/eof`, `exec/signal` (`signal`: `INT`, `TERM`, `KILL`, `HUP`)
 - `exec/output`: `stream` (`stdout` / `stderr`), payload; `exec/exit`: `exitCode`, optional `signal`, `timedOut`, `truncated` (see [`exec`](../../docs/protocol.md#exec))
+- `forward`: `ready` (`streams`) once the session starts; `check` (`ref`, `host`, `port`) answered by `checked` (`ref`, `status`, `reason`); `open` (`stream`, `host`, `port`, `window`) answered by `opened` (`stream`, `status`, `window` or `reason`); `data` (`stream`, payload), `window` (`stream`, `bytes`), `eof` and `close` (`stream`, optional `reason`). The host connects only where `forward.allow` lets it, and a stream's bytes never move from the data channel to the relay midway (see [`forward`](../../docs/protocol.md#forward) and [Port forwarding](configuration.md#port-forwarding))
 - `status`: `status` (`closed`), and from the relay to the host an optional `reason`: `lost` when the client's socket went away without the relay ending the session. A host keeps an authenticated desktop whose data channel is up for at most 60 s after a `lost` notice, or after its own relay link drops, and ends it at once on a plain `closed` (see [Detached desktop sessions](../../docs/protocol.md#detached-desktop-sessions))
 - `resize`: `rows`, `cols`, `width`, `height`
 - `webrtc`: `sdp` (SDP string), `candidate`, `sdpMid`
@@ -63,7 +65,7 @@ Type-specific fields:
   `error` / `managed key cannot perform admin actions` for every action,
   `add-key` and temporary desktop shares included; one opened by a scoped key gets
   `scoped key cannot perform admin actions` the same way
-- `admin/add-key`: `clientPub`, optional `scope` (array of `exec`, `files`, `terminal`, `desktop`, or `["full"]`) and
+- `admin/add-key`: `clientPub`, optional `scope` (array of `exec`, `files`, `terminal`, `desktop`, `forward`, or `["full"]`) and
   `label`; answered `ok`, `already`, `updated` or `error` (`invalid-scope`, `invalid-label`, ...). A new scope ends the
   key's sessions. `admin/list-keys` answers `keys` (`clientPub`, `scope`, optional `label`, `added`) and `max`;
   `admin/remove-key` (`clientPub`) answers `ok`, `not-found` or `error` and ends the key's sessions (see

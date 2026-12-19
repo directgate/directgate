@@ -27,6 +27,7 @@
 #include "webrtc.h"
 #include "keyauth.h"
 #include "auth.h"
+#include "fwdpolicy.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -114,6 +115,7 @@ typedef struct directgate_cfg_ {
     directgate_enroll_t enroll;
     directgate_keyauth_cfg_t keyauth;
     directgate_desktop_cfg_t desktop;
+    directgate_fwd_policy_t forward;    /* "forward": port forwarding on or off, and what it may reach */
     directgate_auth_t auth;
     directgate_log_t log;
     uint8_t nIceSrvCount;

@@ -221,7 +221,8 @@ static xbool_t DirectGate_Conn_HasPausedTerminals(const directgate_conn_t *pConn
     return XFALSE;
 }
 
-/* The shortest any running command may wait for a pass no event would bring (see DirectGate_CMD_GetWaitMs) */
+/* The shortest any running command or forward session may wait for a pass
+   no event would bring (DirectGate_CMD_GetWaitMs, DirectGate_Forward_GetWaitMs) */
 static uint32_t DirectGate_Conn_GetCommandWaitMs(const directgate_conn_t *pConn)
 {
     XCHECK_NL((pConn != NULL), DIRECTGATE_COMMAND_WAIT_NONE);
@@ -232,19 +233,26 @@ static uint32_t DirectGate_Conn_GetCommandWaitMs(const directgate_conn_t *pConn)
     for (i = 0; i < DIRECTGATE_MAX_SESSIONS; i++)
     {
         const directgate_session_t *pSession = pConn->mgr.pSessions[i];
-        if (pSession == NULL || !DirectGate_CMD_IsRunning(&pSession->command)) continue;
+        if (pSession == NULL) continue;
+
+        xbool_t bCommand = DirectGate_CMD_IsRunning(&pSession->command);
+        xbool_t bForward = DirectGate_Forward_IsActive(&pSession->forward);
+        if (!bCommand && !bForward) continue;
 
         if (!nNowMs) nNowMs = XTime_GetMonoMs();
-        uint32_t nCmdMs = DirectGate_CMD_GetWaitMs(&pSession->command, nNowMs);
+        uint32_t nCmdMs = bCommand ? DirectGate_CMD_GetWaitMs(&pSession->command, nNowMs) : DIRECTGATE_COMMAND_WAIT_NONE;
+        uint32_t nFwdMs = bForward ? DirectGate_Forward_GetWaitMs(pSession, nNowMs) : DIRECTGATE_COMMAND_WAIT_NONE;
+
         if (nCmdMs < nWaitMs) nWaitMs = nCmdMs;
+        if (nFwdMs < nWaitMs) nWaitMs = nFwdMs;
     }
 
     return nWaitMs;
 }
 
 /* Every pass collects exits, enforces timeouts and closes finished sessions; an exit endpoint, where the system has
-   one, only makes sure a pass comes when the program ends. A session closed here is gone from its slot, so each
-   one is looked up afresh. */
+   one, only makes sure a pass comes when the program ends. A forward session's streams are looked after the same
+   way (DirectGate_Forward_Check). A session closed here is gone from its slot, so each one is looked up afresh. */
 static void DirectGate_CheckCommands(directgate_conn_t *pConn)
 {
     XCHECK_VOID_NL((pConn != NULL));
@@ -255,8 +263,17 @@ static void DirectGate_CheckCommands(directgate_conn_t *pConn)
     {
         directgate_session_t *pSession = pConn->mgr.pSessions[i];
         if (pSession == NULL || pSession->bClosing) continue;
-        if (pSession->eActiveMode != DIRECTGATE_SESSION_MODE_EXEC && pSession->eActiveMode != DIRECTGATE_SESSION_MODE_REMOTE)
+
+        if (pSession->eActiveMode == DIRECTGATE_SESSION_MODE_FORWARD)
+        {
+            DirectGate_Forward_Check(pSession, nNowMs);
             continue;
+        }
+
+        if (pSession->eActiveMode != DIRECTGATE_SESSION_MODE_EXEC &&
+            pSession->eActiveMode != DIRECTGATE_SESSION_MODE_REMOTE)
+            continue;
+
         DirectGate_CMD_Check(pSession, nNowMs);
     }
 }
@@ -618,8 +635,8 @@ static xbool_t DirectGate_PrepareEndpoint(directgate_conn_t *pConn, xapi_endpoin
     return XTRUE;
 }
 
-/* Whether the connect about to be made asks the API first, as the stage its answer is logged under, or NULL. Taking
-   it clears what asked for it. */
+/* Whether the connect about to be made asks the API first, as the stage its
+   answer is logged under, or NULL. Taking it clears what asked for it. */
 static const char* DirectGate_TakeConnectRefresh(directgate_conn_t *pConn)
 {
     directgate_cfg_t *pCfg = pConn->pCfg;
@@ -662,8 +679,8 @@ typedef enum {
 } directgate_connect_step_t;
 
 /* A reconnect's refresh, on the refresh worker. The relay may be away with sessions still running on their data
-   channels, and the loop carries them: in-line, the request froze them for as long as the API took to answer, a second
-   and more at every relay restart. The answer comes back through DirectGate_EndConnectRefresh(). */
+   channels, and the loop carries them: in-line, the request froze them for as long as the API took to answer,
+   a second and more at every relay restart. The answer comes back through DirectGate_EndConnectRefresh(). */
 static directgate_connect_step_t DirectGate_StartConnectRefresh(directgate_conn_t *pConn)
 {
     XCHECK_NL((pConn->pCfg->enroll.bEnrolled), DIRECTGATE_CONNECT_FAILED);
@@ -855,8 +872,13 @@ int DirectGate_LogStatus(xapi_ctx_t *pCtx, xapi_session_t *pSession)
         pCtx->eStatType == XAPI_SELF && pCtx->nStatus == XAPI_HUNGED)
     {
         directgate_session_t *pOwner = (directgate_session_t*)pSession->pSessionData;
+
         if (!pOwner->bClosing && DirectGate_CMD_OwnsFd(&pOwner->command, pSession->sock.nFD))
             DirectGate_CMD_OnHangup(pOwner, pSession->sock.nFD);
+
+        /* A forwarded connection's last bytes, read out before its descriptor goes */
+        if (!pOwner->bClosing && DirectGate_Tunnel_OwnsFd(&pOwner->forward.tunnel, pSession->sock.nFD))
+            DirectGate_Forward_OnHangup(pOwner, pSession);
 
         return XAPI_CONTINUE;
     }
@@ -939,6 +961,10 @@ static int DirectGate_HandleCustomRead(xapi_session_t *pApiSession)
     if (DirectGate_CMD_OwnsFd(&pSession->command, pApiSession->sock.nFD))
         return DirectGate_CMD_OnRead(pSession, pApiSession->sock.nFD);
 
+    /* A forward session has no terminal: every other endpoint of it is a stream, or one that was */
+    if (pSession->eActiveMode == DIRECTGATE_SESSION_MODE_FORWARD)
+        return DirectGate_Forward_OnRead(pSession, pApiSession);
+
     XCHECK(DirectGate_Term_IsRunning(&pSession->term), XAPI_DISCONNECT);
     return DirectGate_Term_OnRead(&pSession->term);
 }
@@ -953,12 +979,16 @@ static int DirectGate_HandleCustomWrite(xapi_session_t *pApiSession)
 
     int nPipeFd = DirectGate_WebRTC_GetPipeFd(&pSession->webrtc);
     int nDesktopFd = DirectGate_Desktop_GetTimerFd(&pSession->desktop);
+
     if ((int)pApiSession->sock.nFD == nPipeFd) return XAPI_CONTINUE;
     if ((int)pApiSession->sock.nFD == nDesktopFd) return XAPI_CONTINUE;
     if ((int)pApiSession->sock.nFD == DirectGate_Files_GetOpFd(pSession)) return XAPI_CONTINUE;
 
     if (DirectGate_CMD_OwnsFd(&pSession->command, pApiSession->sock.nFD))
         return DirectGate_CMD_OnWrite(pSession, pApiSession->sock.nFD);
+
+    if (pSession->eActiveMode == DIRECTGATE_SESSION_MODE_FORWARD)
+        return DirectGate_Forward_OnWrite(pSession, pApiSession);
 
     XCHECK(DirectGate_Term_IsRunning(&pSession->term), XAPI_DISCONNECT);
     return DirectGate_Term_OnWrite(&pSession->term);
@@ -1004,6 +1034,12 @@ static int DirectGate_HandleRegistered(xapi_session_t *pApiSession)
     if (DirectGate_CMD_OwnsFd(&pSession->command, pApiSession->sock.nFD))
     {
         DirectGate_CMD_OnRegistered(&pSession->command, pApiSession);
+        return XAPI_CONTINUE;
+    }
+
+    if (pSession->eActiveMode == DIRECTGATE_SESSION_MODE_FORWARD)
+    {
+        DirectGate_Forward_OnRegistered(pSession, pApiSession);
         return XAPI_CONTINUE;
     }
 
@@ -1056,6 +1092,13 @@ static int DirectGate_HandleClosed(xapi_session_t *pApiSession)
     if (DirectGate_CMD_OwnsFd(&pSession->command, pApiSession->sock.nFD))
     {
         DirectGate_CMD_OnClosed(&pSession->command, pApiSession->sock.nFD);
+        return XAPI_NO_ACTION;
+    }
+
+    /* A stream that ended, or one the event loop closed on its own: the session lives on either way */
+    if (pSession->eActiveMode == DIRECTGATE_SESSION_MODE_FORWARD)
+    {
+        DirectGate_Forward_OnClosed(pSession, pApiSession);
         return XAPI_NO_ACTION;
     }
 
@@ -1136,7 +1179,7 @@ int DirectGate_HandshakeRequest(xapi_ctx_t *pCtx, xapi_session_t *pApiSession)
 
     XCHECK((bAssembled),
         xthrowr(XAPI_DISCONNECT, "Failed to assemble handshake request: id(%u), fd(%d), uri(%s)",
-            DirectGate_Conn_GetID(pConn, pApiSession), DirectGate_Conn_GetFD(pConn, pApiSession), pHandle->sUri));
+        DirectGate_Conn_GetID(pConn, pApiSession), DirectGate_Conn_GetFD(pConn, pApiSession), pHandle->sUri));
 
     char *pHeader = XHTTP_GetHeaderRaw(pHandle);
     if (pHeader != NULL)
@@ -1378,8 +1421,8 @@ static int DirectGate_InitConnection(xapi_ctx_t *pCtx, xapi_session_t *pApiSessi
     pConn->sDisconnectReason[0] = XSTR_NUL;
     pConn->bRoleSent = XFALSE;
 
-    /* A link that got through to the relay has the next connect ask the API first. An async one has not got
-       anywhere yet; its handshake request, once the socket is connected, does this instead. */
+    /* A link that got through to the relay has the next connect ask the API first. An async one has
+       not got anywhere yet; its handshake request, once the socket is connected, does this instead. */
     if (!bAsync) pConn->bStartupRelayRefreshDone = XFALSE;
 
     const directgate_cfg_t *pCfg = pConn->pCfg;
@@ -1722,9 +1765,9 @@ static int DirectGate_Admin_SendActionResp(directgate_session_t *pSession,
     return nStatus;
 }
 
-/* Ends every session the key opened but pKeep, the one asking: a key removed, or given another scope, keeps nothing
-   it was given before - a connection direct over WebRTC included, which the relay could not end. XTRUE when pKeep is
-   one of them, for the caller to end as well. */
+/* Ends every session the key opened but pKeep, the one asking: a key removed, or given another scope,
+   keeps nothing it was given before - a connection direct over WebRTC included, which the relay could
+   not end. XTRUE when pKeep is one of them, for the caller to end as well. */
 static xbool_t DirectGate_Admin_EndKeySessions(directgate_conn_t *pConn, const char *pClientPubB64,
                                                const directgate_session_t *pKeep, const char *pReason)
 {
@@ -1752,7 +1795,8 @@ static int DirectGate_Admin_AddKey(directgate_conn_t *pConn, directgate_session_
 {
     if (!xstrused(pAdmin->pClientPub))
     {
-        xlogw("admin/add-key missing clientPub: sid(%u), wsfd(%d)", pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
+        xlogw("admin/add-key missing clientPub: sid(%u), wsfd(%d)",
+            pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
         return DirectGate_Admin_SendActionResp(pSession, "add-key-result", "error", "missing-client-pub");
     }
@@ -1792,7 +1836,8 @@ static int DirectGate_Admin_AddKey(directgate_conn_t *pConn, directgate_session_
 
     if (eResult == DIRECTGATE_ADD_KEY_ALREADY)
     {
-        xlogi("admin/add-key already present: sid(%u), wsfd(%d)", pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
+        xlogi("admin/add-key already present: sid(%u), wsfd(%d)",
+            pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
         return DirectGate_Admin_SendActionResp(pSession, "add-key-result", "already", NULL);
     }
@@ -1812,7 +1857,8 @@ static int DirectGate_Admin_AddKey(directgate_conn_t *pConn, directgate_session_
     }
     else
     {
-        xlogi("admin/add-key %s authorized key: sid(%u), wsfd(%d), scope(%s), count(%u)", bUpdated ? "changed" : "appended",
+        xlogi("admin/add-key %s authorized key: sid(%u), wsfd(%d), scope(%s), count(%u)",
+            bUpdated ? "changed" : "appended",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), sScope,
             (unsigned)pConn->pCfg->keyauth.nAuthorizedKeyCount);
     }
@@ -1900,7 +1946,8 @@ static int DirectGate_Admin_RemoveKey(directgate_conn_t *pConn, directgate_sessi
     else
     {
         xlogi("admin/remove-key removed authorized key: sid(%u), wsfd(%d), count(%u)",
-            pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), (unsigned)pConn->pCfg->keyauth.nAuthorizedKeyCount);
+            pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), 
+            (unsigned)pConn->pCfg->keyauth.nAuthorizedKeyCount);
     }
 
     int nStatus = DirectGate_Admin_SendActionResp(pSession, "remove-key-result", bSaved ? "ok" : "error",
@@ -2011,6 +2058,17 @@ static int DirectGate_HandleExec(xapi_session_t *pApiSession, directgate_pkg_t *
     }
 
     return DirectGate_CMD_HandleMessage(pSession, (const directgate_pkg_exec_t*)pPkg->pPackage);
+}
+
+static int DirectGate_HandleForward(xapi_session_t *pApiSession, directgate_pkg_t *pPkg)
+{
+    directgate_conn_t *pConn = (directgate_conn_t*)pApiSession->pSessionData;
+    XCHECK((pConn != NULL), xthrowr(XAPI_DISCONNECT, "Invalid connection"));
+
+    directgate_session_t *pSession = DirectGate_SessionMgr_Find(&pConn->mgr, pPkg->header.nSessionId);
+    XCHECK_NL((pSession != NULL), XAPI_CONTINUE);
+
+    return DirectGate_Forward_HandleMessage(pSession, (const directgate_pkg_forward_t*)pPkg->pPackage);
 }
 
 static int DirectGate_HandleData(xapi_session_t *pApiSession, directgate_pkg_t *pPkg)
@@ -2244,7 +2302,9 @@ static int DirectGate_HandleWebRTC(xapi_session_t *pApiSession, directgate_pkg_t
 
         xlogi("Received WebRTC offer: sid(%u), wsfd(%d), generation(%u)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), nGeneration);
-        xlogd("WebRTC offer SDP: sid(%u), wsfd(%d), sdp(%s)", pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), pSdp);
+
+        xlogd("WebRTC offer SDP: sid(%u), wsfd(%d), sdp(%s)",
+            pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), pSdp);
 
         xbool_t bDesktopMode = pSession->eActiveMode == DIRECTGATE_SESSION_MODE_DESKTOP ? XTRUE : XFALSE;
         DirectGate_WebRTC_SetVideoEnabled(pRTC, bDesktopMode);
@@ -2433,6 +2493,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
         /* A local key wins: the device owner put it there, so it keeps admin rights whatever the lease says. */
         xbool_t bLocalKey = DirectGate_KeyAuth_IsClientAuthorized(pSession->keyauth.clientPubKey,
             pAuthorizedKeyPtrs, pCfg->keyauth.nAuthorizedKeyCount);
+
         xbool_t bManagedKey = !bLocalKey && DirectGate_KeyManager_IsAuthorized(&pConn->keyMgr,
             DirectGate_KeyManager_Organization(pCfg), pSession->keyauth.clientPubKey, XTime_GetMonoMs());
 
@@ -2454,11 +2515,9 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
         uint8_t agentIdentityPub[DIRECTGATE_KEYAUTH_ED25519_PUB_SIZE];
         size_t nSeedLen = 0, nPubLen = 0;
 
-        if (!DirectGate_KeyAuth_Base64Decode(pCfg->keyauth.sIdentitySeedB64,
-                agentIdentitySeed, sizeof(agentIdentitySeed), &nSeedLen) ||
+        if (!DirectGate_KeyAuth_Base64Decode(pCfg->keyauth.sIdentitySeedB64, agentIdentitySeed, sizeof(agentIdentitySeed), &nSeedLen) ||
             nSeedLen != DIRECTGATE_KEYAUTH_ED25519_SEED_SIZE ||
-            !DirectGate_KeyAuth_Base64Decode(pCfg->keyauth.sIdentityPubB64,
-                agentIdentityPub, sizeof(agentIdentityPub), &nPubLen) ||
+            !DirectGate_KeyAuth_Base64Decode(pCfg->keyauth.sIdentityPubB64, agentIdentityPub, sizeof(agentIdentityPub), &nPubLen) ||
             nPubLen != DIRECTGATE_KEYAUTH_ED25519_PUB_SIZE)
         {
             xloge("Agent identity keypair is malformed: sid(%u), wsfd(%d)",
@@ -2536,8 +2595,8 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
             return DirectGate_Session_Close(pSession, "key-auth proof failed");
         }
 
-        /* The lease can drop the key between hello and proof. Checked again here, a revoked key never gets as far
-           as starting the mode it asked for, rather than being closed by the next housekeeping pass. */
+        /* The lease can drop the key between hello and proof. Checked again here, a revoked key never gets
+           as far as starting the mode it asked for, rather than being closed by the next housekeeping pass. */
         if (pSession->bManagedKeyPending && !DirectGate_KeyManager_IsAuthorized(&pConn->keyMgr,
                 DirectGate_KeyManager_Organization(pCfg), pSession->managedClientPub, XTime_GetMonoMs()))
         {
@@ -2993,6 +3052,7 @@ static int DirectGate_DispatchMessage(xapi_session_t *pApiSession, directgate_pk
     if (xstrcmp(pPkg->header.pType, "admin")) return DirectGate_HandleAdmin(pApiSession, pPkg);
     if (xstrcmp(pPkg->header.pType, "keepalive")) return DirectGate_HandleKeepalive(pApiSession, pPkg);
     if (xstrcmp(pPkg->header.pType, "exec")) return DirectGate_HandleExec(pApiSession, pPkg);
+    if (xstrcmp(pPkg->header.pType, "forward")) return DirectGate_HandleForward(pApiSession, pPkg);
 
     xlogw("Unknown protocol message type: id(%u), fd(%d), type(%s), sid(%u)",
         DirectGate_Conn_GetID(pConn, pApiSession),
@@ -3103,6 +3163,7 @@ static xbool_t DirectGate_RequiresEncryption(directgate_conn_t *pConn, directgat
             xstrcmp(pPkg->header.pType, "role") ||
             xstrcmp(pPkg->header.pType, "admin") ||
             xstrcmp(pPkg->header.pType, "exec") ||
+            xstrcmp(pPkg->header.pType, "forward") ||
             xstrcmp(pPkg->header.pType, "keepalive"));
 }
 
@@ -3146,8 +3207,8 @@ static int DirectGate_HandleTransportMessage(xapi_session_t *pApiSession,
         return XAPI_CONTINUE;
     }
 
-    /* What comes over the relay link never reaches a detached session: see DirectGate_ReleaseDetached. Except the resume
-       of that very session under the same id, which its proof decides on, see DirectGate_Session_HandleResume. */
+    /* What comes over the relay link never reaches a detached session: see DirectGate_ReleaseDetached. Except the
+       resume of that very session under the same id, which its proof decides on, see DirectGate_Session_HandleResume. */
     xbool_t bOwnResume = !xstrcmp(pTransport, "WebRTC") && DirectGate_IsOwnResume(&pkg);
     if (!xstrcmp(pTransport, "WebRTC") && pkg.header.nSessionId && !bOwnResume) DirectGate_ReleaseDetached(pConn, &pkg);
 

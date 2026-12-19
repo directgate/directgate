@@ -138,6 +138,7 @@ static directgate_pkg_type_t DirectGate_Proto_TypeFromStr(const char *pType)
     if (xstrcmp(pType, "webrtc")) return DIRECTGATE_PKG_WEBRTC;
     if (xstrcmp(pType, "admin")) return DIRECTGATE_PKG_ADMIN;
     if (xstrcmp(pType, "exec")) return DIRECTGATE_PKG_EXEC;
+    if (xstrcmp(pType, "forward")) return DIRECTGATE_PKG_FORWARD;
     return DIRECTGATE_PKG_NONE;
 }
 
@@ -160,6 +161,7 @@ static size_t DirectGate_Proto_PackageSize(directgate_pkg_type_t eType)
         case DIRECTGATE_PKG_WEBRTC: return sizeof(directgate_pkg_webrtc_t);
         case DIRECTGATE_PKG_ADMIN: return sizeof(directgate_pkg_admin_t);
         case DIRECTGATE_PKG_EXEC: return sizeof(directgate_pkg_exec_t);
+        case DIRECTGATE_PKG_FORWARD: return sizeof(directgate_pkg_forward_t);
         default: return 0;
     }
 }
@@ -223,6 +225,7 @@ static void DirectGate_Package_ParseAuthPkg(directgate_pkg_auth_t *pPkg, xjson_o
     pPkg->bPreLogon = (pPreLogon != NULL && XJSON_GetBool(pPreLogon)) ? XTRUE : XFALSE;
     pPkg->bExec = XJSON_GetBool(XJSON_GetObject(pHdr, "exec")) ? XTRUE : XFALSE;
     pPkg->bRemote = XJSON_GetBool(XJSON_GetObject(pHdr, "remote")) ? XTRUE : XFALSE;
+    pPkg->bForward = XJSON_GetBool(XJSON_GetObject(pHdr, "forward")) ? XTRUE : XFALSE;
 }
 
 static void DirectGate_Package_ParseCmdPkg(directgate_pkg_cmd_t *pPkg, xjson_obj_t *pHdr)
@@ -406,6 +409,49 @@ static xbool_t DirectGate_Package_ParseExecPkg(directgate_pkg_t *pPkg, xjson_obj
     return XTRUE;
 }
 
+/* A count the header may carry: absent is 0, present must be a whole number that fits 32 bits */
+static xbool_t DirectGate_Package_GetOptionalCount(xjson_obj_t *pHdr, const char *pName, uint32_t *pValue)
+{
+    xjson_obj_t *pObj = XJSON_GetObject(pHdr, pName);
+    *pValue = 0;
+    return pObj == NULL ? XTRUE : DirectGate_Package_GetByteCount(pObj, pValue);
+}
+
+static xbool_t DirectGate_Package_ParseForwardPkg(directgate_pkg_t *pPkg, xjson_obj_t *pHdr,
+                                                  const uint8_t *pData, size_t nSize, uint32_t nHdrLen)
+{
+    directgate_pkg_forward_t *pFwd = (directgate_pkg_forward_t*)pPkg->pPackage;
+
+    pFwd->pAction = XJSON_GetString(XJSON_GetObject(pHdr, "action"));
+    pFwd->pHost = XJSON_GetString(XJSON_GetObject(pHdr, "host"));
+    pFwd->pStatus = XJSON_GetString(XJSON_GetObject(pHdr, "status"));
+    pFwd->pReason = XJSON_GetString(XJSON_GetObject(pHdr, "reason"));
+
+    xbool_t bGood = DirectGate_Package_GetOptionalCount(pHdr, "stream", &pFwd->nStream);
+    bGood = DirectGate_Package_GetOptionalCount(pHdr, "ref", &pFwd->nRef) && bGood;
+    bGood = DirectGate_Package_GetOptionalCount(pHdr, "port", &pFwd->nPort) && bGood;
+    bGood = DirectGate_Package_GetOptionalCount(pHdr, "window", &pFwd->nWindow) && bGood;
+    bGood = DirectGate_Package_GetOptionalCount(pHdr, "bytes", &pFwd->nBytes) && bGood;
+    bGood = DirectGate_Package_GetOptionalCount(pHdr, "streams", &pFwd->nStreams) && bGood;
+
+    /* A port out of range is no port at all: never truncated into one */
+    if (pFwd->nPort > 65535U)
+    {
+        pFwd->nPort = 0;
+        bGood = XFALSE;
+    }
+
+    pFwd->bBadNumber = bGood ? XFALSE : XTRUE;
+    if (!DirectGate_Package_ParsePayload(&pFwd->data, pHdr, pData, nSize, nHdrLen))
+    {
+        free(pPkg->pPackage);
+        pPkg->pPackage = NULL;
+        return XFALSE;
+    }
+
+    return XTRUE;
+}
+
 static xbool_t DirectGate_Package_ParseDataPkg(directgate_pkg_t *pPkg, xjson_obj_t *pHdr, const uint8_t *pData, size_t nSize, uint32_t nHdrLen)
 {
     directgate_pkg_data_t *pDataPkg = (directgate_pkg_data_t*)pPkg->pPackage;
@@ -456,6 +502,9 @@ static xbool_t DirectGate_Package_ParsePackage(directgate_pkg_t *pPkg, const uin
             break;
         case DIRECTGATE_PKG_EXEC:
             if (!DirectGate_Package_ParseExecPkg(pPkg, pHdr, pData, nSize, nHdrLen)) return XFALSE;
+            break;
+        case DIRECTGATE_PKG_FORWARD:
+            if (!DirectGate_Package_ParseForwardPkg(pPkg, pHdr, pData, nSize, nHdrLen)) return XFALSE;
             break;
         case DIRECTGATE_PKG_AUTH:
             DirectGate_Package_ParseAuthPkg((directgate_pkg_auth_t*)pPkg->pPackage, pHdr);
@@ -852,6 +901,17 @@ xjson_obj_t* DirectGate_Proto_BuildExec(const char *pAction, const char *pStatus
     XJSON_AddStrIfUsed(pHeader, "action", pAction);
     XJSON_AddStrIfUsed(pHeader, "status", pStatus);
     XJSON_AddStrIfUsed(pHeader, "reason", pReason);
+
+    return pHeader;
+}
+
+xjson_obj_t* DirectGate_Proto_BuildForward(const char *pAction, uint32_t nStream, uint32_t nSessionId)
+{
+    xjson_obj_t *pHeader = DirectGate_Proto_NewHeader("forward", nSessionId);
+    XCHECK(pHeader, xthrowp(NULL, "Failed to create json header"));
+
+    XJSON_AddStrIfUsed(pHeader, "action", pAction);
+    if (nStream) XJSON_AddU32(pHeader, "stream", nStream);
 
     return pHeader;
 }

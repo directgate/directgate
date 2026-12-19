@@ -112,6 +112,20 @@ Two more things to be aware of when deciding whether to enable desktop access at
 - The agent does **not** display a local on-screen indicator while a desktop session is live. Someone physically at the machine has no built-in signal that a session is active. Treat desktop access exactly as you treat shell access, and be deliberate about enabling it on shared or multi-user machines where the person at the keyboard may not be the person who configured the agent.
 - On macOS the operating system enforces its own Screen Recording and Accessibility permissions, which must be granted to the agent before capture or input will work at all.
 
+## What a forwarding session can do
+
+A session in `forward` mode carries TCP connections from ports on the client's machine to targets the device connects to - the `ssh -L` of DirectGate, used by `dg forward` ([details](configuration.md#port-forwarding)). It takes the same completed SRP-6a or Ed25519 handshake as any session, and every byte of every connection is sealed end to end. What it reaches is narrower than a terminal, on purpose: a device that serves a database to itself on loopback should not become a way into the network it sits on.
+
+- **The device decides where.** The agent connects only where its own `forward.allow` lets it, and by default that is the machine itself (127.0.0.0/8, ::1). The client cannot widen it, and nothing in the API or on the relay can either.
+- **Exactly what the list says.** A client names a target as `localhost` or an IP address; the agent never resolves a name it was sent, so DNS cannot make an allowed name point somewhere else, and what the list allows is what is reached. The unspecified address, multicast, broadcast and 240.0.0.0/4 are refused whatever the list says. Link-local addresses (169.254.0.0/16, fe80::/10), where a cloud's metadata service hands out the machine's credentials, are reached only through an entry inside the link-local range itself - not through `0.0.0.0/0` or any other wide one.
+- **Its own scope.** A [scoped key](#scoped-keys) forwards only with `forward` in its scope, and a key that has only `forward` gets no shell, no files and no desktop. A pre-logon Windows agent and a temporary desktop share never forward, and `forward.enabled: false` stops the device from offering it at all.
+- **Bounded.** A session has at most 64 connections; each direction of each is flow-controlled - at most 1 MB granted per connection, 4 MB to all of a session's together, with a floor of 64 KB for one that has nothing left - so what a client can make the agent hold for it stays under 8 MB. A connect that does not finish within 10 s fails. On the relay the traffic is kept below the limit the relay announces, like command output.
+- **No half-truths at the target.** A connection the client ends, or one a session cut short, reaches the target as a reset, never as an end of file, so a service never takes a truncated request for a whole one. A data channel that goes ends the session instead of moving to the relay midway, where a gap in a stream would go unseen.
+- **Strict.** Bytes beyond what was granted, a stream that never was, an id used twice or a malformed number ends the session as a protocol violation; a refused open spends its id like one that opened.
+- **Logged without what it carries.** The agent records each connection - target as it parsed it, bytes each way, duration - and refused requests up to ten a minute per session, the rest as a count. It never logs the data, nor a client's own spelling of a target, which could carry escape sequences into a terminal reading the log.
+
+The connections are made by the agent's own process, as the account it runs as. A service on the device that trusts every local caller - many do on loopback - trusts a forwarding client the same way; that is the reason the allow list starts at loopback rather than at nothing, and the reason it should be no wider than the targets clients really need.
+
 ## SRP-6a authentication
 
 Authentication uses SRP-6a (Secure Remote Password). No password is ever transmitted in any form:
@@ -134,7 +148,7 @@ In addition to SRP, the agent supports Ed25519 key authorization. The agent hold
 
 ### Scoped keys
 
-A key on the local list can be limited to some session modes - `exec`, `files`, `terminal`, `desktop` - so a key handed to a script or an AI agent opens only what it was given (see [Configuration](configuration.md#scoped-keys)). The properties it rests on:
+A key on the local list can be limited to some session modes - `exec`, `files`, `terminal`, `desktop`, `forward` - so a key handed to a script or an AI agent opens only what it was given (see [Configuration](configuration.md#scoped-keys)). The properties it rests on:
 
 - **The device decides.** The scope lives next to the key in `agent.json` and nowhere else: not in the key file, not in the API, not on the relay. Whoever holds the key cannot change what it opens; only a full session on the device - the owner's password or a key without a scope - can, through `admin/add-key`.
 - **One choke point.** Every mode starts in the same function, whatever asked for it - a `cmd/start`, or a mode named before the login - and that is where a scoped session is held to its scope. A mode the key lacks ends the session. `remote` mode serves commands and file operations from one session, so each of its requests is checked again against the key.
@@ -190,6 +204,7 @@ Both ends hold the relay to exactly that. Before authentication the relay is the
 - The agent allows to set any password you want and it is up to you to use strong passwords for SRP credentials (according to NIST, 15+ characters is recommended). Repeated failed proofs are throttled with a doubling delay, which slows guessing but is no substitute for a strong password
 - Review the `shell.user` permissions in the agent configuration - the agent grants shell access as that user
 - A desktop session can capture the screen and inject mouse/keyboard input as `shell.user`, with no local on-screen indicator; it requires authentication, and grants no privilege the terminal does not already grant
+- Port forwarding reaches only what `forward.allow` lists - by default the device's own loopback; widen it to the targets clients need and no further, or turn it off with `forward.enabled: false`
 - Keep the agent updated through the package repositories (or build from source) so you receive security fixes
 
 ## Cloud side

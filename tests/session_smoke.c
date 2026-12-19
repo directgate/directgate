@@ -40,6 +40,33 @@ void DirectGate_CMD_Clear(directgate_command_t *pCmd)
     memset(pCmd, 0, sizeof(*pCmd));
 }
 
+void DirectGate_Forward_Init(directgate_forward_t *pFwd)
+{
+    memset(pFwd, 0, sizeof(*pFwd));
+}
+
+void DirectGate_Forward_Clear(directgate_forward_t *pFwd)
+{
+    if (pFwd != NULL) pFwd->bStarted = XFALSE;
+}
+
+xbool_t DirectGate_Forward_IsActive(const directgate_forward_t *pFwd)
+{
+    return pFwd != NULL ? pFwd->bStarted : XFALSE;
+}
+
+int DirectGate_Forward_Start(directgate_session_t *pSession)
+{
+    pSession->forward.bStarted = XTRUE;
+    return XAPI_CONTINUE;
+}
+
+int DirectGate_WebRTC_GetBufferedAmount(const directgate_webrtc_t *pRTC)
+{
+    (void)pRTC;
+    return 0;
+}
+
 void DirectGate_Term_RequestStop(directgate_term_t *pTerm)
 {
     if (pTerm != NULL) pTerm->bRunning = XFALSE;

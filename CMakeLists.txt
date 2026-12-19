@@ -295,6 +295,7 @@ add_library(xcommon STATIC
     ${COMMON_DIR}/siv.c
     ${COMMON_DIR}/srp.c
     ${COMMON_DIR}/transfer.c
+    ${COMMON_DIR}/tunnel.c
     ${COMMON_DIR}/version.c
     ${COMMON_DIR}/webrtc.c
     ${COMMON_DIR}/websock.c)
@@ -337,6 +338,8 @@ add_executable(directgate
     ${AGENT_DIR}/session.c
     ${AGENT_DIR}/term.c
     ${AGENT_DIR}/command.c
+    ${AGENT_DIR}/forward.c
+    ${AGENT_DIR}/fwdpolicy.c
     ${AGENT_DIR}/directgate.c)
 target_include_directories(directgate PRIVATE ${AGENT_DIR} ${AGENT_DIR}/desktop)
 target_link_libraries(directgate PRIVATE xcommon)
@@ -664,6 +667,7 @@ add_executable(dg
     ${CLIENT_DIR}/mcp.c
     ${CLIENT_DIR}/worker.c
     ${CLIENT_DIR}/remote.c
+    ${CLIENT_DIR}/forward.c
     ${CLIENT_DIR}/tree.c
     ${CLIENT_DIR}/webapi.c)
 target_include_directories(dg PRIVATE ${CLIENT_DIR})

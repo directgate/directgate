@@ -26,6 +26,7 @@ This repository is the **agent**: the program you install on a machine you want 
 - Terminal, file manager, and a browser-based code editor over a single connection
 - Full file manager experience with upload/download, rename, copy, move, and delete
 - Advanced file search, image/video playback, and drag-and-drop between devices
+- TCP port forwarding with `dg forward`, limited to the targets the device's allow list names
 - Multiple concurrent sessions multiplexed over one link
 
 ## Screenshots
@@ -90,7 +91,7 @@ DirectGate has three pieces; only the agent lives in this repository:
 
 - **Agent** (this repo) - runs on your machine: authenticates the client, spawns a PTY, serves the remote desktop, file manager, and encrypts all traffic end-to-end.
 - **Relay / signaling** - operated by directgate.io. Pairs agents and clients, carries signaling, and forwards encrypted payloads when a direct link isn't possible. It never sees plaintext.
-- **Client** - the web client at directgate.io, or the `dg` terminal client in this repo. `dg login` signs in through your browser, and running `dg` on its own lists your devices and connects to the one you pick. `dg -g` generates an Ed25519 key so connections authenticate without typing the device password. `dg exec`, `cp`, `ls`, `rm`, `mkdir` and `mv` do one thing and exit, the way `ssh` and `scp` do (`dg cp ./a.tar homelab:/tmp/`); with [`workers`](docs/configuration.md#workers) turned on they share connections between runs, as ssh's `ControlPersist` does. `dg mcp` offers these operations to AI agents as MCP tools. See [Configuration](docs/configuration.md#cli-client).
+- **Client** - the web client at directgate.io, or the `dg` terminal client in this repo. `dg login` signs in through your browser, and running `dg` on its own lists your devices and connects to the one you pick. `dg -g` generates an Ed25519 key so connections authenticate without typing the device password. `dg exec`, `cp`, `ls`, `rm`, `mkdir` and `mv` do one thing and exit, the way `ssh` and `scp` do (`dg cp ./a.tar homelab:/tmp/`); with [`workers`](docs/configuration.md#workers) turned on they share connections between runs, as ssh's `ControlPersist` does. `dg mcp` offers these operations to AI agents as MCP tools. `dg forward` reaches a port on the device from a local one, as `ssh -L` does (`dg forward homelab 15432:5432`), to the targets the device's allow list names. See [Configuration](docs/configuration.md#cli-client).
 
 After authentication, the client and agent negotiate a WebRTC peer-to-peer data channel. Once it opens, terminal I/O and file transfers flow **directly between the two peers**, bypassing the relay:
 

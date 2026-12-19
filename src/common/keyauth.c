@@ -401,7 +401,8 @@ static const struct {
     { "exec", DIRECTGATE_KEY_SCOPE_EXEC },
     { "files", DIRECTGATE_KEY_SCOPE_FILES },
     { "terminal", DIRECTGATE_KEY_SCOPE_TERMINAL },
-    { "desktop", DIRECTGATE_KEY_SCOPE_DESKTOP }
+    { "desktop", DIRECTGATE_KEY_SCOPE_DESKTOP },
+    { "forward", DIRECTGATE_KEY_SCOPE_FORWARD }
 };
 
 /* One name into the scope it adds; "full" stands alone (pFull), anything else unknown is XFALSE */

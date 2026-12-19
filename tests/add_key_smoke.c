@@ -31,9 +31,13 @@ static int test_scopes(void)
         nScope == (DIRECTGATE_KEY_SCOPE_EXEC | DIRECTGATE_KEY_SCOPE_FILES | DIRECTGATE_KEY_SCOPE_TERMINAL |
                    DIRECTGATE_KEY_SCOPE_DESKTOP), "every mode, in any order");
     CHECK(DirectGate_KeyScope_Parse("full", &nScope) && nScope == DIRECTGATE_KEY_SCOPE_FULL, "full alone");
+    CHECK(DirectGate_KeyScope_Parse("forward", &nScope) && nScope == DIRECTGATE_KEY_SCOPE_FORWARD, "port forwarding alone");
+    CHECK(DirectGate_KeyScope_Parse("forward,desktop,exec,files,terminal", &nScope) &&
+        nScope == (DIRECTGATE_KEY_SCOPE_EXEC | DIRECTGATE_KEY_SCOPE_FILES | DIRECTGATE_KEY_SCOPE_TERMINAL |
+                   DIRECTGATE_KEY_SCOPE_DESKTOP | DIRECTGATE_KEY_SCOPE_FORWARD), "port forwarding with every other mode");
 
     const char *pBad[] = { "", ",", "exec,", ",exec", "exec,exec", "full,exec", "exec,full", "admin", "Exec", "exec files",
-                           "files,terminal,nope" };
+                           "files,terminal,nope", "forward,forward", "Forward", "forwards", "full,forward" };
     for (size_t i = 0; i < sizeof(pBad) / sizeof(pBad[0]); i++)
     {
         nScope = 0x5A;
@@ -45,14 +49,21 @@ static int test_scopes(void)
     CHECK(DirectGate_KeyScope_Format(DIRECTGATE_KEY_SCOPE_FULL, sOut, sizeof(sOut)) == 4 && !strcmp(sOut, "full"), "full");
     CHECK(DirectGate_KeyScope_Format(DIRECTGATE_KEY_SCOPE_DESKTOP | DIRECTGATE_KEY_SCOPE_EXEC, sOut, sizeof(sOut)) == 12 &&
         !strcmp(sOut, "exec,desktop"), "the modes in their fixed order");
+    CHECK(DirectGate_KeyScope_Format(DIRECTGATE_KEY_SCOPE_FORWARD | DIRECTGATE_KEY_SCOPE_DESKTOP | DIRECTGATE_KEY_SCOPE_TERMINAL |
+        DIRECTGATE_KEY_SCOPE_FILES | DIRECTGATE_KEY_SCOPE_EXEC, sOut, sizeof(sOut)) == 35 &&
+        !strcmp(sOut, "exec,files,terminal,desktop,forward"), "port forwarding written last");
     CHECK(DirectGate_KeyScope_Format(DIRECTGATE_KEY_SCOPE_EXEC | DIRECTGATE_KEY_SCOPE_FILES, sOut, 7) == 6 &&
         !strcmp(sOut, "exec,f"), "cut short, never past the buffer");
     CHECK(DirectGate_KeyScope_Format(DIRECTGATE_KEY_SCOPE_EXEC, NULL, 8) == 0, "no buffer, nothing written");
 
     /* As JSON, read back the way the agent reads add-key and agent.json */
-    const char *pJson[] = { "{\"s\":[\"files\",\"terminal\"]}", "{\"s\":[\"full\"]}" };
-    uint8_t nWant[] = { DIRECTGATE_KEY_SCOPE_FILES | DIRECTGATE_KEY_SCOPE_TERMINAL, DIRECTGATE_KEY_SCOPE_FULL };
-    for (size_t i = 0; i < 2; i++)
+    const char *pJson[] = { "{\"s\":[\"files\",\"terminal\"]}", "{\"s\":[\"full\"]}", "{\"s\":[\"forward\"]}" };
+    uint8_t nWant[] = {
+        DIRECTGATE_KEY_SCOPE_FILES | DIRECTGATE_KEY_SCOPE_TERMINAL,
+        DIRECTGATE_KEY_SCOPE_FULL,
+        DIRECTGATE_KEY_SCOPE_FORWARD
+    };
+    for (size_t i = 0; i < sizeof(pJson) / sizeof(pJson[0]); i++)
     {
         xjson_t json;
         CHECK(XJSON_Parse(&json, NULL, pJson[i], strlen(pJson[i])), "parse a scope");

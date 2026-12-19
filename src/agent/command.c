@@ -42,7 +42,8 @@
 
 static int DirectGate_CMD_GetWsFd(const directgate_session_t *pSession)
 {
-    return (pSession != NULL && pSession->pWsSession != NULL) ? (int)pSession->pWsSession->sock.nFD : XSTDERR;
+    return (pSession != NULL && pSession->pWsSession != NULL) ?
+        (int)pSession->pWsSession->sock.nFD : XSTDERR;
 }
 
 void DirectGate_CMD_Init(directgate_command_t *pCmd)
@@ -73,8 +74,8 @@ static xbool_t DirectGate_CMD_NeedsPoll(const directgate_command_t *pCmd)
             pCmd->nOutFd == XSOCK_INVALID && pCmd->nErrFd == XSOCK_INVALID) ? XTRUE : XFALSE;
 }
 
-/* At least a millisecond: a pass that is already due comes at once, and a state that has not moved on yet cannot
-   turn the loop into a spin */
+/* At least a millisecond: a pass that is already due comes at once,
+   and a state that has not moved on yet cannot turn the loop into a spin */
 static uint32_t DirectGate_CMD_Until(uint64_t nDueMs, uint64_t nNowMs)
 {
     if (nDueMs <= nNowMs) return 1;
@@ -235,26 +236,6 @@ static int DirectGate_CMD_Refuse(directgate_session_t *pSession, const char *pRe
         return DirectGate_Session_Close(pSession, "command answer failed");
 
     return XAPI_CONTINUE;
-}
-
-static xbool_t DirectGate_CMD_IsBacklogged(const directgate_session_t *pSession, size_t nLimit)
-{
-    /* The transport the output takes: pinned to the relay, it is the relay's queue that counts */
-    if (pSession->eBulkPin != DIRECTGATE_BULK_RELAY && DirectGate_WebRTC_IsConnected(&pSession->webrtc))
-    {
-        int nBuffered = DirectGate_WebRTC_GetBufferedAmount(&pSession->webrtc);
-        return (nBuffered > 0 && (size_t)nBuffered > nLimit) ? XTRUE : XFALSE;
-    }
-
-    return (pSession->pWsSession != NULL && pSession->pWsSession->txBuffer.nUsed > nLimit) ? XTRUE : XFALSE;
-}
-
-/* Output on the relay keeps below the relay's limit: the session's bucket says when the next may go */
-static xbool_t DirectGate_CMD_IsPaced(const directgate_session_t *pSession)
-{
-    XCHECK_NL((pSession->eBulkPin == DIRECTGATE_BULK_RELAY), XFALSE);
-    XCHECK_NL((pSession->pMgr != NULL && pSession->pMgr->nRelayRateBytes), XFALSE);
-    return DirectGate_Session_GetRelayWaitMs(pSession, XTime_GetMonoMs()) ? XTRUE : XFALSE;
 }
 
 /* A directory the client names is resolved by nobody but the system: relative, it would mean wherever the agent
@@ -684,7 +665,8 @@ int DirectGate_CMD_OnRead(directgate_session_t *pSession, XSOCKET nFd)
         /* A stream past its limit sends nothing, so nothing on the transport holds it back */
         if (!DirectGate_CMD_IsCapped(pCmd, bStdErr))
         {
-            if (DirectGate_CMD_IsBacklogged(pSession, DIRECTGATE_COMMAND_TX_HIGH_WATER) || DirectGate_CMD_IsPaced(pSession))
+            if (DirectGate_Session_IsBulkBacklogged(pSession, DIRECTGATE_COMMAND_TX_HIGH_WATER) ||
+                DirectGate_Session_IsBulkPaced(pSession))
             {
                 /* Which of the two holds it is settled by the check after this pass (DirectGate_CMD_Check) */
                 if (pEvent != NULL && XAPI_DisableEvent(pEvent, XPOLLIN) >= 0) pCmd->bReadPaused = XTRUE;
@@ -854,10 +836,11 @@ int DirectGate_CMD_Check(directgate_session_t *pSession, uint64_t nNowMs)
 
     /* Held by the transport, the limit, or both: read again once neither holds it,
        polled meanwhile only while the transport does */
-    xbool_t bBacklogged = pCmd->bReadPaused ? DirectGate_CMD_IsBacklogged(pSession, DIRECTGATE_COMMAND_TX_LOW_WATER) : XFALSE;
+    xbool_t bBacklogged = pCmd->bReadPaused ?
+        DirectGate_Session_IsBulkBacklogged(pSession, DIRECTGATE_COMMAND_TX_LOW_WATER) : XFALSE;
     if (pCmd->bReadPaused) pCmd->bPaced = bBacklogged ? XFALSE : XTRUE;
 
-    if (pCmd->bReadPaused && !bBacklogged && !DirectGate_CMD_IsPaced(pSession))
+    if (pCmd->bReadPaused && !bBacklogged && !DirectGate_Session_IsBulkPaced(pSession))
     {
         pCmd->bReadPaused = XFALSE;
         pCmd->bPaced = XFALSE;

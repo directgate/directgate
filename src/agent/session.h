@@ -34,6 +34,7 @@
 #include "srp.h"
 #include "keyauth.h"
 #include "command.h"
+#include "forward.h"
 
 typedef struct directgate_cfg_ directgate_cfg_t;
 
@@ -98,6 +99,8 @@ typedef enum directgate_session_mode_ {
     /* Commands and file operations on one session, one command at a time, for as long as the client keeps it: the
        persistent connection an AI agent's tools hold to a device, so signalling and authentication happen once */
     DIRECTGATE_SESSION_MODE_REMOTE,
+    /* TCP connections the client accepts locally, carried to targets on the agent's side: see forward.h */
+    DIRECTGATE_SESSION_MODE_FORWARD,
 } directgate_session_mode_t;
 
 typedef struct directgate_session_ {
@@ -117,6 +120,7 @@ typedef struct directgate_session_ {
     directgate_webrtc_t webrtc;
     directgate_term_t term;
     directgate_command_t command;
+    directgate_forward_t forward;
     directgate_e2e_t e2e;
     directgate_srp_t srp;
     directgate_keyauth_t keyauth;
@@ -237,15 +241,34 @@ int DirectGate_Session_SendBulk(directgate_session_t *pSession, directgate_bulk_
                                 xjson_obj_t *pHeader, const uint8_t *pPayload, size_t nPayloadLength);
 
 /*!
+ * @brief As DirectGate_Session_SendBulk, for a byte stream that must not arrive with a hole in it: on the CHANNEL route
+ *        it goes over the channel or not at all. Carried by the relay once the channel failed, it could reach the
+ *        client ahead of what was lost with the channel - or, as an end of file, cut the stream short unnoticed.
+ */
+int DirectGate_Session_SendStream(directgate_session_t *pSession, directgate_bulk_route_t eRoute,
+                                  xjson_obj_t *pHeader, const uint8_t *pPayload, size_t nPayloadLength);
+
+/*!
  * @brief The bulk data in progress is done: what comes next chooses its route afresh.
  */
 void DirectGate_Session_ReleaseBulk(directgate_session_t *pSession);
 
 /*!
- * @brief Whether bulk data is in progress or waiting to start: a download, one held until its route is known, or a
- *        command whose output may still come.
+ * @brief Whether bulk data is in progress or waiting to start: a download, one held until its route is known,
+ *        a command whose output may still come, or a forward session, whose streams keep one route for its life.
  */
 xbool_t DirectGate_Session_HasBulk(const directgate_session_t *pSession);
+
+/*!
+ * @brief Whether the transport the session's bulk data takes has more than @p nLimit bytes queued:
+ *        the data channel's buffer, or - pinned to the relay - the relay link's.
+ */
+xbool_t DirectGate_Session_IsBulkBacklogged(const directgate_session_t *pSession, size_t nLimit);
+
+/*!
+ * @brief Whether bulk data pinned to the relay must wait for the relay's limit before it sends more.
+ */
+xbool_t DirectGate_Session_IsBulkPaced(const directgate_session_t *pSession);
 
 /*!
  * @brief The client found WebRTC impossible (webrtc/unavailable): bulk data may take the relay at once.
@@ -258,14 +281,14 @@ void DirectGate_Session_SetBulkRelay(directgate_session_t *pSession);
 xbool_t DirectGate_Session_IsBulkOnRelay(const directgate_session_t *pSession);
 
 /*!
- * @brief The relay's limit, from its "limit" status on the relay link; 0 when the relay has none, as a new link has
- *        until told otherwise.
+ * @brief The relay's limit, from its "limit" status on the relay link;
+ *        0 when the relay has none, as a new link has until told otherwise.
  */
 void DirectGate_SessionMgr_SetRelayLimit(directgate_session_mgr_t *pMgr, uint32_t nRateBytes, uint32_t nBurstBytes);
 
 /*!
- * @brief How long bulk data on the relay waits before it may send more without going past the relay's limit; 0 when
- *        it may send now, or the relay has no limit. Never DIRECTGATE_COMMAND_WAIT_NONE.
+ * @brief How long bulk data on the relay waits before it may send more without going past the relay's limit;
+ *        0 when it may send now, or the relay has no limit. Never DIRECTGATE_COMMAND_WAIT_NONE.
  */
 uint32_t DirectGate_Session_GetRelayWaitMs(const directgate_session_t *pSession, uint64_t nNowMs);
 
@@ -310,10 +333,10 @@ xbool_t DirectGate_Session_CanDetach(const directgate_session_t *pSession);
 /*!
  * @brief Answer an auth "resume" that arrived on the relay link @p pRelay.
  *
- * The client proves, on the socket that replaced the one it lost, that it holds a live desktop session's keys. On a
- * valid proof the session carries on under the new socket's id - same keys, counters, data channel and desktop - and
- * the answer is a plaintext "ok" carrying a proof of the agent's own. Anything else is answered "failed" and leaves
- * every session as it was, so the client authenticates afresh.
+ * The client proves, on the socket that replaced the one it lost, that it holds a live desktop session's keys.
+ * On a valid proof the session carries on under the new socket's id - same keys, counters, data channel/desktop
+ * and the answer is a plaintext "ok" carrying a proof of the agent's own. Anything else is answered "failed"
+ * and leaves every session as it was, so the client authenticates afresh.
  */
 int DirectGate_Session_HandleResume(directgate_session_mgr_t *pMgr, xapi_session_t *pRelay, const directgate_pkg_t *pPkg);
 

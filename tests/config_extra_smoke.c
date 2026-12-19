@@ -24,6 +24,98 @@ static int write_file(const char *pPath, const char *pData)
     return nOk;
 }
 
+static int allows(const directgate_fwd_policy_t *pPolicy, const char *pHost, uint32_t nPort)
+{
+    directgate_fwd_target_t target;
+    const char *pReason = NULL;
+    return DirectGate_FwdPolicy_ParseTarget(pHost, nPort, &target, &pReason) == XSTDOK &&
+        DirectGate_FwdPolicy_Allows(pPolicy, &target, &pReason);
+}
+
+static int load_text(directgate_cfg_t *pCfg, const char *pPath, const char *pJson)
+{
+    DirectGate_InitConfig(pCfg);
+    xstrncpy(pCfg->sCfgPath, sizeof(pCfg->sCfgPath), pPath);
+    return write_file(pPath, pJson) && DirectGate_LoadConfig(pCfg, pPath);
+}
+
+/* Saved, and loaded back from what was saved */
+static int round_trip(directgate_cfg_t *pCfg, directgate_cfg_t *pReloaded, char *pText, size_t nSize)
+{
+    if (!DirectGate_SaveConfig(pCfg)) return 0;
+
+    FILE *pFile = fopen(pCfg->sCfgPath, "rb");
+    if (pFile == NULL) return 0;
+    size_t nRead = fread(pText, 1, nSize - 1, pFile);
+    fclose(pFile);
+    pText[nRead] = '\0';
+
+    DirectGate_InitConfig(pReloaded);
+    xstrncpy(pReloaded->sCfgPath, sizeof(pReloaded->sCfgPath), pCfg->sCfgPath);
+    return DirectGate_LoadConfig(pReloaded, pCfg->sCfgPath);
+}
+
+/* The "forward" object: whether the agent forwards, and where it may connect. What a config names replaces the
+   default list and comes back from a save as it was written - an empty list too, which allows nothing. */
+static int check_forward(const char *pRoot)
+{
+    char sPath[512];
+    char sText[8192];
+    snprintf(sPath, sizeof(sPath), "%s/agent-forward.json", pRoot);
+    directgate_cfg_t cfg, reloaded;
+
+    CHECK(load_text(&cfg, sPath, "{\"deviceId\":\"fwd\"}"), "a config with no forward object");
+    CHECK(cfg.forward.bEnabled && !cfg.forward.bConfigured && allows(&cfg.forward, "localhost", 5432) &&
+        allows(&cfg.forward, "::1", 22) && !allows(&cfg.forward, "10.0.0.1", 22), "forwarding is on, to localhost only");
+    CHECK(round_trip(&cfg, &reloaded, sText, sizeof(sText)) && strstr(sText, "\"forward\"") == NULL,
+        "and a save writes nothing of it");
+
+    CHECK(load_text(&cfg, sPath, "{\"forward\":{\"enabled\":false}}"), "forwarding turned off");
+    CHECK(!cfg.forward.bEnabled && cfg.forward.bConfigured && !cfg.forward.bTextSet && cfg.forward.nRuleCount == 1 &&
+        !strcmp(cfg.forward.sText[0], "localhost") && !allows(&cfg.forward, "localhost", 22),
+        "is off - nothing is allowed - with the default list kept");
+    CHECK(round_trip(&cfg, &reloaded, sText, sizeof(sText)) && !reloaded.forward.bEnabled && reloaded.forward.bConfigured &&
+        strstr(sText, "\"allow\"") == NULL, "and stays off through a save, with no list written for it");
+
+    CHECK(load_text(&cfg, sPath, "{\"forward\":{\"enabled\":true,\"allow\":"
+        "[\"10.0.0.0/8:5432\",7,\"bogus entry\",\"localhost:22\"]}}"), "a list of the operator's");
+    CHECK(cfg.forward.bEnabled && cfg.forward.nRuleCount == 2 && cfg.forward.nTextCount == 3, "takes the entries that parse");
+    CHECK(allows(&cfg.forward, "10.1.2.3", 5432) && !allows(&cfg.forward, "10.1.2.3", 22) &&
+        allows(&cfg.forward, "localhost", 22) && !allows(&cfg.forward, "localhost", 80), "and allows only what they say");
+    CHECK(round_trip(&cfg, &reloaded, sText, sizeof(sText)) && reloaded.forward.nRuleCount == 2 &&
+        reloaded.forward.nTextCount == 3 && !strcmp(reloaded.forward.sText[1], "bogus entry") &&
+        strstr(sText, "bogus entry") != NULL, "a save keeps the list as written, an entry that did not parse too");
+
+    CHECK(load_text(&cfg, sPath, "{\"forward\":{\"allow\":\"10.1.2.3:80\"}}"), "a single entry, not in a list");
+    CHECK(cfg.forward.nRuleCount == 1 && allows(&cfg.forward, "10.1.2.3", 80) && !allows(&cfg.forward, "localhost", 80),
+        "is a list of one, in place of the default");
+
+    CHECK(load_text(&cfg, sPath, "{\"forward\":{\"allow\":[]}}"), "an empty list");
+    CHECK(cfg.forward.nRuleCount == 0 && cfg.forward.bTextSet && !allows(&cfg.forward, "localhost", 22), "allows nothing");
+    CHECK(round_trip(&cfg, &reloaded, sText, sizeof(sText)) && reloaded.forward.bTextSet &&
+        reloaded.forward.nRuleCount == 0 && !allows(&reloaded.forward, "localhost", 22),
+        "and still nothing after a save: the default does not come back");
+
+    CHECK(load_text(&cfg, sPath, "{\"forward\":{\"allow\":{\"localhost\":true}}}"), "a list that is not one");
+    CHECK(cfg.forward.nRuleCount == 0 && !allows(&cfg.forward, "localhost", 22), "allows nothing either");
+
+    CHECK(load_text(&cfg, sPath, "{\"forward\":\"yes\"}"), "a forward that is not an object");
+    CHECK(!cfg.forward.bConfigured && cfg.forward.bEnabled && allows(&cfg.forward, "localhost", 22), "is passed over");
+
+    /* Past the most a list holds, the rest is left out */
+    char sJson[4096];
+    size_t nUsed = (size_t)snprintf(sJson, sizeof(sJson), "{\"forward\":{\"allow\":[");
+    for (uint32_t i = 0; i < DIRECTGATE_FWD_RULES_MAX + 8; i++)
+        nUsed += (size_t)snprintf(sJson + nUsed, sizeof(sJson) - nUsed, "%s\"10.0.%u.0/24\"", i ? "," : "", i);
+    snprintf(sJson + nUsed, sizeof(sJson) - nUsed, "]}}");
+    CHECK(load_text(&cfg, sPath, sJson), "a list too long");
+    CHECK(cfg.forward.nRuleCount == DIRECTGATE_FWD_RULES_MAX && cfg.forward.nTextCount == DIRECTGATE_FWD_RULES_MAX &&
+        allows(&cfg.forward, "10.0.31.9", 22) && !allows(&cfg.forward, "10.0.32.9", 22), "is cut at the most it holds");
+
+    unlink(sPath);
+    return 0;
+}
+
 int main(void)
 {
     char sRoot[] = "/tmp/directgate_config_extra.XXXXXX";
@@ -153,6 +245,8 @@ int main(void)
         "saved authorized key count should reload");
     CHECK(strcmp(reloaded.enroll.sRefreshToken, "refresh-rich") == 0,
         "saved refresh token should reload");
+
+    CHECK(check_forward(sRoot) == 0, "the forward object");
 
     unlink(sPath);
     unlink(sInvalidPath);

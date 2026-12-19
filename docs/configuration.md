@@ -51,6 +51,10 @@ The default log directory is platform-specific: `/var/log/directgate` on Linux a
     "lockScreen": true,
     "preLogon": true
   },
+  "forward": {
+    "enabled": true,
+    "allow": ["localhost", "10.0.0.0/8:5432"]
+  },
   "auth": {
     "srp": {
       "verifier": "<srp_verifier_hex>",
@@ -84,6 +88,8 @@ The default log directory is platform-specific: `/var/log/directgate` on Linux a
 | `desktop.elevatedInput`       | bool     | **Windows only**, default `true`. Lets a desktop session drive privileged UI - UAC prompts, Task Manager, elevated windows - through the service's SYSTEM helper. Setting it to `false` leaves those visible but frozen. Read [Elevated UI and the secure desktop](windows.md#elevated-ui-and-the-secure-desktop) before changing it: with it on, a remote operator who approves a UAC prompt is effectively an administrator on the host |
 | `desktop.lockScreen`          | bool     | **Windows only**, default `true`. Also allows the lock screen and the Ctrl+Alt+Del security screen. Ignored when `desktop.elevatedInput` is `false` |
 | `desktop.preLogon`            | bool     | **Windows only**, default `true`. Keeps the device reachable while nobody is logged on, by running the agent as SYSTEM in the console session so the logon screen can be driven remotely - the only way back into a machine that rebooted unattended. Such an agent serves desktop sessions and nothing else, and is retired at the first logon. Ignored when `desktop.elevatedInput` is `false`. See [Reaching a machine before anyone logs on](windows.md#reaching-a-machine-before-anyone-logs-on) |
+| `forward.enabled`             | bool     | Default `true`. Whether clients may forward ports through this device (`dg forward`); `false` refuses every forward session and stops offering it. See [Port forwarding](#port-forwarding) |
+| `forward.allow`               | string[] | Default `["localhost"]`. What the agent connects to for a forward: addresses and networks, each with an optional port or port range, at most 32 entries. An empty list allows nothing. An entry that does not parse is logged and allows nothing; it is kept in the file as written |
 | `auth.srp.salt`               | string   | SRP salt in hex (32 bytes / 64 hex chars)  |
 | `auth.srp.verifier`           | string   | SRP verifier in hex                        |
 | `auth.srp.suite`              | number   | SRP credential suite advertised at auth (managed by the agent; older records are upgraded in place on load) |
@@ -113,6 +119,33 @@ A client can also run one command without a terminal - what `ssh host 'command'`
 - The agent logs that a command ran - session, pid, exit code, duration - but never the command line, which can carry a password as easily as a path.
 
 A pre-logon Windows agent and a temporary desktop share never run commands. The wire format is in [`exec`](../../docs/protocol.md#exec).
+
+### Port forwarding
+
+A client can reach a TCP port on the device, or on an address the device reaches, from a port on its own machine - what `ssh -L` does, and what `dg forward` uses. The client listens; for each connection that comes, the agent opens one to the target and carries the bytes both ways, end to end encrypted, over the session's data channel (or the relay, kept below its limit, when WebRTC cannot be established).
+
+The agent connects only where `forward.allow` lets it. By default that is `localhost` - 127.0.0.0/8 and ::1 - on every port: services the device runs for itself, such as a database listening on loopback, and nothing beyond the machine. An entry is `localhost`, an IPv4 or IPv6 address, or a network in CIDR form, with an optional port or port range:
+
+```json
+"forward": {
+  "allow": [
+    "localhost:5432",
+    "10.0.0.0/8:80-443",
+    "192.168.1.20:22",
+    "[fd00::]/8:22"
+  ]
+}
+```
+
+- Clients name targets as `localhost` or an IP address. The agent never resolves a name a client sends, so what the list allows is exactly what is reached. `localhost` is tried on 127.0.0.1, then on ::1 when that refuses and the list allows ::1.
+- Some targets are refused whatever the list says: the unspecified address (0.0.0.0/8, ::), multicast, broadcast and 240.0.0.0/4. Link-local addresses (169.254.0.0/16, fe80::/10), where a cloud's metadata service answers, are reached only through an entry inside the link-local range itself: not even `0.0.0.0/0` covers them.
+- A connection that does not finish within 10 s fails. A session may have 64 connections at once, each with its own flow control, so a slow application holds back its own connection and nothing else.
+- A connection the client ends, or one cut short by a session that ends, reaches the target as a reset, never as an end of file: the application at the target never takes a cut-short stream for one that ended.
+- A forward whose data channel goes ends its session rather than move to the relay midway.
+- The agent logs each connection - target, bytes each way, how long it lasted - and each refused request, up to ten a minute per session; past that it logs how many it left out. It never logs a client's own text for a target.
+- `forward.enabled: false` turns it off. The agent reads `forward` when it starts.
+
+Who may forward at all is the session's business: a device password or a full key may, and a [scoped key](#scoped-keys) only with `forward` in its scope. A pre-logon Windows agent and a temporary desktop share never forward. The wire format is in [`forward`](../../docs/protocol.md#forward).
 
 ## Running the agent
 
@@ -274,6 +307,7 @@ A key handed to a script, a CI job or an AI agent rarely needs everything the de
 | `files`    | The file manager and transfers: `dg cp`, `ls`, `rm`, `mkdir`, `mv`, and the file tools of `dg mcp` |
 | `terminal` | An interactive shell                                                     |
 | `desktop`  | The remote desktop                                                       |
+| `forward`  | Port forwarding: `dg forward`, to what the device's allow list allows    |
 | `full`     | Everything, administration included - what a key without a scope is     |
 
 A scoped key can never administer the device: it cannot widen itself, authorize or remove another key, or open a temporary share. The device enforces the scope itself, whatever the client asks for; a key that asks for a mode it lacks gets an error and its session ends. For an AI agent, give it its own key with only what it needs - `-S exec,files` for every `dg mcp` tool, `-S files` for one that only moves files - so its access can be narrowed or removed without touching yours (see [MCP server](#mcp-server)). A scope picks the modes, not the paths: inside them the key acts as the agent's shell user, anywhere that user can.
@@ -300,6 +334,7 @@ The same connection can do one thing and exit, with no terminal, no prompt and n
 ```sh
 dg exec homelab 'df -h /'                     # stdout/stderr kept apart, exit code is the command's
 echo data | dg exec homelab 'cat > /tmp/x'    # piped stdin goes to the command
+dg exec homelab 'sort -u' < names.txt         # so does a file; < /dev/null is an empty input
 dg exec -t 30 -C /srv/app homelab -- make test   # timeout (seconds) and directory, before the device
 dg exec -o 64K homelab 'journalctl -b'        # at most 64 KB of each stream; the rest is dropped on the device
 dg cp homelab:/etc/hostname .                 # download; a directory keeps the remote name
@@ -347,6 +382,31 @@ Exit codes: `exec` exits with the command's own status - 128 + the signal for on
 `mv` between this machine and a device - of a file or of a whole directory - copies the same way, but stops at the first failure and removes nothing. Once the copy is complete it is checked again, every entry where it was put and as what it was: the device lists the copy again, and a local copy must still be the very file `dg` wrote. Only then does the source go, entry by entry and deepest first, never with a recursive delete: a file only if it is still as it was when it was copied (as far as the device's listing of its directory tells), a directory only once it is empty. So whatever changed or appeared in the source while it moved stays where it was, with the directories that hold it, and `dg` names each one (exit code 1). `mv` does not take `/`, `.` or `..` as its source.
 
 These never ask for a password without a terminal, so authenticate with a client key first (`dg -g`, then `dg -A -d <device>`, above). A download is written next to its destination, checked against its SHA-256 and only then moved into place; an upload is reserved on the device first and only replaces anything once it is verified there.
+
+### Port forwarding with dg
+
+`dg forward` reaches ports on a device from ports on this machine, until Ctrl-C:
+
+```sh
+dg forward homelab 5432                        # 127.0.0.1:5432 here reaches localhost:5432 on homelab
+dg forward homelab 15432:5432                  # ... from another local port; 0 takes any free one
+dg forward homelab 8080:10.0.0.5:80            # ... to an address homelab reaches, if its allow list says so
+dg forward homelab '*:8080:localhost:80'       # listen on every interface here (dg warns), not just loopback
+dg forward homelab /tmp/pg.sock:5432           # on a local socket instead, readable by you alone (not Windows)
+dg forward homelab 15432:5432 16379:6379       # up to 16 at once
+```
+
+A spec is what `ssh -L` takes: `[<bind>:]<local port>:<host>:<port>`, with a bare `<port>` or `<local port>:<port>` for `localhost` on the device, and IPv6 addresses in brackets. `<bind>` is `localhost`, `*` or an IP address; without it `dg` listens on 127.0.0.1 only. `<host>` is `localhost` or an IP address - the device resolves no names.
+
+`dg` binds every local port first, so one that is taken fails the command before anything connects. It then asks the device whether it would connect to each target, so one its allow list refuses fails the command at once, saying so, rather than on the first connection. Once everything listens, stdout has one line per spec, the port `dg` got for a 0 included:
+
+```
+127.0.0.1:15432 -> localhost:5432
+```
+
+Each connection that comes is carried to the device as a stream of its own; one the device cannot make is closed here and said on stderr. The streams take the data channel, or the relay when WebRTC cannot be established (`dg` says so on stderr, since the relay's limit then caps the throughput). A data channel that goes ends the forward: it is never moved to the relay midway. Ctrl-C or SIGTERM ends it with exit 0; a device that cannot forward, a refused target, a lost session or anything else that ends it exits 255. Each connection still open then is reset at both ends.
+
+A key that is only to forward ports gets `-S forward`. `dg forward` never keeps a connection in a [worker](#workers).
 
 ### Workers
 
