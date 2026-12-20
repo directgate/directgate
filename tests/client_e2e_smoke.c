@@ -215,6 +215,9 @@ typedef struct {
     char sRacePath[512];
     char sUploadId[64];
     xbyte_buffer_t execInput;
+    xatomic_t bInputEnded;          /* check-input got to its end of file */
+    xatomic_t nInputUsed;           /* the bytes it had by then */
+    xatomic_t nInputSame;           /* and how many of them, from the start, were the flood's */
     xbyte_buffer_t upload;
 
     /* The host's half of a direct connection, driven from the server thread. */
@@ -895,6 +898,9 @@ static int host_on_exec(xapi_session_t *pSession, const directgate_pkg_exec_t *p
     {
         size_t nSame = 0;
         while (nSame < g_cli.execInput.nUsed && g_cli.execInput.pData[nSame] == flood_byte(nSame)) nSame++;
+        XSYNC_ATOMIC_SET(&g_cli.nInputUsed, (xatomic_t)g_cli.execInput.nUsed);
+        XSYNC_ATOMIC_SET(&g_cli.nInputSame, (xatomic_t)nSame);
+        XSYNC_ATOMIC_SET(&g_cli.bInputEnded, 1);
         return host_exec_exit(pSession, nSame == CLI_FLOOD_BYTES && nSame == g_cli.execInput.nUsed ? 6 : 1, NULL, XFALSE);
     }
 
@@ -3432,11 +3438,20 @@ static int scenario_stdin(tty_t *pTty, const char *pCfg, const char *pRoot)
     CHECK(bWritten, "write it to a file");
 
     reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.bInputEnded, 0);
     const char *feed[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "check-input", NULL };
     nCode = cli_run_stdin(pTty, feed, sFloodFile, &res);
-    CHECK(nCode == 6 && strlen(out_of(&res.errors)) == 0, "a file larger than the window arrives whole");
+    int bWhole = nCode == 6 && strlen(out_of(&res.errors)) == 0;
+    if (!bWhole && XSYNC_ATOMIC_GET(&g_cli.bInputEnded))
+        fprintf(stderr, "client_e2e_smoke: exit %d, the device got %lu bytes of %u, %lu of them in place\n"
+            "---- stderr ----\n%s\n", nCode, (unsigned long)XSYNC_ATOMIC_GET(&g_cli.nInputUsed), CLI_FLOOD_BYTES,
+            (unsigned long)XSYNC_ATOMIC_GET(&g_cli.nInputSame), out_of(&res.errors));
+    else if (!bWhole)
+        fprintf(stderr, "client_e2e_smoke: exit %d, the device never got to the end of its input\n"
+            "---- stderr ----\n%s\n", nCode, out_of(&res.errors));
     XExec_ResultClear(&res);
     unlink(sFloodFile);
+    CHECK(bWhole, "a file larger than the window arrives whole");
 
     /* An endless stdin is read only as fast as the route takes it: /dev/zero into a command behind a slow link - the
        relay, whose socket the host reads at about 16 MB a second - and dg's memory stays where it was, however much

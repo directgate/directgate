@@ -1424,23 +1424,27 @@ int main(void)
 
     /*
        A PTY reaching EOF raises a status event on its own XAPI_CUSTOM
-       endpoint, whose pSessionData is a terminal - not a connection. Treating
+       endpoint, whose pSessionData is a session - not a connection. Treating
        it as one used to schedule a relay reconnect and write the attempt
-       counter far past the end of the terminal object, which wedged the agent
-       and dropped the device offline every time a remote shell exited.
+       counter far past the end of the object, which wedged the agent and
+       dropped the device offline every time a remote shell exited.
 
-       The buffer is connection-sized so a regression lands inside it rather
-       than corrupting unrelated memory, and zeroed because that is what a
-       real terminal object looks like: a non-zero nNextReconnectMs would
-       make the buggy path skip the reconnect and hide the write.
+       The object is as large as both, so a regression that writes it as a
+       connection lands inside it, and the session it is read as is read whole:
+       a connection-sized one ended 17 KB short of the session's last fields,
+       and reading them crashed wherever the stack ended sooner. It is zeroed
+       because that is what a fresh session looks like: a non-zero
+       nNextReconnectMs would make the buggy path skip the reconnect and hide
+       the write.
     */
-    unsigned char sForeign[sizeof(directgate_conn_t)];
-    memset(sForeign, 0, sizeof(sForeign));
+    static union { directgate_conn_t conn; directgate_session_t session; } foreign;
+    memset(&foreign, 0, sizeof(foreign));
+    const unsigned char *pForeign = (const unsigned char*)&foreign;
 
     xapi_session_t custom;
     memset(&custom, 0, sizeof(custom));
     custom.eRole = XAPI_CUSTOM;
-    custom.pSessionData = sForeign;
+    custom.pSessionData = &foreign;
     custom.sock.nFD = XSOCK_INVALID;
 
     xapi_ctx_t statusCtx;
@@ -1452,9 +1456,9 @@ int main(void)
     CHECK(DirectGate_ServiceCallback(&statusCtx, &custom) == XAPI_CONTINUE,
         "a hung custom endpoint should be reported without further action");
 
-    for (size_t i = 0; i < sizeof(sForeign); i++)
+    for (size_t i = 0; i < sizeof(foreign); i++)
     {
-        CHECK(sForeign[i] == 0,
+        CHECK(pForeign[i] == 0,
             "custom endpoint data must never be written through as a connection");
     }
 

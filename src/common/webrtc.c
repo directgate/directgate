@@ -547,6 +547,7 @@ DG_RTC_CALLBACK_VALUE(SignalingStateChange, rtcSignalingState)
 
 static void DirectGate_WebRTC_CloseDataChannel(int nDC);
 static void DirectGate_WebRTC_OnDataChannel(int nPC, int nDC, void *pCtx);
+static void DirectGate_WebRTC_QueueDataChannelMessage(int nDC, const char *pMessage, int nSize, void *pPtr);
 
 DG_RTC_CALLBACK_SIMPLE(DataChannelOpen)
 DG_RTC_CALLBACK_SIMPLE(DataChannelClosed)
@@ -565,6 +566,18 @@ static void DirectGate_WebRTC_DispatchDataChannel(const directgate_webrtc_event_
 
 static void DirectGate_WebRTC_QueueDataChannel(int nPC, int nDC, void *pCtx)
 {
+    /* Called on the libdatachannel thread that delivers the channel's messages,
+       before it can deliver one: its callbacks go on here, before the event that
+       wakes the loop. Set from the loop, the message callback handed over on the
+       loop's thread what had come in by then while this thread handed over what
+       kept coming, and the two interleaved: a reliable, ordered channel came out
+       of order. The loop still decides whether the channel is kept, and closing
+       one it rejects or never gets to takes its callbacks off again. */
+    rtcSetOpenCallback(nDC, DirectGate_WebRTC_QueueDataChannelOpen);
+    rtcSetClosedCallback(nDC, DirectGate_WebRTC_QueueDataChannelClosed);
+    rtcSetErrorCallback(nDC, DirectGate_WebRTC_QueueDataChannelError);
+    rtcSetMessageCallback(nDC, DirectGate_WebRTC_QueueDataChannelMessage);
+
     if (!DirectGate_WebRTC_EnqueueCallback(pCtx, DIRECTGATE_WEBRTC_CALLBACK, nPC, NULL, 0, nDC,
         DirectGate_WebRTC_DispatchDataChannel)) DirectGate_WebRTC_CloseDataChannel(nDC);
 }
@@ -1582,12 +1595,6 @@ static void DirectGate_WebRTC_OnDataChannel(int nPC, int nDC, void *pPtr)
 
     xlogi("Accepted incoming WebRTC data channel: pc(%d), dc(%d), label(%s), pipefd(%d)",
         nPC, nDC, sLabel, DirectGate_WebRTC_GetPipe(pRTC));
-
-    rtcSetUserPointer(nDC, pRTC);
-    rtcSetOpenCallback(nDC, DirectGate_WebRTC_QueueDataChannelOpen);
-    rtcSetClosedCallback(nDC, DirectGate_WebRTC_QueueDataChannelClosed);
-    rtcSetErrorCallback(nDC, DirectGate_WebRTC_QueueDataChannelError);
-    rtcSetMessageCallback(nDC, DirectGate_WebRTC_QueueDataChannelMessage);
 }
 
 void DirectGate_WebRTC_ParseRtcp(const uint8_t *pData, size_t nSize,

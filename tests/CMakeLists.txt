@@ -80,6 +80,7 @@ foreach(test
         webrtc_config_smoke
         webrtc_lifecycle_smoke
         webrtc_peer_smoke
+        webrtc_order_smoke
         webrtc_media_smoke
         webrtc_queue_smoke
         webrtc_static_smoke
@@ -138,7 +139,7 @@ set_tests_properties(trust_store_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
 # The peer round trip also executes the unmodified libdatachannel dependency.
 # Keep it in the default suite and separately selectable for sanitizer reports.
-set_tests_properties(webrtc_peer_smoke webrtc_media_smoke PROPERTIES LABELS "external-webrtc")
+set_tests_properties(webrtc_peer_smoke webrtc_order_smoke webrtc_media_smoke PROPERTIES LABELS "external-webrtc")
 
 # OpenSSL 3 exposes AES-SIV through EVP. When available, use it as an
 # independent differential oracle for the bundled portable implementation.
