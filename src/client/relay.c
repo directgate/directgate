@@ -47,7 +47,11 @@ xbool_t DirectGate_Relay_FetchEnvelope(directgate_cfg_t *pCfg)
     char sDeviceId[XSTR_MID];
     char sBody[XSTR_MID + XSTR_TINY];
     XCHECK((DirectGate_JsonEscape(sDeviceId, sizeof(sDeviceId), pCfg->sDeviceId) > 0), XFALSE);
-    xstrncpyf(sBody, sizeof(sBody), "{\"deviceId\": \"%s\"}", sDeviceId);
+
+    /* What the connect opens, for the account's activity feed: a forward says so,
+       and the API records any other dg connect as "cli", by dg's User-Agent */
+    const char *pKind = (pCfg->remote.eOp == DIRECTGATE_REMOTE_FORWARD) ? ", \"kind\": \"forward\"" : "";
+    xstrncpyf(sBody, sizeof(sBody), "{\"deviceId\": \"%s\"%s}", sDeviceId, pKind);
 
     directgate_webapi_res_t res;
     if (!DirectGate_WebApi_Request(&res, XHTTP_POST, pCfg->sApiUrl, "/api/v1/sessions/connect", pCfg->sApiToken, NULL, sBody))

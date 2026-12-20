@@ -257,7 +257,7 @@ Device names match in any case. The exact spelling is tried first, then a whole 
 
 The picker marks each device online (green), offline (yellow) or unavailable (red) and refuses to connect to devices the backend would reject anyway - unpaired, expired enrollment, or a share invitation you have not accepted. When stdin is not a terminal it falls back to a numbered prompt.
 
-Once a device is chosen the CLI calls `POST /api/v1/sessions/connect`, which returns the relay URL, the short-lived browser JWT, the routing key and the ICE servers in one round trip. The routing key becomes the `?rk=` query parameter on the relay WebSocket handshake; without it the relay has no route to the agent and drops the connection.
+Once a device is chosen the CLI calls `POST /api/v1/sessions/connect`, which returns the relay URL, the short-lived browser JWT, the routing key and the ICE servers in one round trip. The routing key becomes the `?rk=` query parameter on the relay WebSocket handshake; without it the relay has no route to the agent and drops the connection. `dg forward` also sends `"kind": "forward"`, so the account's activity feed shows the connect as a forward; any other dg connect sends no kind and is recorded as a `dg` terminal by its User-Agent.
 
 The device password is prompted for after the device is chosen and is never written to disk.
 

@@ -172,6 +172,8 @@ typedef struct {
     xatomic_t bStop;
     xatomic_t nDeviceLists;
     xatomic_t nConnects;
+    xatomic_t nForwardKinds;        /* Connects whose body said they open a forward */
+    xatomic_t nOtherKinds;          /* Connects whose body named any other kind */
     xatomic_t nTokenRedeems;
     xatomic_t nRefreshes;
     xatomic_t bRoleOk;
@@ -309,6 +311,8 @@ static void reset_outputs(void)
 {
     XSYNC_ATOMIC_SET(&g_cli.nDeviceLists, 0);
     XSYNC_ATOMIC_SET(&g_cli.nConnects, 0);
+    XSYNC_ATOMIC_SET(&g_cli.nForwardKinds, 0);
+    XSYNC_ATOMIC_SET(&g_cli.nOtherKinds, 0);
     XSYNC_ATOMIC_SET(&g_cli.nTokenRedeems, 0);
     XSYNC_ATOMIC_SET(&g_cli.nRefreshes, 0);
     XSYNC_ATOMIC_SET(&g_cli.bRoleOk, 0);
@@ -449,6 +453,8 @@ static int api_request(xapi_session_t *pSession)
         if (strstr(pBody, CLI_DEVICE_ID) == NULL) return api_respond(pSession, 400, "{\"message\":\"unknown device\"}");
 
         XSYNC_ATOMIC_ADD(&g_cli.nConnects, 1);
+        if (strstr(pBody, "\"kind\": \"forward\"") != NULL) XSYNC_ATOMIC_ADD(&g_cli.nForwardKinds, 1);
+        else if (strstr(pBody, "\"kind\"") != NULL) XSYNC_ATOMIC_ADD(&g_cli.nOtherKinds, 1);
 
         /* Without a routing key in the envelope the client has to take it from the JWT. */
         if (XSYNC_ATOMIC_GET(&g_cli.bEnvelopeNoRk))
@@ -1935,6 +1941,8 @@ static int scenario_password_session(tty_t *pTty, const char *pCfg)
 
     CHECK(wait_flag(&g_cli.bAuthOk, 20000, pTty), "the password logs the client in and the host proves itself");
     CHECK(XSYNC_ATOMIC_GET(&g_cli.nConnects) == 1, "the relay envelope is fetched once, for the chosen device");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nForwardKinds) == 0 && XSYNC_ATOMIC_GET(&g_cli.nOtherKinds) == 0,
+        "a terminal names no kind: the API takes it from dg's User-Agent");
     CHECK(XSYNC_ATOMIC_GET(&g_cli.bRoleOk), "the client announces itself with the relay token from the envelope");
     CHECK(wait_flag(&g_cli.bTerminalStarted, 20000, pTty), "the client asks for a terminal after logging in");
     CHECK(wait_flag(&g_cli.bInitialResize, 5000, pTty), "the client reports the size of the terminal it runs in");
@@ -2797,6 +2805,8 @@ static int scenario_remote(tty_t *pTty, const char *pCfg, const char *pRoot)
     CHECK(XSYNC_ATOMIC_GET(&g_cli.nRemoteRtcMsgs) > 0 && XSYNC_ATOMIC_GET(&g_cli.nRemoteRelayMsgs) == 0,
         "a command's own traffic goes over the data channel, and none of it over the relay");
     CHECK(strstr(out_of(&res.errors), "RTC") == NULL, "nothing of dg's own reaches the command's stderr");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nForwardKinds) == 0 && XSYNC_ATOMIC_GET(&g_cli.nOtherKinds) == 0,
+        "a command names no kind either");
     XExec_ResultClear(&res);
 
     /* An agent that cannot set WebRTC up says so: the relay is taken at once, with nothing waited out */
@@ -3691,6 +3701,9 @@ static int scenario_forward(tty_t *pTty, const char *pCfg, const char *pRoot)
         "the streams go over the data channel, and none of them over the relay");
     CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdViolations) == 0, "the client keeps to the protocol");
     CHECK(strstr(sErrors, "through the relay") == NULL, "no word of the relay when the channel carries it");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nConnects) > 0 && XSYNC_ATOMIC_GET(&g_cli.nOtherKinds) == 0 &&
+        XSYNC_ATOMIC_GET(&g_cli.nForwardKinds) == XSYNC_ATOMIC_GET(&g_cli.nConnects),
+        "each connect of a forward tells the API it opens one, for the account's activity feed");
 
     /* On the relay, when the device cannot set WebRTC up: the same, with a word about it; SIGTERM ends it too */
     reset_outputs();
