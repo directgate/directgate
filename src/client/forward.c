@@ -601,8 +601,7 @@ static void DirectGate_Forward_Listening(directgate_forward_t *pFwd)
         char sLine[DIRECTGATE_FORWARD_ADDR_MAX * 2 + 8];
 
         int nLength = snprintf(sLine, sizeof(sLine), "%s -> %s\n", pListener->sAddr, pListener->sTarget);
-        if (nLength > 0 && (size_t)nLength < sizeof(sLine))
-            DirectGate_Remote_Emit(pRemote, XFALSE, (const uint8_t*)sLine, (size_t)nLength);
+        if (nLength > 0 && (size_t)nLength < sizeof(sLine)) DirectGate_Remote_Say(pRemote, XFALSE, sLine, (size_t)nLength);
 
         if (!DirectGate_Forward_IsLoopback(&pReq->forwards[i]))
         {
@@ -689,6 +688,9 @@ static int DirectGate_Forward_HandleOpened(directgate_forward_t *pFwd, const dir
     directgate_forward_listener_t *pListener = &pFwd->listeners[pStream->nUser];
     if (xstrcmp(pPkg->pStatus, "ok"))
     {
+        xlogd("Forwarded connection established: stream(%u), target(%s), ms(%llu)",
+            pStream->nId, pStream->sLabel, (unsigned long long)(XTime_GetMonoMs() - pStream->nStartMs));
+
         pListener->sRefusal[0] = XSTR_NUL;
         DirectGate_Tunnel_Opened(pTunnel, pStream, pPkg->nWindow);
         return XAPI_CONTINUE;
@@ -761,6 +763,33 @@ int DirectGate_Forward_HandleMessage(directgate_remote_t *pRemote, const directg
     return XAPI_DISCONNECT;
 }
 
+/* Who connected, as the log names it: an address and port, the way dg writes a listener's */
+static void DirectGate_Forward_PeerName(XSOCKET nFd, xbool_t bUnix, char *pOut, size_t nSize)
+{
+    xstrncpy(pOut, nSize, bUnix ? "local" : "unknown");
+    if (bUnix) return;
+
+    struct sockaddr_storage addr;
+    socklen_t nLength = sizeof(addr);
+    char sHost[INET6_ADDRSTRLEN];
+
+    memset(&addr, 0, sizeof(addr));
+    if (getpeername(nFd, (struct sockaddr*)&addr, &nLength) < 0) return;
+
+    if (addr.ss_family == AF_INET)
+    {
+        const struct sockaddr_in *pAddr = (const struct sockaddr_in*)&addr;
+        if (inet_ntop(AF_INET, &pAddr->sin_addr, sHost, sizeof(sHost)) != NULL)
+            xstrncpyf(pOut, nSize, "%s:%u", sHost, (unsigned)ntohs(pAddr->sin_port));
+    }
+    else if (addr.ss_family == AF_INET6)
+    {
+        const struct sockaddr_in6 *pAddr = (const struct sockaddr_in6*)&addr;
+        if (inet_ntop(AF_INET6, &pAddr->sin6_addr, sHost, sizeof(sHost)) != NULL)
+            xstrncpyf(pOut, nSize, "[%s]:%u", sHost, (unsigned)ntohs(pAddr->sin6_port));
+    }
+}
+
 static void DirectGate_Forward_Open(directgate_forward_t *pFwd, uint32_t nIndex, XSOCKET nFd)
 {
     directgate_tunnel_t *pTunnel = &pFwd->tunnel;
@@ -815,7 +844,14 @@ static void DirectGate_Forward_Open(directgate_forward_t *pFwd, uint32_t nIndex,
         return;
     }
 
-    xlogi("Forwarded connection opening: stream(%u), listener(%s), target(%s)", nId, pListener->sAddr, pListener->sTarget);
+    if (XLog_IsEnabled(XLOG_INFO))
+    {
+        char sPeer[DIRECTGATE_FORWARD_ADDR_MAX];
+        DirectGate_Forward_PeerName(nFd, pSpec->bUnix, sPeer, sizeof(sPeer));
+
+        xlogi("Forwarded connection accepted: stream(%u), from(%s), listener(%s), target(%s)",
+            nId, sPeer, pListener->sAddr, pListener->sTarget);
+    }
 }
 
 static xbool_t DirectGate_Forward_AcceptAgain(int nError)

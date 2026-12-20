@@ -83,6 +83,8 @@ typedef struct directgate_webrtc_ {
     xbool_t bVideoTrackOpen;    /* Outbound media track is open */
     xbool_t bVideoKeyframeRequested; /* new track or RTCP PLI/FIR needs an IDR */
     xbool_t bActiveRelay;       /* selected active ICE pair uses TURN (main thread) */
+    int nRouteLogPC;            /* The peer connection whose route was logged last, and the route: */
+    char sRouteLog[XSTR_MICRO]; /* logged again only when it changes (queueLock) */
     uint32_t nSignalGeneration; /* Browser negotiation generation; rejects stale SDP/ICE */
 
     /* Background P2P candidate. The active TURN peer remains untouched until

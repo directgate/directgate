@@ -305,9 +305,61 @@ static int helpers(void)
     return 0;
 }
 
+static char g_sLogged[1024];
+
+static int capture_log(const char *pLog, size_t nLength, xlog_flag_t eFlag, void *pCtx)
+{
+    (void)eFlag;
+    (void)pCtx;
+
+    size_t nUsed = strlen(g_sLogged);
+    size_t nCopy = nLength < sizeof(g_sLogged) - 1 - nUsed ? nLength : sizeof(g_sLogged) - 1 - nUsed;
+    memcpy(g_sLogged + nUsed, pLog, nCopy);
+    g_sLogged[nUsed + nCopy] = '\0';
+    return 0;
+}
+
+/* What the log says of the transport: a candidate by its type and never its address, ICE servers by kind */
+static int logging(void)
+{
+    char type[XSTR_PICO];
+    DirectGate_WebRTC_CandidateType("candidate:1 1 UDP 2122317823 192.168.1.5 50000 typ host", type, sizeof(type));
+    CHECK(!strcmp(type, "host"), "a host candidate is named by its type");
+    DirectGate_WebRTC_CandidateType("candidate:2 1 UDP 1686052607 203.0.113.7 61000 typ srflx raddr 0.0.0.0 rport 0",
+        type, sizeof(type));
+    CHECK(!strcmp(type, "srflx"), "a server-reflexive one too, without what follows the type");
+    DirectGate_WebRTC_CandidateType(NULL, type, sizeof(type));
+    CHECK(!strcmp(type, "unknown"), "no candidate has no type");
+    DirectGate_WebRTC_CandidateType("candidate:3 1 UDP 1 10.0.0.1 9 typ ", type, sizeof(type));
+    CHECK(!strcmp(type, "unknown"), "and nor does one whose type is empty");
+    DirectGate_WebRTC_CandidateType("candidate:4 1 UDP 1 10.0.0.1 9 typ relayrelayrelay", type, 8);
+    CHECK(!strcmp(type, "relayre"), "a type longer than the room is cut to it");
+
+    xlog_defaults();
+    xlog_setfl(XLOG_ALL);
+    XLog_CallbackSet(capture_log, NULL);
+
+    directgate_webrtc_t rtc;
+    DirectGate_WebRTC_Init(&rtc);
+    directgate_ice_server_t servers[3];
+    xstrncpy(servers[0], sizeof(servers[0]), "stun:stun.example.org:3478");
+    xstrncpy(servers[1], sizeof(servers[1]), "turn:someone:secret@turn.example.org:3478");
+    xstrncpy(servers[2], sizeof(servers[2]), "turns:turn.example.org:5349");
+    DirectGate_WebRTC_SetIceServers(&rtc, (const directgate_ice_server_t*)servers, 3);
+
+    XLog_CallbackSet(NULL, NULL);
+    XLog_Destroy();
+    DirectGate_WebRTC_Clear(&rtc);
+
+    CHECK(strstr(g_sLogged, "Configured WebRTC ICE servers: stun(1), turn(2)") != NULL, "ICE servers are logged by kind");
+    CHECK(strstr(g_sLogged, "secret") == NULL && strstr(g_sLogged, "example.org") == NULL,
+        "and never by their URLs, which can carry credentials");
+    return 0;
+}
+
 int main(void)
 {
-    if (negotiation() || handles() || framing() || helpers() || local_description()) return 1;
+    if (negotiation() || handles() || framing() || helpers() || local_description() || logging()) return 1;
     puts("webrtc_static_smoke: OK");
     return 0;
 }

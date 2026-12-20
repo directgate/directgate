@@ -825,6 +825,7 @@ void DirectGate_WebRTC_Init(directgate_webrtc_t *pRTC)
     pRTC->bVideoTrackOpen = XFALSE;
     pRTC->bVideoKeyframeRequested = XFALSE;
     pRTC->bActiveRelay = XFALSE;
+    pRTC->nRouteLogPC = -1;
     pRTC->nSignalGeneration = 0;
     pRTC->nPendingSignalGeneration = 0;
     pRTC->bPendingDataOpen = XFALSE;
@@ -941,10 +942,12 @@ void DirectGate_WebRTC_SetIceServers(directgate_webrtc_t *pRTC, const directgate
         }
     }
 
-    xlogi("Configured WebRTC ICE servers: pc(%d), dc(%d), ice(%u)",
-        DirectGate_WebRTC_GetPC(pRTC),
-        DirectGate_WebRTC_GetDC(pRTC),
-        pRTC->nIceSrvCount);
+    /* By kind only: a TURN URL can carry its credentials */
+    uint32_t nTurn = 0;
+    for (i = 0; i < pRTC->nIceSrvCount; i++)
+        if (!strncmp(pRTC->sIceServers[i], "turn", 4)) nTurn++;
+
+    xlogi("Configured WebRTC ICE servers: stun(%u), turn(%u)", (unsigned)pRTC->nIceSrvCount - nTurn, nTurn);
 }
 
 static void DirectGate_WebRTC_DestroyPending(directgate_webrtc_t *pRTC)
@@ -1190,6 +1193,28 @@ static xbool_t DirectGate_WebRTC_IsRelayCandidate(const char *pCandidate)
     return strstr(pCandidate, " typ relay") != NULL ? XTRUE : XFALSE;
 }
 
+/* What the log calls a candidate: its type - host, srflx, prflx or relay - and never its address */
+static void DirectGate_WebRTC_CandidateType(const char *pCandidate, char *pOut, size_t nSize)
+{
+    const char *pType = xstrused(pCandidate) ? strstr(pCandidate, " typ ") : NULL;
+    size_t nLength = 0;
+
+    if (pType != NULL)
+    {
+        pType += 5;
+        while (pType[nLength] != XSTR_NUL && pType[nLength] != ' ' && nLength + 1 < nSize) nLength++;
+    }
+
+    if (!nLength)
+    {
+        xstrncpy(pOut, nSize, "unknown");
+        return;
+    }
+
+    memcpy(pOut, pType, nLength);
+    pOut[nLength] = XSTR_NUL;
+}
+
 /* Browser getStats() is not consistent about exposing linked candidate
  * records. The agent can inspect its selected pair directly, so report the
  * active route classification as a signaling hint. */
@@ -1208,7 +1233,22 @@ static void DirectGate_WebRTC_NotifyTransport(directgate_webrtc_t *pRTC, int nPC
     }
 
     xbool_t bRelay = DirectGate_WebRTC_IsRelayCandidate(sLocal) || DirectGate_WebRTC_IsRelayCandidate(sRemote);
-    xlogn("Selected WebRTC transport: pc(%d), route(%s)", nPC, bRelay ? "turn" : "p2p");
+    char sLocalType[XSTR_PICO], sRemoteType[XSTR_PICO], sRoute[XSTR_MICRO];
+
+    DirectGate_WebRTC_CandidateType(sLocal, sLocalType, sizeof(sLocalType));
+    DirectGate_WebRTC_CandidateType(sRemote, sRemoteType, sizeof(sRemoteType));
+    xstrncpyf(sRoute, sizeof(sRoute), "%s %s %s", bRelay ? "turn" : "p2p", sLocalType, sRemoteType);
+
+    /* ICE reports connected, then completed, most often on the same pair: a route is news once */
+    XSync_Lock(&pRTC->queueLock);
+    xbool_t bChanged = (pRTC->nRouteLogPC != nPC || strcmp(pRTC->sRouteLog, sRoute)) ? XTRUE : XFALSE;
+    pRTC->nRouteLogPC = nPC;
+    xstrncpy(pRTC->sRouteLog, sizeof(pRTC->sRouteLog), sRoute);
+    XSync_Unlock(&pRTC->queueLock);
+
+    xlogfl(bChanged ? XLOG_NOTE : XLOG_DEBUG, "Selected WebRTC transport: pc(%d), route(%s), local(%s), remote(%s)",
+        nPC, bRelay ? "turn" : "p2p", sLocalType, sRemoteType);
+
     pRTC->bActiveRelay = bRelay;
 
     xjson_obj_t *pHeader = XJSON_NewObject(NULL, NULL, XSTDNON);
@@ -1311,8 +1351,11 @@ static void DirectGate_WebRTC_OnLocalCandidate(int nPC, const char *pCand, const
 
     const char *pUseMid = xstrused(pMid) ? pMid : DIRECTGATE_RTC_DEFAULT_MID;
 
-    xlogi("Generated local WebRTC ICE candidate: pc(%d), dc(%d), mid(%s), generation(%u)",
-        nPC, DirectGate_WebRTC_GetDataChannelForPeer(pRTC, nPC), pUseMid,
+    char sType[XSTR_PICO];
+    DirectGate_WebRTC_CandidateType(pCand, sType, sizeof(sType));
+
+    xlogi("Generated local WebRTC ICE candidate: pc(%d), dc(%d), type(%s), mid(%s), generation(%u)",
+        nPC, DirectGate_WebRTC_GetDataChannelForPeer(pRTC, nPC), sType, pUseMid,
         DirectGate_WebRTC_IsPendingPeerConnection(pRTC, nPC) ?
         pRTC->nPendingSignalGeneration : pRTC->nSignalGeneration);
 
@@ -1476,7 +1519,7 @@ static void DirectGate_WebRTC_OnDataChannelOpen(int nDC, void *pPtr)
         return;
     }
 
-    xlogn("WebRTC data channel opened: pc(%d), dc(%d), pipefd(%d)",
+    xlogi("WebRTC data channel opened: pc(%d), dc(%d), pipefd(%d)",
         DirectGate_WebRTC_GetPC(pRTC), nDC, DirectGate_WebRTC_GetPipe(pRTC));
 
     DirectGate_WebRTC_Enqueue(pRTC, DIRECTGATE_WEBRTC_OPEN, nDC, NULL, 0);
@@ -2001,8 +2044,8 @@ XSTATUS DirectGate_WebRTC_CreateOffer(directgate_webrtc_t *pRTC)
     XCHECK((pRTC->nPeerConnectionID >= 0),
         xthrow("Failed to create peer connection: iceServers(%d)", config.iceServersCount));
 
-    xlogn("Created WebRTC peer connection: pc(%d), dc(%d), iceServers(%d)",
-        DirectGate_WebRTC_GetPC(pRTC), DirectGate_WebRTC_GetDC(pRTC), config.iceServersCount);
+    xlogn("Created WebRTC peer connection: pc(%d), iceServers(%d)",
+        DirectGate_WebRTC_GetPC(pRTC), config.iceServersCount);
 
     /* Set callbacks */
     rtcSetUserPointer(pRTC->nPeerConnectionID, pRTC);
@@ -2670,7 +2713,7 @@ static void DirectGate_WebRTC_DispatchDataCb(directgate_webrtc_t *pRTC, directga
     XCHECK_VOID((pEvt != NULL));
     XCHECK_VOID_NL((pRTC->dataCb != NULL));
 
-    xlogd("Dispatching WebRTC data callback: pc(%d), dc(%d), bytes(%zu)",
+    xlogt("Dispatching WebRTC data callback: pc(%d), dc(%d), bytes(%zu)",
         DirectGate_WebRTC_GetPC(pRTC), DirectGate_WebRTC_GetDC(pRTC), pEvt->nLength);
 
     pRTC->dataCb(pEvt->pData, pEvt->nLength, pRTC->pDataCtx);

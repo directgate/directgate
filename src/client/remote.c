@@ -111,6 +111,64 @@ xbool_t DirectGate_Remote_Emit(directgate_remote_t *pRemote, xbool_t bStdErr, co
     return (!nLength || XByteBuffer_Add(pCapture, pData, nLength) > 0) ? XTRUE : XFALSE;
 }
 
+/* -v 2 and up puts dg's log on the screen: more than the errors and warnings it shows anyway */
+xbool_t DirectGate_Remote_LogsOnScreen(void)
+{
+    if (!XLog_IsEnabled(XLOG_NOTE) || !XLog_IsEnabled(XLOG_NONE)) return XFALSE;
+
+    xlog_cfg_t cfg;
+    XLog_ConfigGet(&cfg);
+    return (cfg.bToScreen && cfg.bToStdErr) ? XTRUE : XFALSE;
+}
+
+/* Both descriptors are the one terminal a person reads */
+static xbool_t DirectGate_Remote_OneTerminal(int nFd, int nOther)
+{
+#ifdef _WIN32
+    DWORD nMode = 0;
+    return (GetConsoleMode((HANDLE)_get_osfhandle(nFd), &nMode) &&
+            GetConsoleMode((HANDLE)_get_osfhandle(nOther), &nMode)) ? XTRUE : XFALSE;
+#else
+    struct stat one, other;
+    if (!isatty(nFd) || !isatty(nOther)) return XFALSE;
+    if (fstat(nFd, &one) < 0 || fstat(nOther, &other) < 0) return XFALSE;
+    return one.st_rdev == other.st_rdev ? XTRUE : XFALSE;
+#endif
+}
+
+/* With the log on the screen, dg's words for stderr are lines of it, and so are those for stdout when stdout is
+   the same terminal: a program reading stdout gets them as they are. So does a session capturing either. */
+static xbool_t DirectGate_Remote_LogTakes(const directgate_remote_t *pRemote, xbool_t bStdErr)
+{
+    if ((bStdErr ? pRemote->pErrCapture : pRemote->pOutCapture) != NULL) return XFALSE;
+    if (pRemote->nErrFd != 2 || (!bStdErr && pRemote->nOutFd != 1)) return XFALSE;
+    if (!DirectGate_Remote_LogsOnScreen()) return XFALSE;
+    return bStdErr ? XTRUE : DirectGate_Remote_OneTerminal(1, 2);
+}
+
+void DirectGate_Remote_Say(directgate_remote_t *pRemote, xbool_t bStdErr, const char *pText, size_t nLength)
+{
+    XCHECK_VOID_NL((pRemote != NULL && pText != NULL));
+
+    if (!DirectGate_Remote_LogTakes(pRemote, bStdErr))
+    {
+        DirectGate_Remote_Emit(pRemote, bStdErr, (const uint8_t*)pText, nLength);
+        return;
+    }
+
+    /* Timestamped and aligned under the rest, the same words line by line */
+    while (nLength > 0)
+    {
+        const char *pEnd = memchr(pText, '\n', nLength);
+        size_t nLine = pEnd != NULL ? (size_t)(pEnd - pText) : nLength;
+        if (nLine > 0) xlog("%.*s", (int)nLine, pText);
+
+        size_t nNext = pEnd != NULL ? nLine + 1 : nLine;
+        pText += nNext;
+        nLength -= nNext;
+    }
+}
+
 /* dg's own word about the operation, where its stderr goes */
 void DirectGate_Remote_Tell(directgate_remote_t *pRemote, const char *pFmt, ...)
 {
@@ -123,7 +181,7 @@ void DirectGate_Remote_Tell(directgate_remote_t *pRemote, const char *pFmt, ...)
 
     if (nLength <= 0) return;
     size_t nUsed = (size_t)nLength < sizeof(sMessage) ? (size_t)nLength : sizeof(sMessage) - 1;
-    DirectGate_Remote_Emit(pRemote, XTRUE, (const uint8_t*)sMessage, nUsed);
+    DirectGate_Remote_Say(pRemote, XTRUE, sMessage, nUsed);
 }
 
 /* What dg's messages call the operation: a tree's step speaks for the tree */

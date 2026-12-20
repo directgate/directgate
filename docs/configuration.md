@@ -223,6 +223,14 @@ an AI agent told to run `dg -h` first. It needs no configuration or sign-in. On 
 dim; piped, with `NO_COLOR` set or with `TERM=dumb` it is plain text. Arguments `dg` does not understand print a
 one-line pointer to `dg -h` on stderr and exit `255`.
 
+`-v <1-5>` writes `dg`'s log to stderr. 1 is what `dg` shows anyway, errors and warnings; 2 adds the steps of the
+connection: the relay, authentication, the WebRTC route with its candidates' types, the data channel. 3 details each
+step and each connection `dg forward` carries, 4 adds debugging, and 5 everything down to each frame and file chunk.
+From 2 on, stderr is that log, so `dg`'s own words there - a failure, a warning, a note about the relay - are lines of
+it, timestamped and aligned under the rest, in the same words. So is what `dg` would print on stdout when stdout is
+the terminal the log is on, `dg forward`'s listening line for one. A stdout that is piped or redirected always gets its
+output as it is.
+
 ### Signing in
 
 ```sh
@@ -403,6 +411,9 @@ A spec is what `ssh -L` takes: `[<bind>:]<local port>:<host>:<port>`, with a bar
 ```
 127.0.0.1:15432 -> localhost:5432
 ```
+
+With `-v 2` or more on the same terminal, that line is a line of the log instead (see [CLI client](#cli-client)); at
+`-v 3` the log has each connection too, who made it and, when it ends, the bytes each way and how long it lasted.
 
 Each connection that comes is carried to the device as a stream of its own; one the device cannot make is closed here and said on stderr. The streams take the data channel, or the relay when WebRTC cannot be established (`dg` says so on stderr, since the relay's limit then caps the throughput). A data channel that goes ends the forward: it is never moved to the relay midway. Ctrl-C or SIGTERM ends it with exit 0; a device that cannot forward, a refused target, a lost session or anything else that ends it exits 255. Each connection still open then is reset at both ends.
 

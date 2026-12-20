@@ -3628,20 +3628,84 @@ static void read_stderr(xexec_t *pExec, char *pText, size_t nSize)
     }
 }
 
-/* dg forwards a port, the bytes go both ways and each side's end of file reaches the other; a signal ends it with 0 */
-static int fwd_round_trip(tty_t *pTty, const char *pCfg, const char *pSpec, int nTarget, uint16_t nTargetPort, int nSignal,
-                          char *pErrors, size_t nErrors)
+/* The line of pText that holds pNeedle, as dg's log frames it: a time, the alignment, then words that begin with
+   pWords. Those words, or NULL. */
+static const char* framed_words(const char *pText, const char *pNeedle, const char *pWords)
+{
+    const char *pAt = strstr(pText, pNeedle);
+    if (pAt == NULL) return NULL;
+
+    const char *pLine = pAt;
+    while (pLine > pText && pLine[-1] != '\n') pLine--;
+
+    unsigned int nHour, nMinute, nSecond, nMs;
+    if (sscanf(pLine, "%2u:%2u:%2u.%3u", &nHour, &nMinute, &nSecond, &nMs) != 4 || pLine[12] != ' ') return NULL;
+
+    const char *pWord = pLine + 12;
+    while (*pWord == ' ') pWord++;
+    return (pWord <= pAt && !strncmp(pWord, pWords, strlen(pWords))) ? pWord : NULL;
+}
+
+/* pNeedle begins a line of pText: dg's words as they are, with nothing in front */
+static int plain_line(const char *pText, const char *pNeedle)
+{
+    const char *pAt = strstr(pText, pNeedle);
+    return pAt != NULL && (pAt == pText || pAt[-1] == '\n');
+}
+
+/* The routes dg logged, at note: each named with its candidates' types, none the same as the one before it. ICE
+   reports connected, then completed; the pair it uses can change in between - a peer-reflexive candidate learned
+   first, the signalled one after - and then each is news. On failure, what was logged goes to stderr. */
+static int routes_logged_once(const char *pText)
+{
+    const char *pTag = "<note>  Selected WebRTC transport: ";
+    char sLast[256] = "";
+    int nRoutes = 0, nOk = 1;
+
+    for (const char *pAt = strstr(pText, pTag); pAt != NULL; pAt = strstr(pAt + 1, pTag))
+    {
+        const char *pRoute = pAt + strlen(pTag);
+        size_t nLength = strcspn(pRoute, "\r\n");
+        char sRoute[256];
+        snprintf(sRoute, sizeof(sRoute), "%.*s", (int)nLength, pRoute);
+
+        if (strstr(sRoute, "route(p2p), local(") == NULL || strstr(sRoute, "), remote(") == NULL) nOk = 0;
+        if (!strcmp(sRoute, sLast)) nOk = 0;
+        xstrncpy(sLast, sizeof(sLast), sRoute);
+        nRoutes++;
+    }
+
+    if (nOk && nRoutes > 0) return 1;
+    for (const char *pAt = strstr(pText, pTag); pAt != NULL; pAt = strstr(pAt + 1, pTag))
+        fprintf(stderr, "client_e2e_smoke: logged %.*s\n", (int)strcspn(pAt, "\r\n"), pAt);
+    return 0;
+}
+
+static int count_of(const char *pText, const char *pNeedle)
+{
+    int nCount = 0;
+    for (const char *pAt = strstr(pText, pNeedle); pAt != NULL; pAt = strstr(pAt + 1, pNeedle)) nCount++;
+    return nCount;
+}
+
+/* dg forwards a port, the bytes go both ways and each side's end of file reaches the other; a signal ends it with 0.
+   pVerbose, when given, is dg's -v. */
+static int fwd_round_trip(tty_t *pTty, const char *pCfg, const char *pSpec, const char *pVerbose, int nTarget,
+                          uint16_t nTargetPort, int nSignal, char *pErrors, size_t nErrors)
 {
     xexec_t exec;
     const char *args[] = { "forward", "-c", pCfg, CLI_DEVICE_ID, pSpec, NULL };
-    CHECK(cli_spawn(pTty, args, &exec), "start dg forward");
+    const char *verbose[] = { "forward", "-v", pVerbose, "-c", pCfg, CLI_DEVICE_ID, pSpec, NULL };
+    CHECK(cli_spawn(pTty, pVerbose != NULL ? verbose : args, &exec), "start dg forward");
 
-    char sLine[256], sExpected[64];
+    char sLine[256], sExpected[64], sWhole[96];
     unsigned int nPort = 0;
     snprintf(sExpected, sizeof(sExpected), " -> localhost:%u\n", (unsigned)nTargetPort);
     CHECK(read_stdout_line(&exec, sLine, sizeof(sLine), 30000), "dg prints where it listens, once the device agreed");
     CHECK(sscanf(sLine, "127.0.0.1:%u", &nPort) == 1 && nPort > 0 && nPort < 65536 && strstr(sLine, sExpected) != NULL,
         "the line names the local address, the port the system chose, and the target");
+    snprintf(sWhole, sizeof(sWhole), "127.0.0.1:%u -> localhost:%u\n", nPort, (unsigned)nTargetPort);
+    CHECK(!strcmp(sLine, sWhole), "and is only that: a program reading stdout gets it as it is, with -v too");
 
     int nApp = fwd_connect((uint16_t)nPort);
     CHECK(nApp >= 0, "an application connects to the forwarded port");
@@ -3706,16 +3770,60 @@ static int scenario_forward(tty_t *pTty, const char *pCfg, const char *pRoot)
     nCode = cli_run(pTty, denied, NULL, 0, &res);
     CHECK(nCode == 255 && strstr(out_of(&res.errors), "allow list does not include it") != NULL,
         "a target the device does not allow fails, and says why");
+    CHECK(plain_line(out_of(&res.errors), "dg: forward: localhost:"), "in dg's own words, as they are");
     CHECK(strstr(out_of(&res.output), "->") == NULL, "nothing was listened on for it");
     XExec_ResultClear(&res);
 
-    /* Over the data channel; Ctrl-C ends it */
+    /* -v 1 is what dg shows anyway; from -v 2, stderr is dg's log, and what dg says itself is one of its lines */
     reset_outputs();
-    if (fwd_round_trip(pTty, pCfg, sSpec, nTarget, nTargetPort, SIGINT, sErrors, sizeof(sErrors))) return 1;
+    const char *deniedQuiet[] = { "forward", "-v", "1", "-c", pCfg, CLI_DEVICE_ID, sDenied, NULL };
+    nCode = cli_run(pTty, deniedQuiet, NULL, 0, &res);
+    CHECK(nCode == 255 && plain_line(out_of(&res.errors), "dg: forward: localhost:"), "-v 1 leaves dg's words as they are");
+    XExec_ResultClear(&res);
+
+    reset_outputs();
+    const char *deniedLogged[] = { "forward", "-v", "2", "-c", pCfg, CLI_DEVICE_ID, sDenied, NULL };
+    nCode = cli_run(pTty, deniedLogged, NULL, 0, &res);
+    CHECK(nCode == 255 && framed_words(out_of(&res.errors), "allow list does not include it", "dg: forward: localhost:"),
+        "with -v the refusal is a line of the log, in the same words");
+    CHECK(!plain_line(out_of(&res.errors), "dg: forward:"), "and not a line of its own among the log's");
+    XExec_ResultClear(&res);
+
+    /* Over the data channel, with dg's log on stderr; Ctrl-C ends it */
+    reset_outputs();
+    if (fwd_round_trip(pTty, pCfg, sSpec, "2", nTarget, nTargetPort, SIGINT, sErrors, sizeof(sErrors))) return 1;
     CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdRtcMsgs) > 0 && XSYNC_ATOMIC_GET(&g_cli.nFwdRelayMsgs) == 0,
         "the streams go over the data channel, and none of them over the relay");
     CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdViolations) == 0, "the client keeps to the protocol");
     CHECK(strstr(sErrors, "through the relay") == NULL, "no word of the relay when the channel carries it");
+    CHECK(routes_logged_once(sErrors),
+        "the route is logged once, with the candidates' types, though ICE reports it connected and then completed");
+    CHECK(strstr(sErrors, " -> localhost:") == NULL, "the log leaves the listening line to stdout, which is not the terminal");
+
+    /* With -v on the terminal stdout shares, the listening line is a line of the log there, and so is each connection */
+    reset_outputs();
+    char sArrow[64];
+    snprintf(sArrow, sizeof(sArrow), " -> localhost:%u", (unsigned)nTargetPort);
+    const char *onTerminal[] = { "forward", "-v", "3", "-c", pCfg, CLI_DEVICE_ID, sSpec, NULL };
+    CHECK(tty_start(pTty, onTerminal, XTRUE), "start dg forward -v 3 on a terminal");
+    CHECK(tty_expect(pTty, sArrow, 30000), "dg says where it listens on the terminal");
+
+    const char *pListening = framed_words(pTty->sScreen, sArrow, "127.0.0.1:");
+    unsigned int nTermPort = 0;
+    CHECK(pListening != NULL && sscanf(pListening, "127.0.0.1:%u", &nTermPort) == 1 && nTermPort > 0 && nTermPort < 65536,
+        "as a line of the log: timestamped and aligned like the rest, the same words after");
+    CHECK(count_of(pTty->sScreen, sArrow) == 1, "and only there, not once more as a line of its own");
+
+    int nTermApp = fwd_connect((uint16_t)nTermPort);
+    CHECK(nTermApp >= 0, "an application connects to the port on the terminal's forward");
+    int nTermConn = fwd_accept(nTarget, 30000);
+    CHECK(nTermConn >= 0, "and the device connects to the target");
+    CHECK(tty_expect(pTty, "Forwarded connection accepted: stream(1), from(127.0.0.1:", 30000),
+        "the connection is logged with who made it");
+    close(nTermApp);
+    close(nTermConn);
+    CHECK(tty_expect(pTty, "Forwarded connection closed: stream(1)", 30000), "and its end too");
+    CHECK(kill(pTty->nPid, SIGINT) == 0 && tty_finish(pTty, 20000) == 0, "a signal ends it with 0 on a terminal as well");
     CHECK(XSYNC_ATOMIC_GET(&g_cli.nConnects) > 0 && XSYNC_ATOMIC_GET(&g_cli.nOtherKinds) == 0 &&
         XSYNC_ATOMIC_GET(&g_cli.nForwardKinds) == XSYNC_ATOMIC_GET(&g_cli.nConnects),
         "each connect of a forward tells the API it opens one, for the account's activity feed");
@@ -3723,10 +3831,11 @@ static int scenario_forward(tty_t *pTty, const char *pCfg, const char *pRoot)
     /* On the relay, when the device cannot set WebRTC up: the same, with a word about it; SIGTERM ends it too */
     reset_outputs();
     XSYNC_ATOMIC_SET(&g_cli.eRtcMode, HOST_RTC_REFUSE);
-    if (fwd_round_trip(pTty, pCfg, sSpec, nTarget, nTargetPort, SIGTERM, sErrors, sizeof(sErrors))) return 1;
+    if (fwd_round_trip(pTty, pCfg, sSpec, NULL, nTarget, nTargetPort, SIGTERM, sErrors, sizeof(sErrors))) return 1;
     CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdRelayMsgs) > 0 && XSYNC_ATOMIC_GET(&g_cli.nFwdRtcMsgs) == 0,
         "without a channel the relay carries the streams");
-    CHECK(strstr(sErrors, "through the relay") != NULL, "and dg says the data goes through the relay");
+    CHECK(plain_line(sErrors, "dg: forward: no direct connection to the device") && strstr(sErrors, "through the relay"),
+        "and dg says the data goes through the relay, a line of its own without -v");
     CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdViolations) == 0, "the client keeps to the protocol on the relay too");
 
     /* The channel goes while bytes flow: dg fails, and nothing of the streams moves over to the relay - where it

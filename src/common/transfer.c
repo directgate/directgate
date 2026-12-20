@@ -553,7 +553,7 @@ XSTATUS DirectGate_Transfer_SendNext(directgate_transfer_t *pFT, directgate_file
     pFT->nBytesXferred += nRead;
     pFT->nCurrentChunk++;
 
-    xlogd("Sent transfer chunk: id(%s), chunk(%u/%u), bytes(%zu), total(%" PRIu64 "/%" PRIu64 ")",
+    xlogt("Sent transfer chunk: id(%s), chunk(%u/%u), bytes(%zu), total(%" PRIu64 "/%" PRIu64 ")",
         DirectGate_Transfer_GetId(pFT), pFT->nCurrentChunk, pFT->nTotalChunks,
         nRead, pFT->nBytesXferred, pFT->nSize);
 
@@ -771,7 +771,7 @@ XSTATUS DirectGate_Transfer_HandleChunk(directgate_transfer_t *pFT, const direct
     pFT->nBytesXferred += pFilePkg->data.nPayloadLength;
     pFT->nCurrentChunk++;
 
-    xlogd("Received transfer chunk: id(%s), chunk(%u/%u), bytes(%zu), total(%" PRIu64 "/%" PRIu64 ")",
+    xlogt("Received transfer chunk: id(%s), chunk(%u/%u), bytes(%zu), total(%" PRIu64 "/%" PRIu64 ")",
         DirectGate_Transfer_GetId(pFT), pFT->nCurrentChunk, pFT->nTotalChunks,
         pFilePkg->data.nPayloadLength, pFT->nBytesXferred, pFT->nSize);
 

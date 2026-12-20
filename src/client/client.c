@@ -239,8 +239,13 @@ static int DirectGate_Client_LogStatus(xapi_ctx_t *pCtx, xapi_session_t *pSessio
     xbool_t nDestroyEvent = pCtx && pCtx->eStatType == XAPI_SELF &&
                             pCtx->nStatus == XAPI_DESTROY ? XTRUE : XFALSE;
 
-    if (nDestroyEvent) xlogn("%s", sStatus);
-    else xlogn("%s: fd(%d)", sStatus, nFD);
+    if (nDestroyEvent) xlogd("%s", sStatus);
+    else
+    {
+        xbool_t bRelay = (pSession != NULL && pSession->eRole == XAPI_CLIENT) ? XTRUE : XFALSE;
+        xlogfl(bRelay ? XLOG_NOTE : XLOG_DEBUG, "%s: fd(%d)", sStatus, nFD);
+    }
+
     return XAPI_CONTINUE;
 }
 
@@ -1137,7 +1142,7 @@ static int DirectGate_Client_HandleWebRTCMsg(directgate_ctx_t *pCli, directgate_
         if (xstrused(pSdp))
         {
             xlogn("RTC: Received answer from agent");
-            xlogd("RTC: Answer SDP: %s", pSdp);
+            xlogt("RTC: Answer SDP: %s", pSdp);
             DirectGate_WebRTC_HandleAnswer(&pCli->webrtc, pSdp);
         }
         else xloge("RTC: Answer does not contain SDP");
@@ -1192,7 +1197,7 @@ static int DirectGate_Client_HandleFileMsg(directgate_ctx_t *pCli, directgate_pk
     else if (xstrcmp(pFile->pAction, "end"))
         DirectGate_Transfer_HandleEnd(pFT, pMsg, DirectGate_Client_Transfer_SendCb, pCli);
     else if (xstrcmp(pFile->pAction, "ack"))
-        xlogi("%s: file transfer ack, chunk(%u)",
+        xlogt("%s: file transfer ack, chunk(%u)",
             xstrused(pTransport) ? pTransport : "transport", pTransfer->nChunkIndex);
 
     return XAPI_CONTINUE;
@@ -1860,13 +1865,13 @@ static int DirectGate_Client_HandshakeRequest(xapi_ctx_t *pCtx, xapi_session_t *
         }
     }
 
-    xlogn("Sending handhshake request: fd(%d), uri(%s), buff(%zu)",
+    xlogi("Sending handshake request: fd(%d), uri(%s), buff(%zu)",
         (int)pSession->sock.nFD, pHandle->sUri, pHandle->rawData.nUsed);
 
     char *pHeader = XHTTP_GetHeaderRaw(pHandle);
     if (pHeader != NULL)
     {
-        xlogd("Raw request header:\n\n%s", pHeader);
+        xlogt("Raw request header:\n\n%s", pHeader);
         free(pHeader);
     }
 
@@ -1881,13 +1886,13 @@ static int DirectGate_Client_HandshakeResponse(xapi_ctx_t *pCtx, xapi_session_t 
     directgate_ctx_t *pCli = (directgate_ctx_t*)pSession->pSessionData;
     xhttp_t *pHandle = (xhttp_t*)pSession->pPacket;
 
-    xlogn("Received handhshake response: fd(%d), buff(%zu)",
+    xlogi("Received handshake response: fd(%d), buff(%zu)",
         (int)pSession->sock.nFD, pHandle->rawData.nUsed);
 
     char *pHeader = XHTTP_GetHeaderRaw(pHandle);
     if (pHeader != NULL)
     {
-        xlogd("Raw answer response:\n\n%s", pHeader);
+        xlogt("Raw answer response:\n\n%s", pHeader);
         free(pHeader);
     }
 
@@ -2183,7 +2188,7 @@ static int DirectGate_Client_HandleFrame(xapi_ctx_t *pCtx, xapi_session_t *pSess
     xws_frame_t *pFrame = (xws_frame_t*)pSession->pPacket;
     XCHECK((pFrame != NULL), XAPI_DISCONNECT);
 
-    xlogd("Received WS frame: fd(%d), type(%s), fin(%s), hdr(%zu), pl(%zu), buff(%zu)",
+    xlogt("Received WS frame: fd(%d), type(%s), fin(%s), hdr(%zu), pl(%zu), buff(%zu)",
         (int)pSession->sock.nFD, XWS_FrameTypeStr(pFrame->eType), pFrame->bFin?"true":"false",
         pFrame->nHeaderSize, pFrame->nPayloadLength, pFrame->buffer.nUsed);
 
@@ -2210,7 +2215,7 @@ static int DirectGate_Client_InitSession(xapi_ctx_t *pCtx, xapi_session_t *pSess
     XCHECK((pCtx != NULL), XAPI_DISCONNECT);
 
     directgate_ctx_t *pCli = (directgate_ctx_t*)pSession->pSessionData;
-    xlogn("Client connected to server: fd(%d) %s:%u",
+    xlogn("Connected to the relay: fd(%d), addr(%s:%u)",
         (int)pSession->sock.nFD, pSession->sAddr, pSession->nPort);
 
     if (pCli != NULL)
@@ -2547,7 +2552,7 @@ static int DirectGate_Client_ServiceCallback(xapi_ctx_t *pCtx, xapi_session_t *p
         case XAPI_CB_COMPLETE:
         {
             XCHECK((pSession != NULL), XAPI_DISCONNECT);
-            xlogd("TX complete: fd(%d)", (int)pSession->sock.nFD);
+            xlogt("TX complete: fd(%d)", (int)pSession->sock.nFD);
 
             /* The link drained: the next upload chunks can go without waiting for a tick */
             directgate_ctx_t *pCli = (directgate_ctx_t*)pCtx->pApi->pUserCtx;
@@ -3158,10 +3163,19 @@ static XSTATUS DirectGate_Client_Run(directgate_ctx_t *pClient, directgate_cfg_t
     */
     if (!pClient->bAuthDone && !pClient->bKeyAuthFailed)
     {
-        /* A remote operation's stdout is its data: this goes where its errors go */
-        FILE *pNotice = pClient->pRemote != NULL ? stderr : stdout;
-        fprintf(pNotice, "\n  The session ended before authentication completed.\n");
-        fprintf(pNotice, "  Re-run with -v 5 to see the exchange.\n\n");
+        /* With -v it is the last line of the log above it */
+        if (DirectGate_Remote_LogsOnScreen())
+        {
+            xlog("The session ended before authentication completed%s",
+                XLog_IsEnabled(XLOG_TRACE) ? "" : "; -v 5 shows the exchange");
+        }
+        else
+        {
+            /* A remote operation's stdout is its data: this goes where its errors go */
+            FILE *pNotice = pClient->pRemote != NULL ? stderr : stdout;
+            fprintf(pNotice, "\nThe session ended before authentication completed.\n");
+            fprintf(pNotice, "Re-run with -v 5 to see the exchange.\n\n");
+        }
 
         char sStatus[XSTR_MIN];
         DirectGate_DescribeEvents(&api.events, status, sStatus, sizeof(sStatus));
