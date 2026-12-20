@@ -614,7 +614,7 @@ static void DirectGate_Forward_Listening(directgate_forward_t *pFwd)
     if (pRemote->bRelayRoute)
     {
         DirectGate_Remote_Tell(pRemote, "dg: forward: no direct connection to the device; "
-            "the data goes through  the relay, slower and rate-limited\n");
+            "the data goes through the relay, slower and rate-limited\n");
     }
 }
 
@@ -775,7 +775,7 @@ static void DirectGate_Forward_Open(directgate_forward_t *pFwd, uint32_t nIndex,
         pFwd->bLimitSaid = XTRUE;
 
         DirectGate_Remote_Tell(pFwd->pRemote, "dg: forward: %u connections are open; "
-            "new ones are closed until one  ends\n", DIRECTGATE_TUNNEL_STREAMS);
+            "new ones are closed until one ends\n", DIRECTGATE_TUNNEL_STREAMS);
 
         return;
     }

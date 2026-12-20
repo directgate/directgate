@@ -2074,13 +2074,16 @@ static int scenario_keys(tty_t *pTty, const char *pCfg, const char *pRoot)
 
     /* A scope or a label that the device would refuse never leaves, and neither goes without -A */
     {
+        /* The whole sentence, so that a slip anywhere in it shows */
+        const char *pScopeUsage = "dg: -S takes full, or any of exec, files, terminal, desktop and forward, separated by commas";
+
         struct {
             const char *argv[8];
             const char *pScreen;
         } usage[] = {
-            { { "-c", pCfg, "-A", "-S", "root", NULL }, "-S takes full, or any of exec, files" },
-            { { "-c", pCfg, "-A", "-S", "full,exec", NULL }, "-S takes full, or any of exec, files" },
-            { { "-c", pCfg, "-A", "-S", "", NULL }, "-S takes full, or any of exec, files" },
+            { { "-c", pCfg, "-A", "-S", "root", NULL }, pScopeUsage },
+            { { "-c", pCfg, "-A", "-S", "full,exec", NULL }, pScopeUsage },
+            { { "-c", pCfg, "-A", "-S", "", NULL }, pScopeUsage },
             { { "-c", pCfg, "-A", "-L", "a\x1b]0;x\x07" "b", NULL }, "-L takes text of at most 64 bytes" },
             { { "-c", pCfg, "-S", "exec", CLI_DEVICE_ID, NULL }, "-S and -L go with -A" },
             { { "-c", pCfg, "-L", "laptop", CLI_DEVICE_ID, NULL }, "-S and -L go with -A" }

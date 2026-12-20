@@ -879,7 +879,7 @@ XSTATUS DirectGate_ParseArgs(directgate_cfg_t *pCfg, int argc, char *argv[])
                 if (!DirectGate_KeyScope_Parse(optarg, &pCfg->nAddKeyScope))
                 {
                     fprintf(stderr, "dg: -S takes full, or any of exec, files, "
-                        "terminal,  desktop and forward, separated by  commas\n");
+                        "terminal, desktop and forward, separated by commas\n");
                     return XSTDEXC;
                 }
                 pCfg->bAddKeyScope = XTRUE;
