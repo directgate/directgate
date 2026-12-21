@@ -1564,7 +1564,7 @@ static int DirectGate_Client_HandleKeepaliveMsg(directgate_ctx_t *pCli, directga
 
     if (pCli != NULL && pKA != NULL && xstrused(pKA->pAction) && xstrcmp(pKA->pAction, "ping"))
     {
-        xlogd("Received keepalive ping, sending pong");
+        xlogt("Received keepalive ping, sending pong");
         xjson_obj_t *pHeader = DirectGate_Proto_BuildKeepalive("pong", pCli->nSessionId);
         if (pHeader != NULL)
         {
@@ -2220,9 +2220,8 @@ static int DirectGate_Client_HandshakeRequest(xapi_ctx_t *pCtx, xapi_session_t *
         /* Extract routing key from JWT if not explicitly configured */
         if (!xstrused(pCfg->sRoutingKey) && xstrused(pCfg->sAccessToken))
         {
-            if (DirectGate_Client_ExtractRoutingKey(pCfg->sAccessToken,
-                    pCfg->sRoutingKey, sizeof(pCfg->sRoutingKey)))
-                xlogi("Extracted routing key from access token: rk(%s)", pCfg->sRoutingKey);
+            if (DirectGate_Client_ExtractRoutingKey(pCfg->sAccessToken, pCfg->sRoutingKey, sizeof(pCfg->sRoutingKey)))
+                xlogd("Extracted routing key from access token: rk(%s)", pCfg->sRoutingKey);
             else
                 xlogw("Failed to extract routing key from access token");
         }

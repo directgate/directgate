@@ -109,6 +109,18 @@ const char* DirectGate_Search_GetReason(const directgate_search_t *pSearch)
     return "search failed";
 }
 
+/* The levels files.c logged at since the test last cleared them */
+static uint32_t g_nLogFlags;
+
+static int collect_levels(const char *pLog, size_t nLength, xlog_flag_t eFlag, void *pCtx)
+{
+    (void)pLog;
+    (void)nLength;
+    (void)pCtx;
+    g_nLogFlags |= (uint32_t)eFlag;
+    return 0;
+}
+
 static int write_file(const char *pPath, const char *pData)
 {
     FILE *pFile = fopen(pPath, "wb");
@@ -256,14 +268,26 @@ int main(void)
 
     CHECK(DirectGate_Files_Delete(sRenamed, XFALSE) == XSTDOK,
         "delete regular file");
+
+    /* A request that fails on the user's own files is told to the user: the agent did nothing wrong, so it is info */
+    xlog_init("files_smoke", XLOG_ALL, XFALSE);
+    xlog_screen(XFALSE);
+    xlog_callback(collect_levels, NULL);
+    g_nLogFlags = 0;
     errno = 0;
     CHECK(DirectGate_Files_Delete(sRoot, XFALSE) == XSTDERR,
         "non-recursive delete of non-empty dir fails");
     CHECK(errno == ENOTEMPTY,
         "non-recursive delete of non-empty dir reports ENOTEMPTY");
+    CHECK(g_nLogFlags == XLOG_INFO, "a refused delete is logged as info");
     CHECK(DirectGate_Files_Delete(sRoot, XTRUE) == XSTDOK,
         "recursive delete of root dir");
     CHECK(access(sRoot, F_OK) != 0, "root removed");
+    g_nLogFlags = 0;
+    CHECK(DirectGate_Files_Delete(sRoot, XFALSE) == XSTDERR && g_nLogFlags == XLOG_INFO,
+        "so is a delete of what is not there");
+    xlog_callback(NULL, NULL);
+    xlog_destroy();
     CHECK(access(sExternalFile, F_OK) == 0,
         "recursive delete unlinks directory symlink without touching target");
     CHECK(unlink(sExternalFile) == 0, "cleanup external file");

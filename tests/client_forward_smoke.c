@@ -930,12 +930,21 @@ static int check_log_words(void)
         "each line of dg's words is a line of the log, an empty one none, the last one without its line end too");
     CHECK(g_nLogFlags == XLOG_NOTE, "a note of it, tagged as the steps around it are");
 
+    /* A forward's words go under its name there, as the log's own lines go under theirs; another operation's as they are */
+    DirectGate_Remote_Tell(&rem, "dg: forward: %s\n", "the connection to the device was lost");
+    DirectGate_Remote_Tell(&rem, "dg: exec: %s\n", "the command timed out");
+    CHECK(count_of(&g_log, "\n") == 4 && has(&g_log, "Forward: the connection to the device was lost\n") &&
+          !has(&g_log, "dg: forward:") && has(&g_log, "dg: exec: the command timed out\n"),
+        "a forward's words are a line of the log under Forward:");
+
     /* stdout here is not the terminal the log is on: a program may read it */
     char sText[64];
     rem.nOutFd = pipeFds[1];
+    CHECK(!DirectGate_Remote_LogTakes(&rem, XFALSE) && DirectGate_Remote_LogTakes(&rem, XTRUE),
+        "the log takes dg's stderr, not a stdout that is not its terminal");
     DirectGate_Remote_Say(&rem, XFALSE, "127.0.0.1:1 -> localhost:2\n", 27);
     CHECK(read_all(pipeFds[0], sText, sizeof(sText)) == 27 && !strcmp(sText, "127.0.0.1:1 -> localhost:2\n") &&
-        count_of(&g_log, "\n") == 2, "what goes elsewhere than stderr and the terminal goes as it is");
+        count_of(&g_log, "\n") == 4, "what goes elsewhere than stderr and the terminal goes as it is");
     rem.nOutFd = 1;
 
     xbyte_buffer_t capture;
@@ -943,14 +952,14 @@ static int check_log_words(void)
     rem.pErrCapture = &capture;
     rem.nCaptureMax = 1024;
     DirectGate_Remote_Tell(&rem, "dg: forward: %s\n", "captured");
-    CHECK(capture.nUsed == 22 && count_of(&g_log, "\n") == 2, "and so does what a session captures");
+    CHECK(capture.nUsed == 22 && count_of(&g_log, "\n") == 4, "and so does what a session captures");
     rem.pErrCapture = NULL;
     XByteBuffer_Clear(&capture);
 
     rem.nErrFd = pipeFds[1];
     DirectGate_Remote_Tell(&rem, "dg: forward: %s\n", "elsewhere");
-    CHECK(read_all(pipeFds[0], sText, sizeof(sText)) == 23 && count_of(&g_log, "\n") == 2,
-        "and what goes to a stream that is not dg's stderr");
+    CHECK(read_all(pipeFds[0], sText, sizeof(sText)) == 23 && !strcmp(sText, "dg: forward: elsewhere\n") &&
+        count_of(&g_log, "\n") == 4, "and what goes to a stream that is not dg's stderr, in its own words");
     log_off();
 
     log_on(XLOG_DEFAULT);

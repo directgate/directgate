@@ -1138,7 +1138,7 @@ int DirectGate_HandshakeRequest(xapi_ctx_t *pCtx, xapi_session_t *pApiSession)
        that has run out ends this attempt, and the reconnect refreshes before the next. */
     if (pCfg->enroll.bEnrolled && DirectGate_Enroll_NeedsRefresh(pCfg) && !DirectGate_Enroll_AccessTokenIsUsable(pCfg))
     {
-        xlogw("Access token expired before role send, refreshing before the next attempt: id(%u), fd(%d)",
+        xlogi("Access token expired before role send, refreshing before the next attempt: id(%u), fd(%d)",
             DirectGate_Conn_GetID(pConn, pApiSession), DirectGate_Conn_GetFD(pConn, pApiSession));
 
         xstrncpy(pConn->sDisconnectReason, sizeof(pConn->sDisconnectReason), "access token expired");
@@ -1184,7 +1184,7 @@ int DirectGate_HandshakeRequest(xapi_ctx_t *pCtx, xapi_session_t *pApiSession)
     char *pHeader = XHTTP_GetHeaderRaw(pHandle);
     if (pHeader != NULL)
     {
-        xlogd("Handshake request headers: id(%u), fd(%d), uri(%s)\n%s",
+        xlogt("Handshake request headers: id(%u), fd(%d), uri(%s)\n%s",
             DirectGate_Conn_GetID(pConn, pApiSession),
             DirectGate_Conn_GetFD(pConn, pApiSession),
             pHandle->sUri, pHeader);
@@ -1211,7 +1211,7 @@ int DirectGate_HandshakeResponse(xapi_ctx_t *pCtx, xapi_session_t *pApiSession)
     char *pHeader = XHTTP_GetHeaderRaw(pHandle);
     if (pHeader != NULL)
     {
-        xlogd("Handshake response headers: fd(%d)\n%s", (int)pApiSession->sock.nFD, pHeader);
+        xlogt("Handshake response headers: fd(%d)\n%s", (int)pApiSession->sock.nFD, pHeader);
         free(pHeader);
     }
 
@@ -1392,7 +1392,7 @@ static int DirectGate_InitConnection(xapi_ctx_t *pCtx, xapi_session_t *pApiSessi
         directgate_session_t *pSession = pConn->mgr.pSessions[i];
         if (pSession == NULL || pSession->bDetached) continue;
 
-        xlogw("Cleaning stale logical session before relay connection: id(%u), fd(%d), sid(%u)",
+        xlogi("Cleaning stale logical session before relay connection: id(%u), fd(%d), sid(%u)",
             DirectGate_Conn_GetID(pConn, pApiSession), DirectGate_Conn_GetFD(pConn, pApiSession), pSession->nSessionId);
 
         DirectGate_SessionMgr_Remove(&pConn->mgr, pSession);
@@ -1599,7 +1599,7 @@ static int DirectGate_HandleCmd(xapi_session_t *pApiSession, directgate_pkg_t *p
                     if (*pSep == '\\') *pSep = '/';
 #endif
 
-                xlogi("Terminal CWD query: sid(%u), wsfd(%d), cwd(%s)",
+                xlogd("Terminal CWD query: sid(%u), wsfd(%d), cwd(%s)",
                     pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), sCwd);
 
                 xjson_obj_t *pHeader = DirectGate_Proto_BuildCmd("cwd", NULL, NULL, NULL, pSession->nSessionId);
@@ -1619,7 +1619,7 @@ static int DirectGate_HandleCmd(xapi_session_t *pApiSession, directgate_pkg_t *p
         }
         else
         {
-            xlogw("Terminal CWD query for inactive session: sid(%u)",
+            xlogd("Terminal CWD query for inactive session: sid(%u)",
                 pPkg->header.nSessionId);
         }
 
@@ -1828,7 +1828,7 @@ static int DirectGate_Admin_AddKey(directgate_conn_t *pConn, directgate_session_
 
     if (eResult == DIRECTGATE_ADD_KEY_FULL)
     {
-        xloge("admin/add-key rejected, authorizedKeys full: sid(%u), wsfd(%d), max(%d)",
+        xlogw("admin/add-key rejected, authorizedKeys full: sid(%u), wsfd(%d), max(%d)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), DIRECTGATE_MAX_AUTHORIZED_KEYS);
 
         return DirectGate_Admin_SendActionResp(pSession, "add-key-result", "error", "capacity-full");
@@ -1967,7 +1967,7 @@ static int DirectGate_HandleAdmin(xapi_session_t *pApiSession, directgate_pkg_t 
     directgate_session_t *pSession = DirectGate_SessionMgr_Find(&pConn->mgr, pPkg->header.nSessionId);
     if (pSession == NULL || !pSession->bAuthenticated)
     {
-        xloge("Admin message rejected, session is not authenticated: id(%u), fd(%d), sid(%u), action(%s)",
+        xlogw("Admin message rejected, session is not authenticated: id(%u), fd(%d), sid(%u), action(%s)",
             DirectGate_Conn_GetID(pConn, pApiSession), DirectGate_Conn_GetFD(pConn, pApiSession),
             pPkg->header.nSessionId, pAdminPkg->pAction ? pAdminPkg->pAction : "N/A");
 
@@ -2294,7 +2294,7 @@ static int DirectGate_HandleWebRTC(xapi_session_t *pApiSession, directgate_pkg_t
 
         if (!xstrused(pSdp))
         {
-            xloge("WebRTC offer is missing SDP: sid(%u), wsfd(%d)",
+            xlogw("WebRTC offer is missing SDP: sid(%u), wsfd(%d)",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
             return XAPI_CONTINUE;
@@ -2303,7 +2303,7 @@ static int DirectGate_HandleWebRTC(xapi_session_t *pApiSession, directgate_pkg_t
         xlogi("Received WebRTC offer: sid(%u), wsfd(%d), generation(%u)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), nGeneration);
 
-        xlogd("WebRTC offer SDP: sid(%u), wsfd(%d), sdp(%s)",
+        xlogt("WebRTC offer SDP: sid(%u), wsfd(%d), sdp(%s)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), pSdp);
 
         xbool_t bDesktopMode = pSession->eActiveMode == DIRECTGATE_SESSION_MODE_DESKTOP ? XTRUE : XFALSE;
@@ -2338,7 +2338,7 @@ static int DirectGate_HandleWebRTC(xapi_session_t *pApiSession, directgate_pkg_t
 
         if (nCommit < 0)
         {
-            xlogw("P2P migration commit was not ready: sid(%u), generation(%u)",
+            xlogi("P2P migration commit was not ready: sid(%u), generation(%u)",
                 pSession->nSessionId, nGeneration);
         }
         else if (bDrain && DirectGate_WebRTC_IsRetiring(pRTC))
@@ -2444,7 +2444,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
 
     if (bKeyMethod && xstrcmp(pAuth->pAction, "hello") && pSession->bKeyAuthActive)
     {
-        xlogw("Ignoring duplicate key-auth hello while challenge is pending: sid(%u), wsfd(%d), state(%s)",
+        xlogi("Ignoring duplicate key-auth hello while challenge is pending: sid(%u), wsfd(%d), state(%s)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession),
             DirectGate_KeyAuth_StateName(pSession->keyauth.eState));
 
@@ -2458,7 +2458,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
             !xstrused(pAuth->pClientEph) ||
             !xstrused(pAuth->pNonce))
         {
-            xloge("Key-auth hello is missing required fields: sid(%u), wsfd(%d)",
+            xlogw("Key-auth hello is missing required fields: sid(%u), wsfd(%d)",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
             DirectGate_Session_SendAuthResp(pSession, "failed", NULL, "missing key hello fields");
@@ -2467,7 +2467,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
 
         if (!xstrcmp(pAuth->pDeviceId, pCfg->sDeviceId))
         {
-            xloge("Key-auth hello device id mismatch: sid(%u), wsfd(%d), got(%s)",
+            xlogw("Key-auth hello device id mismatch: sid(%u), wsfd(%d), got(%s)",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), pAuth->pDeviceId);
 
             DirectGate_Session_SendAuthResp(pSession, "failed", NULL, "invalid device ID");
@@ -2480,7 +2480,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
             !xstrused(pCfg->keyauth.sIdentitySeedB64) ||
             !xstrused(pCfg->keyauth.sIdentityPubB64))
         {
-            xlogw("Key-auth not configured on agent; rejecting so client may fallback: sid(%u), wsfd(%d)",
+            xlogi("Key-auth not configured on agent; rejecting so client may fallback: sid(%u), wsfd(%d)",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
             DirectGate_KeyAuth_Cleanse(&pSession->keyauth);
@@ -2492,7 +2492,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
         if (!DirectGate_KeyAuth_AgentProcessHello(&pSession->keyauth, pAuth->pDeviceId,
                 pAuth->pClientPub, pAuth->pClientEph, pAuth->pNonce))
         {
-            xloge("Key-auth hello decode failed: sid(%u), wsfd(%d)",
+            xlogw("Key-auth hello decode failed: sid(%u), wsfd(%d)",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
             DirectGate_KeyAuth_Cleanse(&pSession->keyauth);
@@ -2590,7 +2590,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
     {
         if (!xstrused(pAuth->pClientSig))
         {
-            xloge("Key-auth proof is missing clientSig: sid(%u), wsfd(%d)",
+            xlogw("Key-auth proof is missing clientSig: sid(%u), wsfd(%d)",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
             DirectGate_Session_SendAuthResp(pSession, "failed", NULL, "missing clientSig");
@@ -2599,7 +2599,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
 
         if (!DirectGate_KeyAuth_AgentVerifyProof(&pSession->keyauth, pAuth->pClientSig))
         {
-            xloge("Key-auth proof verification failed: sid(%u), wsfd(%d)",
+            xlogw("Key-auth proof verification failed: sid(%u), wsfd(%d)",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
             DirectGate_SessionMgr_NoteAuthFailure(&pConn->mgr);
@@ -2742,7 +2742,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
 
         if (!xstrused(pAuth->pDeviceId))
         {
-            xloge("SRP hello is missing device id: sid(%u), wsfd(%d)",
+            xlogw("SRP hello is missing device id: sid(%u), wsfd(%d)",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
             DirectGate_Session_SendAuthResp(pSession, "failed", NULL, "missing device ID");
@@ -2751,7 +2751,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
 
         if (!xstrused(pAuth->pA))
         {
-            xloge("SRP hello is missing client public value: sid(%u), wsfd(%d)",
+            xlogw("SRP hello is missing client public value: sid(%u), wsfd(%d)",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
             DirectGate_Session_SendAuthResp(pSession, "failed", NULL, "missing A");
@@ -2760,7 +2760,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
 
         if (!xstrused(pAuth->pNonce))
         {
-            xloge("SRP hello is missing client nonce: sid(%u), wsfd(%d)",
+            xlogw("SRP hello is missing client nonce: sid(%u), wsfd(%d)",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
             DirectGate_Session_SendAuthResp(pSession, "failed", NULL, "missing nonce");
@@ -2769,7 +2769,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
 
         if (!xstrcmp(pAuth->pDeviceId, pCfg->sDeviceId))
         {
-            xloge("SRP hello device id mismatch: sid(%u), wsfd(%d), got(%s)",
+            xlogw("SRP hello device id mismatch: sid(%u), wsfd(%d), got(%s)",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), pAuth->pDeviceId);
 
             DirectGate_Session_SendAuthResp(pSession, "failed", NULL, "invalid device ID");
@@ -2781,7 +2781,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
                                    sizeof(pSession->srp.clientNonce), &nNonceLen) ||
                                    nNonceLen != DIRECTGATE_SRP_NONCE_SIZE)
         {
-            xloge("Invalid SRP client nonce: sid(%u), wsfd(%d)",
+            xlogw("Invalid SRP client nonce: sid(%u), wsfd(%d)",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
             DirectGate_Session_SendAuthResp(pSession, "failed", NULL, "invalid nonce");
@@ -2794,7 +2794,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
 
         if (!DirectGate_SRP_SetClientPublic(&pSession->srp, pAuth->pA))
         {
-            xloge("Invalid SRP client public value: sid(%u), wsfd(%d)",
+            xlogw("Invalid SRP client public value: sid(%u), wsfd(%d)",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
             DirectGate_Session_SendAuthResp(pSession, "failed", NULL, "invalid A");
@@ -2835,7 +2835,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
 
         if (!xstrused(pAuth->pM1))
         {
-            xloge("SRP proof is missing M1: sid(%u), wsfd(%d)",
+            xlogw("SRP proof is missing M1: sid(%u), wsfd(%d)",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
             DirectGate_Session_SendAuthResp(pSession, "failed", NULL, "missing M1");
@@ -2845,7 +2845,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
         char sM2Hex[128];
         if (!DirectGate_SRP_VerifyClientProof(&pSession->srp, pAuth->pM1, sM2Hex, sizeof(sM2Hex)))
         {
-            xloge("SRP proof verification failed: sid(%u), wsfd(%d)",
+            xlogw("SRP proof verification failed: sid(%u), wsfd(%d)",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
             if (pTemporaryShare != NULL)
@@ -2966,14 +2966,14 @@ static int DirectGate_HandleKeepalive(xapi_session_t *pApiSession, directgate_pk
 
     if (xstrcmp(pKAPkg->pAction, "pong"))
     {
-        xlogd("Received keepalive pong: sid(%u), wsfd(%d)",
+        xlogt("Received keepalive pong: sid(%u), wsfd(%d)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
         pSession->nLastKAPongMs = XTime_GetMonoMs();
     }
     else if (xstrcmp(pKAPkg->pAction, "ping"))
     {
-        xlogd("Received keepalive ping, sending pong: sid(%u), wsfd(%d)",
+        xlogt("Received keepalive ping, sending pong: sid(%u), wsfd(%d)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
         /* A ping's seq comes back with its pong: the sender learns that this ping - and all it sent before it on the
@@ -3107,7 +3107,7 @@ static int DirectGate_HandleEncryptedMsg(xapi_session_t *pApiSession, directgate
 
     if (pSession == NULL || !DirectGate_E2E_IsInitialized(&pSession->e2e))
     {
-        xloge("Received encrypted %s message without session E2E context: id(%u), fd(%d), sid(%u)",
+        xlogw("Received encrypted %s message without session E2E context: id(%u), fd(%d), sid(%u)",
             xstrused(pTransport) ? pTransport : "transport",
             DirectGate_Conn_GetID(pConn, pApiSession),
             DirectGate_Conn_GetFD(pConn, pApiSession),
@@ -3134,7 +3134,7 @@ static int DirectGate_HandleEncryptedMsg(xapi_session_t *pApiSession, directgate
     directgate_pkg_t innerPkg;
     if (!DirectGate_Package_Parse(&innerPkg, inner.pData, inner.nUsed))
     {
-        xloge("Failed to parse decrypted %s message: sid(%u), wsfd(%d), bytes(%zu)",
+        xlogw("Failed to parse decrypted %s message: sid(%u), wsfd(%d), bytes(%zu)",
             xstrused(pTransport) ? pTransport : "transport",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), inner.nUsed);
 
@@ -3145,7 +3145,7 @@ static int DirectGate_HandleEncryptedMsg(xapi_session_t *pApiSession, directgate
     uint32_t nInnerSessionId = innerPkg.header.nSessionId;
     if (!DirectGate_Proto_BindInnerSessionId(pPkg->header.nSessionId, &innerPkg))
     {
-        xloge("Encrypted %s session id mismatch: sid(%u), innerSid(%u), wsfd(%d)",
+        xlogw("Encrypted %s session id mismatch: sid(%u), innerSid(%u), wsfd(%d)",
             xstrused(pTransport) ? pTransport : "transport",
             pPkg->header.nSessionId, nInnerSessionId, DirectGate_Session_GetWsFd(pSession));
 
@@ -3268,7 +3268,7 @@ static int DirectGate_HandleTransportMessage(xapi_session_t *pApiSession,
     }
     else if (DirectGate_RequiresEncryption(pConn, &pkg))
     {
-        xloge("Protocol violation, expected encrypted %s message: id(%u), fd(%d), type(%s), sid(%u)",
+        xlogw("Protocol violation, expected encrypted %s message: id(%u), fd(%d), type(%s), sid(%u)",
             xstrused(pTransport) ? pTransport : "transport",
             DirectGate_Conn_GetID(pConn, pApiSession),
             DirectGate_Conn_GetFD(pConn, pApiSession),
@@ -3377,7 +3377,7 @@ static int DirectGate_HandleComplete(xapi_ctx_t *pCtx, xapi_session_t *pApiSessi
     directgate_conn_t *pConn = (directgate_conn_t*)pApiSession->pSessionData;
     XCHECK_NL((pConn != NULL), XAPI_CONTINUE);
 
-    xlogd("WebSocket TX complete: id(%u), fd(%d)",
+    xlogt("WebSocket TX complete: id(%u), fd(%d)",
         DirectGate_Conn_GetID(pConn, pApiSession),
         DirectGate_Conn_GetFD(pConn, pApiSession));
 
@@ -3859,7 +3859,7 @@ static void DirectGate_CheckWebRTCKeepalive(directgate_conn_t *pConn)
         /* Pong timeout: no pong within interval*3 */
         if (pSession->nLastKAPongMs > 0 && nSincePong >= nTimeoutMs)
         {
-            xlogw("Keepalive pong timeout, closing session: sid(%u), wsfd(%d), timeoutMs(%" PRIu64 ")",
+            xlogn("Keepalive pong timeout, closing session: sid(%u), wsfd(%d), timeoutMs(%" PRIu64 ")",
                 pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), nTimeoutMs);
 
             DirectGate_Session_Close(pSession, "keepalive timeout");
@@ -3898,7 +3898,7 @@ static void DirectGate_CheckRelayResolve(directgate_conn_t *pConn)
         return;
     }
 
-    xloge("Relay host did not resolve: id(%u), host(%s)", DirectGate_Conn_GetID(pConn, NULL), pConn->sRelayHost);
+    xlogw("Relay host did not resolve: id(%u), host(%s)", DirectGate_Conn_GetID(pConn, NULL), pConn->sRelayHost);
     DirectGate_ScheduleReconnect(pConn, "relay host did not resolve");
 }
 

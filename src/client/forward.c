@@ -611,10 +611,19 @@ static void DirectGate_Forward_Listening(directgate_forward_t *pFwd)
     for (uint32_t i = 0; i < pFwd->nListeners && !bAgain; i++)
     {
         const directgate_forward_listener_t *pListener = &pFwd->listeners[i];
-        char sLine[DIRECTGATE_FORWARD_ADDR_MAX * 2 + 8];
 
-        int nLength = snprintf(sLine, sizeof(sLine), "%s -> %s\n", pListener->sAddr, pListener->sTarget);
-        if (nLength > 0 && (size_t)nLength < sizeof(sLine)) DirectGate_Remote_Say(pRemote, XFALSE, sLine, (size_t)nLength);
+        /* A line of the log says what it is; stdout elsewhere gets it as it is, for a program to read */
+        if (DirectGate_Remote_LogTakes(pRemote, XFALSE))
+        {
+            xlogn("Forward: listening on %s, connections go to %s on the device",
+                pListener->sAddr, pListener->sTarget);
+        }
+        else
+        {
+            char sLine[DIRECTGATE_FORWARD_ADDR_MAX * 2 + 8];
+            int nLength = snprintf(sLine, sizeof(sLine), "%s -> %s\n", pListener->sAddr, pListener->sTarget);
+            if (nLength > 0 && (size_t)nLength < sizeof(sLine)) DirectGate_Remote_Say(pRemote, XFALSE, sLine, (size_t)nLength);
+        }
 
         if (!DirectGate_Forward_IsLoopback(&pReq->forwards[i]))
         {

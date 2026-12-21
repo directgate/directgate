@@ -1855,13 +1855,13 @@ int DirectGate_Desktop_Start(directgate_session_t *pSession)
     }
 
 #if defined(__linux__)
-    xlogi("Desktop mode activated: sid(%u), backend(%s), display(%s), screen(%ux%u), frame(%ux%u), input(%s)",
+    xlogn("Desktop mode activated: sid(%u), backend(%s), display(%s), screen(%ux%u), frame(%ux%u), input(%s)",
         pSession->nSessionId, pDesktop->sBackend, pDesktop->sDisplay,
         pDesktop->nScreenWidth, pDesktop->nScreenHeight,
         pDesktop->nFrameWidth, pDesktop->nFrameHeight,
         pDesktop->bInputReady ? "yes" : "no");
 #else
-    xlogi("Desktop mode activated: sid(%u), backend(%s), display(%s), "
+    xlogn("Desktop mode activated: sid(%u), backend(%s), display(%s), "
           "screen(%ux%u), pipeline(%s), preset(%s), input(%s)",
            pSession->nSessionId, pDesktop->sBackend, pDesktop->sDisplay,
            pDesktop->nScreenWidth, pDesktop->nScreenHeight,

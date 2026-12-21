@@ -46,11 +46,12 @@ static int send_header(directgate_conn_t *pConn, xapi_session_t *pSession, xjson
 }
 
 static char g_sLogged[16384];
+static uint32_t g_nLogFlags;
 
 static int collect_log(const char *pLog, size_t nLength, xlog_flag_t eFlag, void *pCtx)
 {
-    (void)eFlag;
     (void)pCtx;
+    g_nLogFlags |= (uint32_t)eFlag;
     size_t nUsed = strlen(g_sLogged);
     if (nUsed + nLength >= sizeof(g_sLogged)) return 0;
 
@@ -994,7 +995,11 @@ static int test_resume(void)
     char sProof[2048];
     CHECK(seal_resume_proof(&peer, 81, 91, DETACH_DEVICE_ID, sProof, sizeof(sProof)), "a resume proof is sealed");
     XByteBuffer_Clear(&relay.txBuffer);
+    g_sLogged[0] = '\0';
+    g_nLogFlags = 0;
     CHECK(send_resume(&conn, &relay, 91, 81, sProof) == XAPI_CONTINUE, "a resume never takes the relay link down");
+    CHECK(strstr(g_sLogged, "Session resumed on a new relay socket") != NULL && (g_nLogFlags & XLOG_NOTE),
+        "a note of it, as of the session's start");
     CHECK(DirectGate_SessionMgr_Find(&conn.mgr, 91) == pDesk, "the session goes by the new socket's id");
     CHECK(DirectGate_SessionMgr_Find(&conn.mgr, 81) == NULL, "and no longer by its old one");
     CHECK(!pDesk->bDetached && pDesk->nDetachedMs == 0 && pDesk->pWsSession == &relay, "it is back on the relay link");
@@ -1030,9 +1035,11 @@ static int test_resume(void)
     CHECK(pDesk->nLastKAPongMs == 0, "the old id means nothing on the relay link");
     pDesk->nPrevSessionUntilMs = XTime_GetMonoMs();
     g_sLogged[0] = '\0';
+    g_nLogFlags = 0;
     data_channel_as(pDesk, &peer, DirectGate_Proto_BuildKeepalive("pong", 81), 81);
     CHECK(pDesk->nLastKAPongMs == 0, "nor on the data channel once the switch is long over");
     CHECK(strstr(g_sLogged, "without session E2E context") != NULL, "it reads as any unknown id");
+    CHECK((g_nLogFlags & XLOG_WARN) && !(g_nLogFlags & XLOG_ERROR), "a warning, as a peer's message out of place is");
 
     /* The relay speaking of the old id now - its socket timing out at last - is not about this session */
     relay_status(&conn, &relay, 81, NULL);

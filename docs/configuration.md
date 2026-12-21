@@ -28,6 +28,20 @@ The agent uses a JSON configuration file. You can point to one with `-c <path>`,
 | `log.toFile`   | boolean | Write logs to file       |
 | `log.path`     | string  | Log file directory       |
 
+A level means the same in the agent, `dg` and the relay:
+
+| Level   | What is logged at it                                                                                          |
+|---------|---------------------------------------------------------------------------------------------------------------|
+| `error` | what the program itself failed at: its own files, keys, memory, processes, the relay or API it cannot use     |
+| `warn`  | what went wrong and was survived - a fallback to a slower path, a retry - and every peer that failed to sign in, broke the protocol or was refused |
+| `note`  | the life of each connection and session: the relay link, the sign-in, the session's mode, the route, the data channel, the end |
+| `info`  | each step and operation inside them: a file operation and its outcome, a forwarded connection, a token refresh |
+| `debug` | diagnostics                                                                                                   |
+| `trace` | every frame, chunk and keepalive, and the raw handshakes and SDP                                              |
+
+With no `-v` and no `log.levels` only errors and warnings are logged, so an agent that runs as it should writes nothing.
+`-v 2` adds notes, `-v 3` info, `-v 4` debug and `-v 5` trace.
+
 The default log directory is platform-specific: `/var/log/directgate` on Linux and macOS, and `%ProgramData%\directgate` (normally `C:\ProgramData\directgate`) on Windows, next to the machine-wide `agent.json`. Setting `log.path` overrides it everywhere; on Windows either separator may be used.
 
 `log.path` and `log.ident` are honoured by the agent itself, which runs as `shell.user` - the same account that owns `agent.json`. They are **ignored** by any process that outranks that account: the Windows LocalSystem launcher, the SYSTEM desktop helper, the pre-logon agent, and a POSIX agent that has not dropped privileges yet all log to the platform default under their own names, and say so in the log when they do. Letting a file the unprivileged account can rewrite choose where a SYSTEM or root process creates directories would be a privilege-escalation path, not a setting. An explicit `-l <path>` still applies everywhere, because that comes from whoever started the process rather than from the file.
@@ -227,9 +241,9 @@ one-line pointer to `dg -h` on stderr and exit `255`.
 connection: the relay, authentication, the WebRTC route with its candidates' types, the data channel. 3 details each
 step and each connection `dg forward` carries, 4 adds debugging, and 5 everything down to each frame and file chunk.
 From 2 on, stderr is that log, so `dg`'s own words there - a failure, a warning, a note about the relay - are lines of
-it, timestamped and tagged `<note>` like the steps around them, in the same words. So is what `dg` would print on
-stdout when stdout is the terminal the log is on, `dg forward`'s listening line for one. A stdout that is piped or
-redirected always gets its output as it is.
+it, timestamped and tagged `<note>` like the steps around them, in the same words; a forward's begin with `Forward:`
+where they would begin with `dg: forward:`. So is what `dg` would print on stdout when stdout is the terminal the log
+is on, `dg forward`'s listening line for one. A stdout that is piped or redirected always gets its output as it is.
 
 ### Signing in
 
@@ -431,8 +445,10 @@ A spec is what `ssh -L` takes: `[<bind>:]<local port>:<host>:<port>`, with a bar
 127.0.0.1:15432 -> localhost:5432
 ```
 
-With `-v 2` or more on the same terminal, that line is a line of the log instead (see [CLI client](#cli-client)); at
-`-v 3` the log has each connection too, who made it and, when it ends, the bytes each way and how long it lasted.
+With `-v 2` or more on the same terminal, that line is a line of the log instead, one that says what it is -
+`Forward: listening on 127.0.0.1:15432, connections go to localhost:5432 on the device` (see
+[CLI client](#cli-client)); at `-v 3` the log has each connection too, who made it and, when it ends, the bytes each
+way and how long it lasted.
 
 Each connection that comes is carried to the device as a stream of its own; one the device cannot make is closed here and said on stderr. The streams take the data channel, or the relay when WebRTC cannot be established (`dg` says so on stderr, since the relay's limit then caps the throughput). A forward is never moved to the relay midway, and a session it loses - its data channel, its relay link, the device's agent restarting - does not end it: the connections it carried are reset at both ends, `dg` says so on stderr, keeps listening, and signs in again on a new session with the key or the password it started with (it never asks again, and keeps of the password only what it derived from it, in memory). Connections made meanwhile wait in the listen backlog and are carried once the new session is up. A session it can resume instead is simply resumed, and nothing is reset. It gives up 10 minutes after the loss, after five sessions in a row that lived less than 15 s, or when the device refuses the new sign-in. Ctrl-C or SIGTERM ends it with exit 0; a device that cannot forward, a refused target, a forward that gave up or anything else that ends it exits 255. Each connection still open then is reset at both ends.
 

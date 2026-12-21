@@ -263,6 +263,9 @@ void DirectGate_Remote_Tell(directgate_remote_t *pRemote, const char *pFmt, ...)
 /* dg's own words for stdout or stderr. With its log on the screen they are lines of it, where the log would show them. */
 void DirectGate_Remote_Say(directgate_remote_t *pRemote, xbool_t bStdErr, const char *pText, size_t nLength);
 
+/* What dg says on stdout or stderr is a line of its log: the log is on the screen, and the stream is its terminal */
+xbool_t DirectGate_Remote_LogTakes(const directgate_remote_t *pRemote, xbool_t bStdErr);
+
 /* -v 2 and up put dg's log on the screen, beyond the errors and warnings it shows anyway */
 xbool_t DirectGate_Remote_LogsOnScreen(void);
 

@@ -3973,9 +3973,9 @@ static int scenario_forward(tty_t *pTty, const char *pCfg, const char *pRoot)
     reset_outputs();
     const char *deniedLogged[] = { "forward", "-v", "2", "-c", pCfg, CLI_DEVICE_ID, sDenied, NULL };
     nCode = cli_run(pTty, deniedLogged, NULL, 0, &res);
-    CHECK(nCode == 255 && framed_words(out_of(&res.errors), "allow list does not include it", "dg: forward: localhost:"),
-        "with -v the refusal is a line of the log, in the same words");
-    CHECK(!plain_line(out_of(&res.errors), "dg: forward:"), "and not a line of its own among the log's");
+    CHECK(nCode == 255 && framed_words(out_of(&res.errors), "allow list does not include it", "Forward: localhost:"),
+        "with -v the refusal is a line of the log, under Forward: as the log's own lines are under theirs");
+    CHECK(strstr(out_of(&res.errors), "dg: forward:") == NULL, "and not a line of its own among the log's");
     XExec_ResultClear(&res);
 
     /* Over the data channel, with dg's log on stderr; Ctrl-C ends it */
@@ -3987,21 +3987,24 @@ static int scenario_forward(tty_t *pTty, const char *pCfg, const char *pRoot)
     CHECK(strstr(sErrors, "through the relay") == NULL, "no word of the relay when the channel carries it");
     CHECK(routes_logged_once(sErrors),
         "the route is logged once, with the candidates' types, though ICE reports it connected and then completed");
-    CHECK(strstr(sErrors, " -> localhost:") == NULL, "the log leaves the listening line to stdout, which is not the terminal");
+    CHECK(strstr(sErrors, " -> localhost:") == NULL && strstr(sErrors, "Forward: listening on") == NULL,
+        "the log leaves the listening line to stdout, which is not the terminal");
 
-    /* With -v on the terminal stdout shares, the listening line is a line of the log there, and so is each connection */
+    /* With -v on the terminal stdout shares, the listening line is a line of the log there,
+       one that says what it is; so is each connection */
     reset_outputs();
-    char sArrow[64];
-    snprintf(sArrow, sizeof(sArrow), " -> localhost:%u", (unsigned)nTargetPort);
+    char sGoTo[96];
+    snprintf(sGoTo, sizeof(sGoTo), ", connections go to localhost:%u on the device", (unsigned)nTargetPort);
     const char *onTerminal[] = { "forward", "-v", "3", "-c", pCfg, CLI_DEVICE_ID, sSpec, NULL };
     CHECK(tty_start(pTty, onTerminal, XTRUE), "start dg forward -v 3 on a terminal");
-    CHECK(tty_expect(pTty, sArrow, 30000), "dg says where it listens on the terminal");
+    CHECK(tty_expect(pTty, sGoTo, 30000), "dg says where it listens on the terminal, and where the connections go");
 
-    const char *pListening = framed_words(pTty->sScreen, sArrow, "127.0.0.1:");
+    const char *pListening = framed_words(pTty->sScreen, sGoTo, "Forward: listening on 127.0.0.1:");
     unsigned int nTermPort = 0;
-    CHECK(pListening != NULL && sscanf(pListening, "127.0.0.1:%u", &nTermPort) == 1 && nTermPort > 0 && nTermPort < 65536,
-        "as a line of the log: timestamped and aligned like the rest, the same words after");
-    CHECK(count_of(pTty->sScreen, sArrow) == 1, "and only there, not once more as a line of its own");
+    CHECK(pListening != NULL && sscanf(pListening, "Forward: listening on 127.0.0.1:%u", &nTermPort) == 1 &&
+          nTermPort > 0 && nTermPort < 65536, "as a line of the log: timestamped and tagged like the rest, under Forward:");
+    CHECK(count_of(pTty->sScreen, sGoTo) == 1 && strstr(pTty->sScreen, " -> localhost:") == NULL,
+        "and only there, not once more as a bare line of its own");
 
     int nTermApp = fwd_connect((uint16_t)nTermPort);
     CHECK(nTermApp >= 0, "an application connects to the port on the terminal's forward");
@@ -4262,8 +4265,8 @@ static int scenario_resilience(tty_t *pTty, const char *pCfg, const char *pRoot)
         "a signal ends it with 0");
     read_stderr(&exec, sSaid + strlen(sSaid), sizeof(sSaid) - strlen(sSaid));
     XExec_Close(&exec);
-    CHECK(strstr(sSaid, "dg: forward: the connection to the device was lost") == NULL &&
-          strstr(sSaid, "dg: forward: reconnected to the device") == NULL, "and the forward never had to come back");
+    CHECK(strstr(sSaid, "Forward: the connection to the device was lost") == NULL &&
+          strstr(sSaid, "Forward: reconnected to the device") == NULL, "and the forward never had to come back");
 
     /* A host that refuses the resume: the forward signs in again on the link it asked on, and listens on */
     reset_outputs();
@@ -4277,10 +4280,10 @@ static int scenario_resilience(tty_t *pTty, const char *pCfg, const char *pRoot)
     nConn = nApp >= 0 ? fwd_accept(nTarget, 30000) : -1;
     CHECK(nConn >= 0 && fwd_both_ways(nApp, nConn, "ping", "pong"), "a connection goes through it");
     XSYNC_ATOMIC_SET(&g_cli.bDropRelay, 1);
-    CHECK(wait_stderr(&exec, "dg: forward: reconnected to the device", sSaid, sizeof(sSaid), 60000),
+    CHECK(wait_stderr(&exec, "Forward: reconnected to the device", sSaid, sizeof(sSaid), 60000),
         "the relay link goes, the resume is refused, and the forward comes back");
     CHECK(strstr(sSaid, "The device did not resume the session (resume refused), the forward signs in again") != NULL &&
-          strstr(sSaid, "dg: forward: the connection to the device was lost; open connections were reset") != NULL,
+          strstr(sSaid, "Forward: the connection to the device was lost; open connections were reset") != NULL,
         "having said why, and reset what was open");
     close(nApp);
     close(nConn);

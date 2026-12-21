@@ -33,6 +33,9 @@
 #define DIRECTGATE_REMOTE_READ(fd, buf, len) read(fd, buf, len)
 #endif
 
+/* How dg's own words on a forward begin: a line of the log has the operation's name instead */
+#define DIRECTGATE_REMOTE_FORWARD_WORDS     "dg: forward: "
+
 static const struct {
     const char *pName;
     directgate_remote_op_t eOp;
@@ -138,7 +141,7 @@ static xbool_t DirectGate_Remote_OneTerminal(int nFd, int nOther)
 
 /* With the log on the screen, dg's words for stderr are lines of it, and so are those for stdout when stdout is
    the same terminal: a program reading stdout gets them as they are. So does a session capturing either. */
-static xbool_t DirectGate_Remote_LogTakes(const directgate_remote_t *pRemote, xbool_t bStdErr)
+xbool_t DirectGate_Remote_LogTakes(const directgate_remote_t *pRemote, xbool_t bStdErr)
 {
     if ((bStdErr ? pRemote->pErrCapture : pRemote->pOutCapture) != NULL) return XFALSE;
     if (pRemote->nErrFd != 2 || (!bStdErr && pRemote->nOutFd != 1)) return XFALSE;
@@ -156,12 +159,16 @@ void DirectGate_Remote_Say(directgate_remote_t *pRemote, xbool_t bStdErr, const 
         return;
     }
 
-    /* Timestamped and aligned under the rest, the same words line by line */
+    /* Notes of the log line by line, in the same words; a forward's under its name, as the log's own lines are */
+    size_t nForward = sizeof(DIRECTGATE_REMOTE_FORWARD_WORDS) - 1;
     while (nLength > 0)
     {
         const char *pEnd = memchr(pText, '\n', nLength);
         size_t nLine = pEnd != NULL ? (size_t)(pEnd - pText) : nLength;
-        if (nLine > 0) xlogn("%.*s", (int)nLine, pText);
+
+        if (nLine > nForward && !strncmp(pText, DIRECTGATE_REMOTE_FORWARD_WORDS, nForward))
+            xlogn("Forward: %.*s", (int)(nLine - nForward), pText + nForward);
+        else if (nLine > 0) xlogn("%.*s", (int)nLine, pText);
 
         size_t nNext = pEnd != NULL ? nLine + 1 : nLine;
         pText += nNext;

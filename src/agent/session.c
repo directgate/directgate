@@ -230,7 +230,7 @@ directgate_session_t* DirectGate_SessionMgr_Create(directgate_session_mgr_t *pMg
     if (nSlot < 0)
     {
         const char *pDeviceId = (xstrused(pCfg->sDeviceId)) ? pCfg->sDeviceId : "N/A";
-        xloge("Session limit reached: dev(%s), max(%d)", pDeviceId, DIRECTGATE_MAX_SESSIONS);
+        xlogw("Session limit reached: dev(%s), max(%d)", pDeviceId, DIRECTGATE_MAX_SESSIONS);
         return NULL;
     }
 
@@ -683,7 +683,7 @@ directgate_bulk_route_t DirectGate_Session_GetBulkRoute(directgate_session_t *pS
     if (!pSession->nBulkWaitMs) pSession->nBulkWaitMs = nNowMs;
     if (nNowMs - pSession->nBulkWaitMs < DIRECTGATE_BULK_CHANNEL_WAIT_MS) return DIRECTGATE_BULK_WAIT;
 
-    xlogw("No data channel came up, bulk data takes the relay: sid(%u), wsfd(%d), waitedMs(%llu)",
+    xlogn("No data channel came up, bulk data takes the relay: sid(%u), wsfd(%d), waitedMs(%llu)",
         pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), (unsigned long long)(nNowMs - pSession->nBulkWaitMs));
 
     pSession->bBulkRelay = XTRUE;
@@ -882,7 +882,7 @@ int DirectGate_Session_EnsureMode(directgate_session_t *pSession, directgate_ses
        "!= XSTDOK" guard read it as a pass - running the handler on a session this call had just freed. */
     if (!pSession->bAuthenticated)
     {
-        xloge("Session is not authenticated for requested mode: sid(%u), wsfd(%d), required(%s)",
+        xlogw("Session is not authenticated for requested mode: sid(%u), wsfd(%d), required(%s)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), DirectGate_SessionMode_ToString(eMode));
 
         DirectGate_Session_Close(pSession, "session not authenticated");
@@ -969,7 +969,7 @@ int DirectGate_Session_SendManagerResp(directgate_session_t *pSession,
 
     if (!pSession->bAuthenticated)
     {
-        xloge("Manager action rejected, session is not authenticated: sid(%u), wsfd(%d), action(%s)",
+        xlogw("Manager action rejected, session is not authenticated: sid(%u), wsfd(%d), action(%s)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), pAction);
 
         DirectGate_Session_Close(pSession, "session not authenticated for manager action");
@@ -995,7 +995,7 @@ int DirectGate_Session_SendManagerData(directgate_session_t *pSession, const cha
 
     if (!pSession->bAuthenticated)
     {
-        xloge("Manager payload rejected, session is not authenticated: sid(%u), wsfd(%d), action(%s)",
+        xlogw("Manager payload rejected, session is not authenticated: sid(%u), wsfd(%d), action(%s)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), pAction);
 
         DirectGate_Session_Close(pSession, "session not authenticated for manager action");
@@ -1254,7 +1254,7 @@ int DirectGate_Session_StartMode(directgate_session_t *pSession, directgate_sess
         if (DirectGate_Session_AddSearchPipeEndpoint(pSession) < 0) return XAPI_DISCONNECT;
         pSession->eActiveMode = DIRECTGATE_SESSION_MODE_FILE_MANAGER;
 
-        xlogi("File manager mode activated: sid(%u), wsfd(%d)",
+        xlogn("File manager mode activated: sid(%u), wsfd(%d)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
         return XAPI_CONTINUE;
@@ -1266,7 +1266,7 @@ int DirectGate_Session_StartMode(directgate_session_t *pSession, directgate_sess
         if (DirectGate_Session_AddSearchPipeEndpoint(pSession) < 0) return XAPI_DISCONNECT;
         pSession->eActiveMode = DIRECTGATE_SESSION_MODE_REMOTE;
 
-        xlogi("Remote mode activated: sid(%u), wsfd(%d)",
+        xlogn("Remote mode activated: sid(%u), wsfd(%d)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
         return XAPI_CONTINUE;
@@ -1277,7 +1277,7 @@ int DirectGate_Session_StartMode(directgate_session_t *pSession, directgate_sess
         if (DirectGate_Session_AddRTCPipeEndpoint(pSession) < 0) return XAPI_DISCONNECT;
         pSession->eActiveMode = DIRECTGATE_SESSION_MODE_EXEC;
 
-        xlogi("Exec mode activated: sid(%u), wsfd(%d)",
+        xlogn("Exec mode activated: sid(%u), wsfd(%d)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
         return XAPI_CONTINUE;
@@ -1501,7 +1501,7 @@ int DirectGate_Session_HandleResume(directgate_session_mgr_t *pMgr, xapi_session
     }
 
     uint64_t nNowMs = XTime_GetMonoMs();
-    xlogi("Session resumed on a new relay socket: sid(%u), prevSid(%u), detached(%d), detachedMs(%llu)",
+    xlogn("Session resumed on a new relay socket: sid(%u), prevSid(%u), detached(%d), detachedMs(%llu)",
         nNewId, nPrevId, pSession->bDetached, pSession->bDetached ? (unsigned long long)(nNowMs - pSession->nDetachedMs) : 0ULL);
 
     /* Under the same id nothing is in flight under another one, and no alias is kept */
