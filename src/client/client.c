@@ -34,6 +34,8 @@
 #include "login.h"
 #include "worker.h"
 #include "relay.h"
+#include "relink.h"
+#include "channel.h"
 #include "e2e.h"
 #include "srp.h"
 #include "mcp.h"
@@ -41,6 +43,37 @@
 /* The event loop's longest sleep, and its pace while an upload drains into the data channel */
 #define DIRECTGATE_CLIENT_LOOP_WAIT_MS      100
 #define DIRECTGATE_CLIENT_TRANSFER_WAIT_MS  5
+
+/* The relay link, as the agent watches its own: data the kernel cannot deliver for this long gives the link up, and
+   a link that brought nothing for this long is asked whether it lives - at once when the data channel went down - and
+   given this long to answer when nothing queued ahead of the question */
+#define DIRECTGATE_CLIENT_RELAY_USER_TIMEOUT_MS 20000U
+#define DIRECTGATE_CLIENT_RELAY_PROBE_MS        20000ULL
+#define DIRECTGATE_CLIENT_RELAY_ANSWER_MS       8000ULL
+
+/* A relay link lost under a session that goes on is made again on the workspace's schedule. A session that lived
+   this long was a healthy one, and losing it starts the schedule over; one that keeps dying sooner is a flap, and
+   so many in a row, or this long without a link, ends it. */
+#define DIRECTGATE_CLIENT_RELINK_STABLE_MS      15000ULL
+#define DIRECTGATE_CLIENT_RELINK_FLAPS          5U
+#define DIRECTGATE_CLIENT_RELINK_GIVE_UP_MS     (10ULL * 60ULL * 1000ULL)
+
+/* How long the agent keeps a session whose relay link went (DIRECTGATE_SESSION_DETACHED_MAX_MS on its side): past
+   it no resume is asked, and only a forward goes on, with a session of its own */
+#define DIRECTGATE_CLIENT_RESUME_MS             60000ULL
+
+/* An attempt that has not brought the session back on a new link in this long is given up for the next one */
+#define DIRECTGATE_CLIENT_RELINK_ATTEMPT_MS     15000ULL
+
+/* Whether the relay connect returns before its TCP connect and TLS handshake are done, as on the agent: only where
+   both halves are known to hold. Elsewhere a new link holds the loop for its connect. */
+#ifdef __linux__
+#define DIRECTGATE_CLIENT_ASYNC_CONNECT         XTRUE
+#else
+#define DIRECTGATE_CLIENT_ASYNC_CONNECT         XFALSE
+#endif
+
+static const uint32_t g_nRelinkDelays[] = { 250, 1000, 2000, 4000, 8000, 15000 };
 
 static xbool_t g_bFinish = XFALSE;
 
@@ -85,6 +118,15 @@ typedef struct directgate_client_io_ {
 } directgate_client_io_t;
 #endif
 
+/* A relay link lost under a session that goes on, and the new one on its way */
+typedef enum {
+    DIRECTGATE_RELINK_NONE = 0,     /* The link is up, or there is none to make again */
+    DIRECTGATE_RELINK_WAIT,         /* Lost: the next attempt starts at nRelinkDueMs */
+    DIRECTGATE_RELINK_PREPARE,      /* The job renews the envelope when it has to, and looks the relay up */
+    DIRECTGATE_RELINK_LINK,         /* The socket connects; the relay, then the agent, are told who this is */
+    DIRECTGATE_RELINK_RESUME        /* The resume went out, and its answer is awaited */
+} directgate_relink_t;
+
 typedef struct directgate_client_ctx_ {
     const directgate_cfg_t *pCfg;
     struct winsize lastSize;
@@ -125,6 +167,36 @@ typedef struct directgate_client_ctx_ {
     /* A remote operation (exec, dir, get, put, ...) instead of a terminal; owned by main, so a key-auth retry
        that resets this context keeps what the operation prepared. NULL for a terminal session. */
     directgate_remote_t *pRemote;
+
+    /* The data channel: offered, offered again when a kept session lost it, moved to a direct route when one comes
+       up (channel.h). What the session sends while a move drains the old channel waits here: length, header, payload. */
+    directgate_channel_t channel;
+    xbyte_buffer_t held;
+
+    /* The relay link, watched, and made again under a session that goes on without it (relink.h) */
+    xapi_t *pApi;
+    directgate_relink_job_t *pRelinkJob;
+    directgate_relink_t eRelink;
+    xbool_t bAgentResumes;          /* The agent's auth result said a session may be resumed on a new link */
+    xbool_t bRelinkFresh;           /* The next link signs in afresh: a forward whose session could not be resumed */
+    xbool_t bRelinkGaveUp;          /* The link was made again and again, and never came back: the session ended */
+    xbool_t bAuthRefused;           /* The device refused the sign-in: no new session can come of another try */
+    xbool_t bDropLink;              /* The link is closed at the next pass, outside of any of its own events */
+    uint32_t nResumeSid;            /* The id the session had on the link that was lost */
+    uint32_t nResumeNewSid;         /* ... and the one the new link was given */
+    uint32_t nRelinkAttempt;
+    uint32_t nRelinkFlaps;
+    uint64_t nRelinkLostMs;         /* When the session was last on a link of its own */
+    uint64_t nRelinkDueMs;
+    uint64_t nRelinkAttemptMs;      /* When the attempt underway began */
+    uint64_t nLinkUpMs;             /* When the session came up on the link it has */
+    uint64_t nRelayHeardMs;
+    uint64_t nRelayProbeMs;
+    uint64_t nRelayProbeDueMs;      /* When the probe out has to be answered by; 0 when none is owed */
+    char sRelinkAddr[XSOCK_ADDR_MAX];
+
+    /* A forward's password, as SRP derives it: a new session signs in with it once the password itself is gone */
+    directgate_srp_cred_t srpCred;
 
     /* Its data takes the WebRTC data channel, and the relay only once WebRTC proved impossible */
     uint64_t nChannelWaitMs;        /* When it began waiting for the channel */
@@ -171,6 +243,11 @@ typedef struct directgate_client_ctx_ {
 } directgate_ctx_t;
 
 static int DirectGate_Client_SendAuthHello(directgate_ctx_t *pCli);
+static int DirectGate_Client_SendMsg(directgate_ctx_t *pCli, xjson_obj_t *pHeader, const uint8_t *pPayload, size_t nLen);
+static int DirectGate_Client_ChannelSignal(void *pCtx, xjson_obj_t *pHeader);
+static int DirectGate_Client_RestartForward(directgate_ctx_t *pCli, const char *pReason);
+static int DirectGate_Client_SendResume(directgate_ctx_t *pCli, uint32_t nNewSid);
+static int DirectGate_Client_HandleResumed(directgate_ctx_t *pCli, directgate_pkg_t *pMsg);
 static int DirectGate_Client_SendResize(directgate_ctx_t *pCli);
 static int DirectGate_Client_SendCmdStart(directgate_ctx_t *pCli, const char *pMode);
 static void DirectGate_Client_WebRTC_DataCb(const uint8_t *pData, size_t nLen, void *pCtx);
@@ -212,9 +289,14 @@ static void DirectGate_Client_Release(directgate_ctx_t *pCli)
 {
     XCHECK_VOID_NL((pCli != NULL));
     DirectGate_SRP_ClientCleanse(&pCli->srp);
+    DirectGate_SRP_CredCleanse(&pCli->srpCred);
     DirectGate_KeyAuth_Cleanse(&pCli->keyauth);
     DirectGate_KeyAuth_KeyCleanse(&pCli->key);
 
+    DirectGate_Relink_Release(pCli->pRelinkJob);
+    pCli->pRelinkJob = NULL;
+
+    XByteBuffer_Clear(&pCli->held);
     XByteBuffer_Clear(&pCli->serveIn);
     XByteBuffer_Clear(&pCli->serveOut);
     XByteBuffer_Clear(&pCli->serveErr);
@@ -257,7 +339,11 @@ static int DirectGate_Client_LogError(xapi_ctx_t *pCtx, xapi_session_t *pSession
     char sStatus[XSTR_MIN] = "Invalid API context";
     XAPI_DescribeStatus(pCtx, sStatus, sizeof(sStatus));
 
-    xloge("%s: fd(%d)", sStatus, nFD);
+    /* An attempt at a new relay link fails quietly, under a session that goes on: the next attempt is scheduled */
+    const directgate_ctx_t *pCli = (pCtx != NULL && pCtx->pApi != NULL) ? (const directgate_ctx_t*)pCtx->pApi->pUserCtx : NULL;
+    if (pCli != NULL && pCli->eRelink != DIRECTGATE_RELINK_NONE) xlogn("%s: fd(%d)", sStatus, nFD);
+    else xloge("%s: fd(%d)", sStatus, nFD);
+
     return XAPI_CONTINUE;
 }
 
@@ -277,6 +363,8 @@ void DirectGate_Client_Init(directgate_ctx_t *pClient)
 
     DirectGate_WebRTC_Init(&pClient->webrtc);
     DirectGate_Transfer_Init(&pClient->transfer);
+    DirectGate_Channel_Init(&pClient->channel, &pClient->webrtc, DirectGate_Client_ChannelSignal, pClient);
+    XByteBuffer_Init(&pClient->held, XSTDNON, XFALSE);
 }
 
 #ifdef _WIN32
@@ -499,6 +587,96 @@ static int DirectGate_Client_SendLink(directgate_ctx_t *pCli, xjson_obj_t *pHead
     return bAdded ? XAPI_EnableEvent(pCli->pWsSession, XPOLLOUT) : XAPI_DISCONNECT;
 }
 
+/* To the relay as it is, never sealed: the relay's own messages, and what a resume sends before the session is back */
+static int DirectGate_Client_SendPlain(directgate_ctx_t *pCli, xjson_obj_t *pHeader)
+{
+    XCHECK_NL((pCli->pWsSession != NULL), XAPI_DISCONNECT);
+
+    xbyte_buffer_t msg;
+    XByteBuffer_Init(&msg, XSTDNON, XFALSE);
+
+    int nStatus = DirectGate_Proto_Build(&msg, pHeader, NULL, 0, XFALSE) ?
+        DirectGate_Client_SendFrame(pCli->pWsSession, msg.pData, msg.nUsed, XWS_BINARY) : XAPI_DISCONNECT;
+
+    XByteBuffer_Clear(&msg);
+    return nStatus;
+}
+
+/* The relay link carries the session's messages: it is up, and the session is on it - not one being resumed there */
+static xbool_t DirectGate_Client_RelayUsable(const directgate_ctx_t *pCli)
+{
+    return (pCli->pWsSession != NULL && (pCli->eRelink == DIRECTGATE_RELINK_NONE || !pCli->bAuthDone)) ? XTRUE : XFALSE;
+}
+
+/* Signed in, and on a route still: the relay link, or the data channel while the link is made again */
+static xbool_t DirectGate_Client_IsLive(const directgate_ctx_t *pCli)
+{
+    return (pCli->bAuthDone && (pCli->pWsSession != NULL || pCli->eRelink != DIRECTGATE_RELINK_NONE)) ? XTRUE : XFALSE;
+}
+
+/* Held as it came, header and all, and sealed only once the move is made: under the new channel's counter scope,
+   which the agent takes up at the move. Bounded by what holds it: every pump counts it as queued (GetQueued). */
+static int DirectGate_Client_Hold(directgate_ctx_t *pCli, xjson_obj_t *pHeader, const uint8_t *pPayload, size_t nLen)
+{
+    size_t nJson = 0;
+    char *pJson = XJSON_DumpObj(pHeader, 0, &nJson);
+    XCHECK((pJson != NULL), XAPI_DISCONNECT);
+
+    /* In this process's own byte order: the lengths never leave it */
+    uint32_t nLengths[2] = { (uint32_t)nJson, (uint32_t)nLen };
+    uint8_t sLengths[sizeof(nLengths)];
+    memcpy(sLengths, nLengths, sizeof(sLengths));
+
+    xbool_t bHeld = (nJson <= UINT32_MAX && nLen <= UINT32_MAX &&
+                     XByteBuffer_Add(&pCli->held, sLengths, sizeof(sLengths)) > 0 &&
+                     XByteBuffer_Add(&pCli->held, (const uint8_t*)pJson, nJson) > 0 &&
+                     (!nLen || XByteBuffer_Add(&pCli->held, pPayload, nLen) > 0)) ? XTRUE : XFALSE;
+
+    free(pJson);
+    XCHECK((bHeld), xthrowr(XAPI_DISCONNECT, "Failed to hold a message while the data channel moves"));
+    return XAPI_CONTINUE;
+}
+
+/* The move is made, or given up: what waited goes out, in the order it was sent, on whatever route is the session's */
+static int DirectGate_Client_FlushHeld(directgate_ctx_t *pCli)
+{
+    XCHECK_NL((pCli->held.nUsed > 0), XAPI_CONTINUE);
+    xbyte_buffer_t held = pCli->held;
+    XByteBuffer_Init(&pCli->held, XSTDNON, XFALSE);
+
+    size_t nOffset = 0;
+    size_t nCount = 0;
+    int nStatus = XAPI_CONTINUE;
+
+    while (nStatus >= 0 && held.nUsed - nOffset >= 8)
+    {
+        uint32_t nLengths[2];
+        memcpy(nLengths, held.pData + nOffset, sizeof(nLengths));
+
+        size_t nJson = nLengths[0];
+        size_t nLen = nLengths[1];
+        const char *pJson = (const char*)held.pData + nOffset + 8;
+        const uint8_t *pPayload = nLen ? held.pData + nOffset + 8 + nJson : NULL;
+        nOffset += 8 + nJson + nLen;
+
+        xjson_t json;
+        if (!XJSON_Parse(&json, NULL, pJson, nJson))
+        {
+            xloge("Failed to take back a message held while the data channel moved");
+            nStatus = XAPI_DISCONNECT;
+            break;
+        }
+
+        nStatus = DirectGate_Client_SendMsg(pCli, json.pRootObj, pPayload, nLen);
+        XJSON_Destroy(&json);
+        nCount++;
+    }
+
+    xlogd("RTC: Sent what waited for the move: messages(%zu), bytes(%zu)", nCount, held.nUsed);
+    XByteBuffer_Clear(&held);
+    return nStatus;
+}
+
 static int DirectGate_Client_SendMsg(directgate_ctx_t *pCli, xjson_obj_t *pHeader,
                                      const uint8_t *pPayload, size_t nLen)
 {
@@ -521,6 +699,23 @@ static int DirectGate_Client_SendMsg(directgate_ctx_t *pCli, xjson_obj_t *pHeade
             xlogw("Suppressed pre-authentication message: type(%s)", xstrused(pType) ? pType : "none");
             return XAPI_CONTINUE;
         }
+    }
+
+    /* The old channel drains: nothing new goes into it, and the agent takes the rest on the new one */
+    if (pCli->bAuthDone && DirectGate_Channel_IsHolding(&pCli->channel))
+        return DirectGate_Client_Hold(pCli, pHeader, pPayload, nLen);
+
+    /* A session resumed on a new relay link has a new id, whatever id its parts were built with */
+    if (pCli->bAuthDone && pCli->nSessionId && !DirectGate_Proto_SetSessionId(pHeader, pCli->nSessionId))
+        return XAPI_DISCONNECT;
+
+    xbool_t bChannel = (!pCli->bRelayOnly && DirectGate_WebRTC_IsConnected(&pCli->webrtc)) ? XTRUE : XFALSE;
+    if (!bChannel && !DirectGate_Client_RelayUsable(pCli))
+    {
+        /* Neither route: the relay link is being made again, and the channel went too. What decides on the
+           session next decides on this message with it. */
+        if (pCli->eRelink != DIRECTGATE_RELINK_NONE) return XAPI_CONTINUE;
+        return XAPI_DISCONNECT;
     }
 
     /* Add packet counter for authenticated sessions */
@@ -548,19 +743,27 @@ static int DirectGate_Client_SendMsg(directgate_ctx_t *pCli, xjson_obj_t *pHeade
     }
 
     int nStatus;
-    if (!pCli->bRelayOnly && DirectGate_WebRTC_IsConnected(&pCli->webrtc))
+    if (bChannel)
     {
         nStatus = DirectGate_WebRTC_Send(&pCli->webrtc, msg.pData, msg.nUsed);
         nStatus = (nStatus == XSTDOK) ? XAPI_CONTINUE : XAPI_DISCONNECT;
+        DirectGate_Channel_OnSent(&pCli->channel, XTime_GetMonoMs());
     }
     else
     {
-        XCHECK_CALL((pCli->pWsSession != NULL), XByteBuffer_Clear, &msg, XAPI_DISCONNECT);
         nStatus = DirectGate_Client_SendFrame(pCli->pWsSession, msg.pData, msg.nUsed, XWS_BINARY);
     }
 
     XByteBuffer_Clear(&msg);
     return nStatus;
+}
+
+/* What the channel sends of its own accord - a move's commit, a probe - on the session's route */
+static int DirectGate_Client_ChannelSignal(void *pCtx, xjson_obj_t *pHeader)
+{
+    directgate_ctx_t *pCli = (directgate_ctx_t*)pCtx;
+    XCHECK((pCli != NULL && pHeader != NULL), XAPI_DISCONNECT);
+    return DirectGate_Client_SendMsg(pCli, pHeader, NULL, 0);
 }
 
 /* File transfer send callback: header comes from transfer.c, we handle cc/build/encrypt/route */
@@ -731,7 +934,7 @@ static XSTATUS DirectGate_Client_StartWebRTC(directgate_ctx_t *pCli)
     if (pCli->pCfg != NULL && pCli->pCfg->nIceSrvCount > 0)
         DirectGate_WebRTC_SetIceServers(&pCli->webrtc, pCli->pCfg->sIceServers, pCli->pCfg->nIceSrvCount);
 
-    if (DirectGate_WebRTC_CreateOffer(&pCli->webrtc) < 0)
+    if (DirectGate_Channel_Offer(&pCli->channel, XTime_GetMonoMs()) < 0)
     {
         /* A remote operation's stderr is its command's: there it is a notice, for the log only */
         if (pCli->pRemote == NULL) xlogw("RTC: Offer failed, continuing with WebSocket relay");
@@ -754,7 +957,7 @@ static int DirectGate_Client_ServeReady(directgate_ctx_t *pCli)
 
     /* The first line it writes: from here on a request is taken. A session that ends before this ran nothing. */
     if (DirectGate_Remote_WriteReady(STDOUT_FILENO) != XSTDOK ||
-        DirectGate_Client_OpenStdin(pCli, pCli->pWsSession->pApi) != XSTDOK)
+        DirectGate_Client_OpenStdin(pCli, pCli->pApi) != XSTDOK)
     {
         xloge("Cannot read the session's requests");
         pCli->nServeExit = DIRECTGATE_REMOTE_EXIT_FAILED;
@@ -815,7 +1018,7 @@ static int DirectGate_Client_BeginRemote(directgate_ctx_t *pCli)
     if (pCli->bServe) return DirectGate_Client_ServeReady(pCli);
 
     /* A forward's sockets go on this event loop, and it says when its data takes the slower relay */
-    pCli->pRemote->pApi = pCli->pWsSession != NULL ? pCli->pWsSession->pApi : NULL;
+    pCli->pRemote->pApi = pCli->pApi;
     pCli->pRemote->bRelayRoute = pCli->bChannelUsed ? XFALSE : XTRUE;
 
     if (DirectGate_Remote_Start(pCli->pRemote) != XSTDOK)
@@ -829,7 +1032,7 @@ static int DirectGate_Client_BeginRemote(directgate_ctx_t *pCli)
     {
         g_bRemoteSignals = 1;
 
-        if (pCli->pRemote->pReq->bStdin && DirectGate_Client_OpenStdin(pCli, pCli->pWsSession->pApi) != XSTDOK)
+        if (pCli->pRemote->pReq->bStdin && DirectGate_Client_OpenStdin(pCli, pCli->pApi) != XSTDOK)
             DirectGate_Remote_SendEof(pCli->pRemote);
     }
 
@@ -881,6 +1084,18 @@ static int DirectGate_Client_StartSession(directgate_ctx_t *pCli, const directga
         g_bFinish = XTRUE;
         return XAPI_DISCONNECT;
     }
+
+    /* A forward signed in afresh on a new link: the session is the new one's from here on, as a first one's is */
+    if (pCli->eRelink != DIRECTGATE_RELINK_NONE)
+    {
+        xlogn("A new session with the device is up: sid(%u), awayMs(%llu)", pCli->nSessionId,
+            (unsigned long long)(XTime_GetMonoMs() - pCli->nRelinkLostMs));
+
+        pCli->eRelink = DIRECTGATE_RELINK_NONE;
+        pCli->bRelinkFresh = XFALSE;
+    }
+
+    pCli->nLinkUpMs = XTime_GetMonoMs();
 
     if (pCli->pRemote != NULL)
     {
@@ -986,6 +1201,15 @@ static int DirectGate_Client_HandleKeyAuthMsg(directgate_ctx_t *pCli, directgate
         */
         char sReason[XSTR_MID];
         DirectGate_CopyDisplaySafe(sReason, sizeof(sReason), xstrused(pAuth->pReason) ? pAuth->pReason : "rejected");
+
+        /* A forward signing in again has no password to fall back to: the key that opened it is not let in now */
+        if (pCli->bRelinkFresh)
+        {
+            xloge("KeyAuth: The device no longer accepts the client key (%s)", sReason);
+            pCli->bAuthRefused = XTRUE;
+            return XAPI_DISCONNECT;
+        }
+
         xlogn("KeyAuth: Key was not accepted (%s), falling back to the password", sReason);
 
         pCli->bKeyAuthFailed = XTRUE;
@@ -1007,9 +1231,17 @@ static int DirectGate_Client_HandleAuthMsg(directgate_ctx_t *pCli, directgate_pk
         return XAPI_DISCONNECT;
     }
 
+    /* The answer to a resume, and nothing a sign-in would take */
+    if (pCli->eRelink == DIRECTGATE_RELINK_RESUME && !pCli->bRelinkFresh)
+        return DirectGate_Client_HandleResumed(pCli, pMsg);
+
+    /* What the agent said of the session: whether it may be resumed on a new relay link once its own is lost */
+    if (xstrused(pAuth->pAction) && xstrcmp(pAuth->pAction, "result"))
+        pCli->bAgentResumes = XJSON_GetBool(XJSON_GetObject(pMsg->jsonHeader.pRootObj, "resume")) ? XTRUE : XFALSE;
+
     if (pCli->bUseKeyAuth) return DirectGate_Client_HandleKeyAuthMsg(pCli, pAuth);
 
-    if (!xstrused(pCfg->sDeviceId) || !xstrused(pCfg->sSecret))
+    if (!xstrused(pCfg->sDeviceId) || (!xstrused(pCfg->sSecret) && !pCli->srpCred.bSet))
     {
         xloge("SRP: Auth is not configured");
         return XAPI_DISCONNECT;
@@ -1032,13 +1264,27 @@ static int DirectGate_Client_HandleAuthMsg(directgate_ctx_t *pCli, directgate_pk
             return XAPI_DISCONNECT;
         }
 
+        /* A forward keeps what the password derives to: a new session signs in with it once the password is gone,
+           and the process holding it is closed to core files and to tracing */
+        xbool_t bKeep = (pCli->pRemote != NULL && pCli->pRemote->pForward != NULL) ? XTRUE : XFALSE;
+        const char *pPassword = xstrused(pCfg->sSecret) ? pCfg->sSecret : NULL;
+        xbool_t bSealed = pCli->srpCred.bSet;
         char sM1Hex[128];
-        if (!DirectGate_SRP_ClientComputeKey(&pCli->srp, pCfg->sDeviceId, pCfg->sSecret,
-                pAuth->pSalt, pAuth->pB, pAuth->nSuite, sM1Hex, sizeof(sM1Hex)))
+
+        xbool_t bComputed = bKeep ?
+            DirectGate_SRP_ClientComputeKeyCred(&pCli->srp, pCfg->sDeviceId, pPassword, &pCli->srpCred,
+                pAuth->pSalt, pAuth->pB, pAuth->nSuite, sM1Hex, sizeof(sM1Hex)) :
+            DirectGate_SRP_ClientComputeKey(&pCli->srp, pCfg->sDeviceId, pCfg->sSecret,
+                pAuth->pSalt, pAuth->pB, pAuth->nSuite, sM1Hex, sizeof(sM1Hex));
+
+        if (!bComputed)
         {
             xloge("SRP: Failed to compute proof");
+            if (pCli->bRelinkFresh) pCli->bAuthRefused = XTRUE;
             return XAPI_DISCONNECT;
         }
+
+        if (bKeep && !bSealed && pCli->srpCred.bSet) DirectGate_Worker_Seal();
 
         xjson_obj_t *pProof = DirectGate_Proto_BuildAuthProof(sM1Hex, pCli->nSessionId);
         XCHECK((pProof != NULL), XAPI_DISCONNECT);
@@ -1057,6 +1303,7 @@ static int DirectGate_Client_HandleAuthMsg(directgate_ctx_t *pCli, directgate_pk
         {
             xloge("SRP: server proof verification failed");
             DirectGate_Client_CleanseSecretCtx(pCli);
+            pCli->bAuthRefused = XTRUE;
             return XAPI_DISCONNECT;
         }
 
@@ -1086,6 +1333,7 @@ static int DirectGate_Client_HandleAuthMsg(directgate_ctx_t *pCli, directgate_pk
     {
         xloge("Authentication failed: %s", sReason);
         DirectGate_Client_CleanseSecretCtx(pCli);
+        pCli->bAuthRefused = XTRUE;
         return XAPI_DISCONNECT;
     }
 
@@ -1113,6 +1361,13 @@ static int DirectGate_Client_HandleCmdMsg(directgate_ctx_t *pCli, directgate_pkg
     {
         if (pMsg->header.nSessionId) pCli->nSessionId = pMsg->header.nSessionId;
         return DirectGate_Client_SendAuthHello(pCli);
+    }
+
+    /* The new link's id: the session is asked back onto it */
+    if (xstrcmp(pCmd->pAction, "start") && pCli->eRelink == DIRECTGATE_RELINK_LINK && !pCli->bRelinkFresh)
+    {
+        XCHECK((pMsg->header.nSessionId), xthrowr(XAPI_DISCONNECT, "The relay link was started with no session id"));
+        return DirectGate_Client_SendResume(pCli, pMsg->header.nSessionId);
     }
 
     return XAPI_CONTINUE;
@@ -1143,14 +1398,27 @@ static int DirectGate_Client_HandleWebRTCMsg(directgate_ctx_t *pCli, directgate_
         {
             xlogn("RTC: Received answer from agent");
             xlogt("RTC: Answer SDP: %s", pSdp);
-            DirectGate_WebRTC_HandleAnswer(&pCli->webrtc, pSdp);
+            DirectGate_Channel_OnAnswer(&pCli->channel, pHdrObj, pSdp);
         }
         else xloge("RTC: Answer does not contain SDP");
     }
     else if (xstrcmp(pRtc->pAction, "unavailable"))
     {
         /* The agent cannot set WebRTC up for this session: an operation waiting for a channel takes the relay */
+        DirectGate_Channel_SetUnavailable(&pCli->channel);
         if (pCli->bChannelWait) return DirectGate_Client_UseRelay(pCli, "the agent cannot set it up");
+    }
+    else if (xstrcmp(pRtc->pAction, "transport"))
+    {
+        DirectGate_Channel_OnTransport(&pCli->channel, pMsg->jsonHeader.pRootObj);
+    }
+    else if (xstrcmp(pRtc->pAction, "migration-ready"))
+    {
+        DirectGate_Channel_OnReady(&pCli->channel, pMsg->jsonHeader.pRootObj);
+    }
+    else if (xstrcmp(pRtc->pAction, "migration-done"))
+    {
+        DirectGate_Channel_OnDrained(&pCli->channel, pMsg->jsonHeader.pRootObj);
     }
     else if (xstrcmp(pRtc->pAction, "ice"))
     {
@@ -1167,8 +1435,9 @@ static int DirectGate_Client_HandleWebRTCMsg(directgate_ctx_t *pCli, directgate_
             if (pMidObj != NULL) pMid = XJSON_GetString(pMidObj);
         }
 
-        if (xstrused(pCandidate))
-            DirectGate_WebRTC_HandleIceCandidate(&pCli->webrtc, pCandidate, pMid, 0);
+        /* The generation sends a background peer's candidates to it, not to the peer in use */
+        uint32_t nGeneration = pHdrObj != NULL ? XJSON_GetU32(XJSON_GetObject(pHdrObj, "generation")) : 0;
+        if (xstrused(pCandidate)) DirectGate_WebRTC_HandleIceCandidate(&pCli->webrtc, pCandidate, pMid, nGeneration);
     }
 
     return XAPI_CONTINUE;
@@ -1235,9 +1504,17 @@ static int DirectGate_Client_HandleDataMsg(directgate_ctx_t *pCli, directgate_pk
     return XAPI_CONTINUE;
 }
 
-static int DirectGate_Client_HandleKeepaliveMsg(directgate_ctx_t *pCli, directgate_pkg_t *pMsg)
+static int DirectGate_Client_HandleKeepaliveMsg(directgate_ctx_t *pCli, directgate_pkg_t *pMsg, const char *pTransport)
 {
     directgate_pkg_keepalive_t *pKA = (directgate_pkg_keepalive_t*)pMsg->pPackage;
+
+    /* The answer to a channel probe */
+    if (pCli != NULL && pKA != NULL && xstrused(pKA->pAction) && xstrcmp(pKA->pAction, "pong") && xstrcmp(pTransport, "WebRTC"))
+    {
+        DirectGate_Channel_OnPong(&pCli->channel, XTime_GetMonoMs());
+        return XAPI_CONTINUE;
+    }
+
     if (pCli != NULL && pKA != NULL && xstrused(pKA->pAction) && xstrcmp(pKA->pAction, "ping"))
     {
         xlogd("Received keepalive ping, sending pong");
@@ -1448,6 +1725,13 @@ static int DirectGate_Client_DispatchRemote(directgate_ctx_t *pCli, directgate_p
             if (pCli->pWorker != NULL) return DirectGate_Client_WorkerMessage(pCli, pMsg);
             if (pCli->bServeReady) return DirectGate_Client_ServeMessage(pCli, pMsg);
 
+            /* The device closed the session under a forward that was taking connections: the forward goes on */
+            const directgate_pkg_status_t *pStatus = pMsg->header.eType == DIRECTGATE_PKG_STATUS ?
+                (const directgate_pkg_status_t*)pMsg->pPackage : NULL;
+
+            if (pStatus != NULL && xstrcmp(pStatus->pStatus, "closed") && DirectGate_Forward_IsListening(pCli->pRemote))
+                return DirectGate_Client_RestartForward(pCli, "the device closed the session");
+
             int nStatus = DirectGate_Remote_HandleMessage(pCli->pRemote, pMsg);
             return DirectGate_Remote_IsDone(pCli->pRemote) ? DirectGate_Client_EndRemote(pCli) : nStatus;
         }
@@ -1461,11 +1745,54 @@ static int DirectGate_Client_DispatchRemote(directgate_ctx_t *pCli, directgate_p
     return XAPI_CONTINUE;
 }
 
+/* A link a session is resumed on speaks as one not signed in yet: the agent's start and the resume's
+   answer come on it in the clear. The data channel, which carries the session meanwhile, never does. */
+static xbool_t DirectGate_Client_IsResumingOn(const directgate_ctx_t *pCli, const char *pTransport)
+{
+    return (pCli->bAuthDone && !pCli->bRelinkFresh && xstrcmp(pTransport, "WebSocket") &&
+            (pCli->eRelink == DIRECTGATE_RELINK_LINK || pCli->eRelink == DIRECTGATE_RELINK_RESUME)) ? XTRUE : XFALSE;
+}
+
+/* On a link being made again: the relay's refusal, or a session closed on it, is that attempt failed - the next one is
+   made - and a link a session is resumed on takes the agent's start and the resume's answer, nothing else. XTRUE when
+   the message was taken here. */
+static xbool_t DirectGate_Client_RelinkMessage(directgate_ctx_t *pCli, directgate_pkg_t *pMsg, int *pStatus)
+{
+    *pStatus = XAPI_CONTINUE;
+    const directgate_pkg_status_t *pClosed = pMsg->header.eType == DIRECTGATE_PKG_STATUS ?
+        (const directgate_pkg_status_t*)pMsg->pPackage : NULL;
+
+    if (pClosed != NULL && !xstrcmp(pClosed->pStatus, "closed")) pClosed = NULL;
+    if (pMsg->header.eType == DIRECTGATE_PKG_ERROR || pClosed != NULL)
+    {
+        const directgate_pkg_error_t *pError = pClosed == NULL ? (const directgate_pkg_error_t*)pMsg->pPackage : NULL;
+        char sReason[XSTR_MID];
+
+        DirectGate_CopyDisplaySafe(sReason, sizeof(sReason), pError != NULL && xstrused(pError->pReason) ?
+            pError->pReason : "the session closed");
+
+        xlogn("The new relay link was refused: %s", sReason);
+        *pStatus = XAPI_DISCONNECT;
+        return XTRUE;
+    }
+
+    if (!DirectGate_Client_IsResumingOn(pCli, "WebSocket")) return XFALSE;
+    if (pMsg->header.eType == DIRECTGATE_PKG_CMD) *pStatus = DirectGate_Client_HandleCmdMsg(pCli, pMsg);
+    else if (pMsg->header.eType == DIRECTGATE_PKG_AUTH && pCli->eRelink == DIRECTGATE_RELINK_RESUME)
+        *pStatus = DirectGate_Client_HandleAuthMsg(pCli, pMsg);
+
+    return XTRUE;
+}
+
 static int DirectGate_Client_DispatchMessage(directgate_ctx_t *pCli, directgate_pkg_t *pMsg, const char *pTransport)
 {
     XCHECK((pCli != NULL), XAPI_DISCONNECT);
     XCHECK((pMsg != NULL), XAPI_DISCONNECT);
     XCHECK((pMsg->pPackage != NULL), XAPI_DISCONNECT);
+
+    int nRelinkStatus = XAPI_CONTINUE;
+    if (pCli->eRelink != DIRECTGATE_RELINK_NONE && xstrcmp(pTransport, "WebSocket") &&
+        DirectGate_Client_RelinkMessage(pCli, pMsg, &nRelinkStatus)) return nRelinkStatus;
 
     if (pCli->pRemote != NULL)
     {
@@ -1493,7 +1820,7 @@ static int DirectGate_Client_DispatchMessage(directgate_ctx_t *pCli, directgate_
         case DIRECTGATE_PKG_ADMIN:
             return DirectGate_Client_HandleAdminMsg(pCli, pMsg);
         case DIRECTGATE_PKG_KEEPALIVE:
-            return DirectGate_Client_HandleKeepaliveMsg(pCli, pMsg);
+            return DirectGate_Client_HandleKeepaliveMsg(pCli, pMsg, pTransport);
         default:
             break;
     }
@@ -1504,6 +1831,13 @@ static int DirectGate_Client_DispatchMessage(directgate_ctx_t *pCli, directgate_
 
 static int DirectGate_Client_HandleEncryptedMsg(directgate_ctx_t *pCli, directgate_pkg_t *pMsg, const char *pTransport)
 {
+    /* A forward signing in afresh: what its last session still had on the way is nothing to it */
+    if (!DirectGate_E2E_IsInitialized(&pCli->e2e) && pCli->bRelinkFresh)
+    {
+        xlogd("%s: Dropped a message of the session that ended", xstrused(pTransport) ? pTransport : "transport");
+        return XAPI_CONTINUE;
+    }
+
     if (!DirectGate_E2E_IsInitialized(&pCli->e2e))
     {
         xloge("%s: Encrypted message but E2E not initialized",
@@ -1582,7 +1916,8 @@ static int DirectGate_Client_HandleMessage(directgate_ctx_t *pCli, const uint8_t
     {
         nStatus = DirectGate_Client_HandleEncryptedMsg(pCli, &msg, pTransport);
     }
-    else if (!DirectGate_Proto_ClientAcceptsPlain(msg.header.eType, pCli->bAuthDone))
+    else if (!DirectGate_Proto_ClientAcceptsPlain(msg.header.eType,
+        (pCli->bAuthDone && !DirectGate_Client_IsResumingOn(pCli, pTransport)) ? XTRUE : XFALSE))
     {
         xloge("%s: Protocol violation: unencrypted '%s' %s auth",
             xstrused(pTransport) ? pTransport : "transport",
@@ -1611,8 +1946,8 @@ static void DirectGate_Client_WebRTC_DataCb(const uint8_t *pData, size_t nLen, v
     XCHECK_VOID((pData != NULL));
     XCHECK_VOID((nLen > 0));
 
-    if (DirectGate_Client_HandleMessage(pCli, pData, nLen, "WebRTC") < 0)
-        g_bFinish = XTRUE;
+    DirectGate_Channel_OnHeard(&pCli->channel, XTime_GetMonoMs());
+    if (DirectGate_Client_HandleMessage(pCli, pData, nLen, "WebRTC") < 0) g_bFinish = XTRUE;
 }
 
 static int DirectGate_Client_SendRole(directgate_ctx_t *pCli, const char *pRole, const char *pAgentId)
@@ -1623,9 +1958,17 @@ static int DirectGate_Client_SendRole(directgate_ctx_t *pCli, const char *pRole,
     if (pCli->pCfg != NULL && xstrused(pCli->pCfg->sAccessToken))
         XJSON_AddString(pHeader, "accessToken", pCli->pCfg->sAccessToken);
 
-    int nStatus = DirectGate_Client_SendMsg(pCli, pHeader, NULL, 0);
+    /* The relay's own message: plain even on a link a signed-in session is resumed on */
+    int nStatus = DirectGate_Client_SendPlain(pCli, pHeader);
     XJSON_FreeObject(pHeader);
     return nStatus;
+}
+
+/* Whether this run resumes its session on a new relay link when it loses its own: it says so in its hello, and the
+   agent keeps the session for it meanwhile. Not on a worker's connection, and not to authorize a key and stop. */
+static xbool_t DirectGate_Client_Resumes(const directgate_ctx_t *pCli)
+{
+    return (!pCli->bLink && pCli->pWorker == NULL && !pCli->bAddKeyMode) ? XTRUE : XFALSE;
 }
 
 static int DirectGate_Client_SendKeyHello(directgate_ctx_t *pCli)
@@ -1653,6 +1996,7 @@ static int DirectGate_Client_SendKeyHello(directgate_ctx_t *pCli)
 
     xjson_obj_t *pHeader = DirectGate_Proto_BuildAuthKeyHello(pCfg->sDeviceId, sClientPubB64, sClientEphB64, sNonceHex, pCli->nSessionId);
     XCHECK((pHeader != NULL), XAPI_DISCONNECT);
+    if (DirectGate_Client_Resumes(pCli)) XJSON_AddBool(pHeader, "resumable", XTRUE);
 
     int nStatus = DirectGate_Client_SendMsg(pCli, pHeader, NULL, 0);
     XJSON_FreeObject(pHeader);
@@ -1673,7 +2017,7 @@ static int DirectGate_Client_SendAuthHello(directgate_ctx_t *pCli)
      * usable key, or after the host has turned one down. */
     if (pCli->bUseKeyAuth) return DirectGate_Client_SendKeyHello(pCli);
 
-    if (!xstrused(pCfg->sDeviceId) || !xstrused(pCfg->sSecret))
+    if (!xstrused(pCfg->sDeviceId) || (!xstrused(pCfg->sSecret) && !pCli->srpCred.bSet))
     {
         xloge("SRP: Failed to send hello, auth is not configured");
         return XAPI_DISCONNECT;
@@ -1690,6 +2034,7 @@ static int DirectGate_Client_SendAuthHello(directgate_ctx_t *pCli)
 
     xjson_obj_t *pHeader = DirectGate_Proto_BuildAuthHello(pCfg->sDeviceId, sAHex, sNonceHex, pCli->nSessionId);
     XCHECK((pHeader != NULL), XAPI_DISCONNECT);
+    if (DirectGate_Client_Resumes(pCli)) XJSON_AddBool(pHeader, "resumable", XTRUE);
 
     int nStatus = DirectGate_Client_SendMsg(pCli, pHeader, NULL, 0);
     XJSON_FreeObject(pHeader);
@@ -1701,7 +2046,6 @@ static int DirectGate_Client_SendAuthHello(directgate_ctx_t *pCli)
 static int DirectGate_Client_SendData(directgate_ctx_t *pCli, const uint8_t *pPayload, size_t nLength)
 {
     XCHECK((pCli != NULL), XAPI_DISCONNECT);
-    XCHECK((pCli->pWsSession != NULL), XAPI_DISCONNECT);
     XCHECK((pPayload != NULL || !nLength), XAPI_DISCONNECT);
 
     if (pCli->bAuthDone && !DirectGate_E2E_IsInitialized(&pCli->e2e))
@@ -1721,8 +2065,9 @@ static int DirectGate_Client_SendData(directgate_ctx_t *pCli, const uint8_t *pPa
 static int DirectGate_Client_SendResize(directgate_ctx_t *pCli)
 {
     XCHECK((pCli != NULL), XAPI_DISCONNECT);
-    XCHECK((pCli->pWsSession != NULL), XAPI_DISCONNECT);
-    if (!pCli->pWsSession->bHandshakeDone) return XAPI_CONTINUE;
+
+    /* Sent once signed in, the size of the moment: one taken before would be marked sent and never reach the device */
+    if (!DirectGate_Client_IsLive(pCli)) return XAPI_CONTINUE;
 
     struct winsize size;
 #ifdef _WIN32
@@ -1773,7 +2118,6 @@ static int DirectGate_Client_SendResize(directgate_ctx_t *pCli)
 static int DirectGate_Client_SendCmdStart(directgate_ctx_t *pCli, const char *pMode)
 {
     XCHECK((pCli != NULL), XAPI_DISCONNECT);
-    XCHECK((pCli->pWsSession != NULL), XAPI_DISCONNECT);
 
     xjson_obj_t *pHeader = DirectGate_Proto_BuildCmd("start", NULL, NULL, pMode, pCli->nSessionId);
     XCHECK((pHeader != NULL), XAPI_DISCONNECT);
@@ -1912,9 +2256,16 @@ static int DirectGate_Client_HandshakeResponse(xapi_ctx_t *pCtx, xapi_session_t 
         int nStatus = DirectGate_Client_SendRole(pCli, "client", pDeviceId);
         if (nStatus < 0) return nStatus;
 
+        /* A session resumed on this link signs in no more: the agent's start comes, and the resume answers it */
+        if (pCli->eRelink != DIRECTGATE_RELINK_NONE && !pCli->bRelinkFresh)
+        {
+            xlogi("Waiting for start command to resume the session: prevSid(%u)", pCli->nResumeSid);
+            return nStatus;
+        }
+
         /* Key auth carries no password, so only the SRP path needs a secret
          * here; both wait for the same start command before saying hello. */
-        if (!pCli->bUseKeyAuth && !xstrused(pCfg->sSecret))
+        if (!pCli->bUseKeyAuth && !xstrused(pCfg->sSecret) && !pCli->srpCred.bSet)
         {
             xloge("SRP: Auth is not configured");
             return XAPI_DISCONNECT;
@@ -1973,7 +2324,8 @@ static int DirectGate_Client_TakeStdin(directgate_ctx_t *pCli, const uint8_t *pD
         return DirectGate_Remote_SendInput(pCli->pRemote, pData, nRead) == XSTDOK ? XAPI_CONTINUE : XAPI_DISCONNECT;
     }
 
-    if (!pCli->pWsSession->bHandshakeDone) return XAPI_CONTINUE;
+    /* Typed before the link was up is dropped; once signed in, the session takes it on whatever route it has */
+    if (!pCli->bAuthDone && (pCli->pWsSession == NULL || !pCli->pWsSession->bHandshakeDone)) return XAPI_CONTINUE;
 
     /* Don't let client input break the session while auth is pending.
      * Keyed on the handshake itself, not on the password, or a key
@@ -2026,7 +2378,7 @@ static size_t DirectGate_Client_GetQueued(const directgate_ctx_t *pCli)
     if (!pCli->bLink && !pCli->bRelayOnly && DirectGate_WebRTC_IsConnected(&pCli->webrtc))
     {
         int nBuffered = DirectGate_WebRTC_GetBufferedAmount(&pCli->webrtc);
-        return nBuffered > 0 ? (size_t)nBuffered : 0;
+        return (nBuffered > 0 ? (size_t)nBuffered : 0) + pCli->held.nUsed;
     }
 
     return pCli->pWsSession != NULL ? pCli->pWsSession->txBuffer.nUsed : 0;
@@ -2095,7 +2447,7 @@ static int DirectGate_Client_HandleStdin(xapi_session_t *pSession)
     XCHECK((pSession->pSessionData != NULL), XAPI_DISCONNECT);
 
     directgate_ctx_t *pCli = (directgate_ctx_t*)pSession->pSessionData;
-    XCHECK((pCli->pWsSession != NULL), XAPI_DISCONNECT);
+    XCHECK((pCli->pWsSession != NULL || pCli->eRelink != DIRECTGATE_RELINK_NONE), XAPI_DISCONNECT);
 
     /* One read per wakeup: the poll is level triggered, so whatever is left fires again, and a second read in a
        row would block the whole loop whenever stdin is not in non-blocking mode (it is not a tty, raw mode was
@@ -2188,6 +2540,14 @@ static int DirectGate_Client_HandleFrame(xapi_ctx_t *pCtx, xapi_session_t *pSess
     xws_frame_t *pFrame = (xws_frame_t*)pSession->pPacket;
     XCHECK((pFrame != NULL), XAPI_DISCONNECT);
 
+    /* Anything from the relay, its answer to a probe included, says the link lives */
+    directgate_ctx_t *pLinkCli = (directgate_ctx_t*)pSession->pSessionData;
+    if (pLinkCli != NULL && pSession == pLinkCli->pWsSession)
+    {
+        pLinkCli->nRelayHeardMs = XTime_GetMonoMs();
+        pLinkCli->nRelayProbeDueMs = 0;
+    }
+
     xlogt("Received WS frame: fd(%d), type(%s), fin(%s), hdr(%zu), pl(%zu), buff(%zu)",
         (int)pSession->sock.nFD, XWS_FrameTypeStr(pFrame->eType), pFrame->bFin?"true":"false",
         pFrame->nHeaderSize, pFrame->nPayloadLength, pFrame->buffer.nUsed);
@@ -2209,6 +2569,528 @@ static int DirectGate_Client_HandleFrame(xapi_ctx_t *pCtx, xapi_session_t *pSess
     return DirectGate_Client_HandleMessage(pCli, pPayload, nLength, "WebSocket");
 }
 
+/* The link never came back, or the session cannot be resumed on it: the session ends, and says why */
+static void DirectGate_Client_GiveUp(directgate_ctx_t *pCli, const char *pReason)
+{
+    DirectGate_Relink_Release(pCli->pRelinkJob);
+    pCli->pRelinkJob = NULL;
+    pCli->eRelink = DIRECTGATE_RELINK_NONE;
+    pCli->bRelinkGaveUp = XTRUE;
+    pCli->bSessionFailed = XTRUE;
+    g_bFinish = XTRUE;
+
+    /* A remote operation says it on its own stderr, as it says every failure. A terminal's last line is this one, on
+       a new line of the terminal given back: the session's output muted the log, and the session is over. */
+    if (pCli->pRemote == NULL)
+    {
+        if (pCli->bLogMuted)
+        {
+            if (pCli->io.bRaw) DirectGate_Client_WriteAll(STDERR_FILENO, "\r\n", 2);
+            DirectGate_Client_RestoreIO(&pCli->io);
+            xlog_screen(XTRUE);
+            pCli->bLogMuted = XFALSE;
+        }
+
+        xloge("The connection to the device was lost: %s", pReason);
+        return;
+    }
+
+    xlogn("The connection to the device was lost: %s", pReason);
+    if (!pCli->bServe || pCli->bServeBusy) DirectGate_Remote_Abort(pCli->pRemote, "the connection to the device was lost");
+    if (pCli->bServe && pCli->bServeBusy) DirectGate_Client_ServeComplete(pCli);
+    if (pCli->bServe) pCli->nServeExit = DIRECTGATE_REMOTE_EXIT_FAILED;
+}
+
+/* The session cannot be resumed: a forward signs in afresh on the next link, its listeners kept for the new session */
+static void DirectGate_Client_DropSession(directgate_ctx_t *pCli)
+{
+    DirectGate_Forward_Reset(pCli->pRemote);
+    DirectGate_WebRTC_Destroy(&pCli->webrtc);
+    DirectGate_Channel_Init(&pCli->channel, &pCli->webrtc, DirectGate_Client_ChannelSignal, pCli);
+
+    XByteBuffer_Clear(&pCli->held);
+    XByteBuffer_Init(&pCli->held, XSTDNON, XFALSE);
+
+    DirectGate_E2E_Clear(&pCli->e2e);
+    DirectGate_E2E_Init(&pCli->e2e);
+    DirectGate_KeyAuth_Cleanse(&pCli->keyauth);
+    DirectGate_SRP_ClientCleanse(&pCli->srp);
+    if (!DirectGate_SRP_ClientInit(&pCli->srp)) xloge("Failed to initialize SRP client context");
+
+    pCli->bAuthDone = XFALSE;
+    pCli->bAgentResumes = XFALSE;
+    pCli->bChannelWait = XFALSE;
+    pCli->bChannelUsed = XFALSE;
+    pCli->bRelayOnly = XFALSE;
+    pCli->bRelinkFresh = XTRUE;
+}
+
+/* The next attempt, on the workspace's schedule. XFALSE when there is to be none: the session ended. */
+static xbool_t DirectGate_Client_ScheduleRelink(directgate_ctx_t *pCli, uint64_t nNowMs)
+{
+    DirectGate_Relink_Release(pCli->pRelinkJob);
+    pCli->pRelinkJob = NULL;
+
+    uint64_t nAwayMs = nNowMs - pCli->nRelinkLostMs;
+
+    /* Past the time the agent keeps a session for its resume: a forward signs in afresh, anything else is over */
+    if (!pCli->bRelinkFresh && nAwayMs >= DIRECTGATE_CLIENT_RESUME_MS)
+    {
+        if (!DirectGate_Forward_IsListening(pCli->pRemote))
+        {
+            DirectGate_Client_GiveUp(pCli, "the relay could not be reached again in time");
+            return XFALSE;
+        }
+
+        xlogn("The session can no longer be resumed, the forward signs in again: awayMs(%llu)", (unsigned long long)nAwayMs);
+        DirectGate_Client_DropSession(pCli);
+    }
+
+    if (nAwayMs >= DIRECTGATE_CLIENT_RELINK_GIVE_UP_MS)
+    {
+        DirectGate_Client_GiveUp(pCli, "the relay could not be reached again");
+        return XFALSE;
+    }
+
+    size_t nIndex = XSTD_MIN((size_t)pCli->nRelinkAttempt, XARR_SIZE(g_nRelinkDelays) - 1);
+    pCli->nRelinkDueMs = nNowMs + g_nRelinkDelays[nIndex];
+    pCli->eRelink = DIRECTGATE_RELINK_WAIT;
+    pCli->nRelinkAttempt++;
+
+    xlogd("Relay link attempt scheduled: attempt(%u), inMs(%u), fresh(%d)",
+        pCli->nRelinkAttempt, g_nRelinkDelays[nIndex], pCli->bRelinkFresh);
+
+    return XTRUE;
+}
+
+/*
+ * The session's relay link is gone. It goes on when it can: its data channel carries it while it is resumed on a new
+ * link, or a forward signs in afresh for its listeners (bFresh, or no channel to carry it). XFALSE when it cannot.
+ */
+static xbool_t DirectGate_Client_LoseLink(directgate_ctx_t *pCli, xbool_t bFresh, const char *pReason)
+{
+    if (g_bFinish || pCli->bLink || pCli->pWorker != NULL || pCli->bAddKeyMode) return XFALSE;
+    if (pCli->bKeyAuthFailed || pCli->bAuthRefused || DirectGate_Remote_IsDone(pCli->pRemote)) return XFALSE;
+
+    xbool_t bForward = DirectGate_Forward_IsListening(pCli->pRemote);
+    xbool_t bResume = (!bFresh && pCli->bAuthDone && pCli->bAgentResumes && pCli->nSessionId && !pCli->bRelayOnly &&
+                       DirectGate_WebRTC_IsConnected(&pCli->webrtc)) ? XTRUE : XFALSE;
+
+    if (!bResume && !bForward) return XFALSE;
+    uint64_t nNowMs = XTime_GetMonoMs();
+
+    /* A session that lived long was a healthy one: the schedule starts over. One that keeps dying young is a flap. */
+    if (!pCli->nLinkUpMs || nNowMs - pCli->nLinkUpMs >= DIRECTGATE_CLIENT_RELINK_STABLE_MS)
+    {
+        pCli->nRelinkFlaps = 0;
+        pCli->nRelinkAttempt = 0;
+    }
+    else if (++pCli->nRelinkFlaps >= DIRECTGATE_CLIENT_RELINK_FLAPS)
+    {
+        DirectGate_Client_GiveUp(pCli, "it kept dropping");
+        return XFALSE;
+    }
+
+    pCli->nRelinkLostMs = nNowMs;
+    pCli->nLinkUpMs = 0;
+    pCli->nResumeSid = bResume ? pCli->nSessionId : 0;
+    pCli->bRelinkFresh = XFALSE;
+
+    if (bResume)
+    {
+        xlogn("The relay link was lost (%s), the session goes on over its data channel: sid(%u)", pReason, pCli->nSessionId);
+    }
+    else
+    {
+        xlogn("The session under the forward was lost (%s), it signs in again: sid(%u)", pReason, pCli->nSessionId);
+        DirectGate_Client_DropSession(pCli);
+    }
+
+    return DirectGate_Client_ScheduleRelink(pCli, nNowMs);
+}
+
+/* The session under a forward ended, or its channel did: the forward goes on with a new session, on a new link.
+   The link in use is closed at the next pass, outside of whatever event of its own this came from. */
+static int DirectGate_Client_RestartForward(directgate_ctx_t *pCli, const char *pReason)
+{
+    if (DirectGate_Client_LoseLink(pCli, XTRUE, pReason))
+    {
+        pCli->bDropLink = pCli->pWsSession != NULL ? XTRUE : XFALSE;
+        return XAPI_CONTINUE;
+    }
+
+    if (!DirectGate_Remote_IsDone(pCli->pRemote)) DirectGate_Remote_Abort(pCli->pRemote, pReason);
+    g_bFinish = XTRUE;
+    return XAPI_DISCONNECT;
+}
+
+/* The relay link closed. XTRUE when the session goes on without it: a new link is on its way. */
+static xbool_t DirectGate_Client_OnLinkClosed(directgate_ctx_t *pCli)
+{
+    pCli->pWsSession = NULL;
+    pCli->bRoleSent = XFALSE;
+    pCli->bDropLink = XFALSE;
+    pCli->nRelayProbeDueMs = 0;
+    if (g_bFinish || pCli->pApi == NULL) return XFALSE;
+
+    /* The session's own link; or one closed on purpose, by a forward that starts over */
+    if (pCli->eRelink == DIRECTGATE_RELINK_NONE) return DirectGate_Client_LoseLink(pCli, XFALSE, "the relay link closed");
+    if (pCli->eRelink == DIRECTGATE_RELINK_WAIT || pCli->eRelink == DIRECTGATE_RELINK_PREPARE) return XTRUE;
+
+    if (pCli->bAuthRefused)
+    {
+        DirectGate_Client_GiveUp(pCli, "the device refused the new sign-in");
+        return XFALSE;
+    }
+
+    /* A resume asked for and not answered may have moved the session or not:
+       it is not asked for again, and only a forward goes on, signing in afresh */
+    if (pCli->eRelink == DIRECTGATE_RELINK_RESUME && !pCli->bRelinkFresh)
+    {
+        if (!DirectGate_Forward_IsListening(pCli->pRemote))
+        {
+            DirectGate_Client_GiveUp(pCli, "the relay link closed while the session was resumed");
+            return XFALSE;
+        }
+
+        DirectGate_Client_DropSession(pCli);
+    }
+
+    xlogn("The new relay link closed before the session was on it: attempt(%u)", pCli->nRelinkAttempt);
+    return DirectGate_Client_ScheduleRelink(pCli, XTime_GetMonoMs());
+}
+
+/* The new link's id is known: the agent is asked to move the session onto it, with a proof only this side's keys
+   could seal - an auth "resume" under the id the session had, naming the new one, at the session's next counter */
+static int DirectGate_Client_SendResume(directgate_ctx_t *pCli, uint32_t nNewSid)
+{
+    uint32_t nPrevSid = pCli->nResumeSid;
+    char sProof[XSTR_MID];
+
+    xbyte_buffer_t msg;
+    XByteBuffer_Init(&msg, XSTDNON, XFALSE);
+
+    xjson_obj_t *pInner = DirectGate_Proto_NewHeader("auth", nPrevSid);
+    xbool_t bSealed = (pInner != NULL &&
+        XJSON_AddString(pInner, "action", "resume") == XJSON_ERR_NONE &&
+        XJSON_AddU32(pInner, "newSessionId", nNewSid) == XJSON_ERR_NONE &&
+        XJSON_AddString(pInner, "deviceId", pCli->pCfg->sDeviceId) == XJSON_ERR_NONE &&
+        DirectGate_Proto_AddCC(pInner, &pCli->e2e, pCli->webrtc.nSignalGeneration) &&
+        DirectGate_Proto_Build(&msg, pInner, NULL, 0, XFALSE) &&
+        DirectGate_Proto_EncryptPackage(&msg, &pCli->e2e, nPrevSid) &&
+        DirectGate_KeyAuth_Base64Encode(msg.pData, msg.nUsed, sProof, sizeof(sProof))) ? XTRUE : XFALSE;
+
+    XJSON_FreeObject(pInner);
+    XByteBuffer_Clear(&msg);
+    XCHECK((bSealed), xthrowr(XAPI_DISCONNECT, "Failed to seal the session resume"));
+
+    xjson_obj_t *pHeader = DirectGate_Proto_NewHeader("auth", nNewSid);
+    xbool_t bBuilt = (pHeader != NULL &&
+        XJSON_AddString(pHeader, "action", "resume") == XJSON_ERR_NONE &&
+        XJSON_AddU32(pHeader, "resumeSid", nPrevSid) == XJSON_ERR_NONE &&
+        XJSON_AddString(pHeader, "proof", sProof) == XJSON_ERR_NONE) ? XTRUE : XFALSE;
+
+    int nStatus = bBuilt ? DirectGate_Client_SendPlain(pCli, pHeader) : XAPI_DISCONNECT;
+    XJSON_FreeObject(pHeader);
+    if (nStatus < 0) return nStatus;
+
+    pCli->nResumeNewSid = nNewSid;
+    pCli->eRelink = DIRECTGATE_RELINK_RESUME;
+    xlogi("Asked the agent to resume the session on the new relay link: sid(%u), prevSid(%u)", nNewSid, nPrevSid);
+    return XAPI_CONTINUE;
+}
+
+/* The agent's answer is taken on its own word alone: its proof, sealed under the session's keys for the new id */
+static xbool_t DirectGate_Client_CheckResumed(directgate_ctx_t *pCli, const char *pProof, uint32_t nNewSid)
+{
+    XCHECK_NL((xstrused(pProof) && strlen(pProof) < XSTR_MID), XFALSE);
+
+    uint8_t sDecoded[XSTR_MID];
+    size_t nDecoded = 0;
+    XCHECK_NL((DirectGate_KeyAuth_Base64Decode(pProof, sDecoded, sizeof(sDecoded), &nDecoded)), XFALSE);
+
+    directgate_pkg_t sealed;
+    XCHECK_NL((DirectGate_Package_Parse(&sealed, sDecoded, nDecoded)), XFALSE);
+
+    xbyte_buffer_t inner;
+    XByteBuffer_Init(&inner, XSTDNON, XFALSE);
+    xbool_t bValid = XFALSE;
+
+    if (sealed.header.eType == DIRECTGATE_PKG_ENCRYPTED && sealed.header.nSessionId == nNewSid &&
+        DirectGate_Proto_DecryptPackage(&inner, &sealed, &pCli->e2e))
+    {
+        directgate_pkg_t proof;
+        if (DirectGate_Package_Parse(&proof, inner.pData, inner.nUsed))
+        {
+            const directgate_pkg_auth_t *pAuth = (const directgate_pkg_auth_t*)proof.pPackage;
+            uint32_t nPrevSid = XJSON_GetU32(XJSON_GetObject(proof.jsonHeader.pRootObj, "prevSessionId"));
+
+            bValid = (proof.header.eType == DIRECTGATE_PKG_AUTH && pAuth != NULL &&
+                      xstrused(pAuth->pAction) && xstrcmp(pAuth->pAction, "resumed") &&
+                      xstrused(pAuth->pDeviceId) && xstrcmp(pAuth->pDeviceId, pCli->pCfg->sDeviceId) &&
+                      proof.header.nSessionId == nNewSid && nPrevSid == pCli->nResumeSid) ? XTRUE : XFALSE;
+
+            DirectGate_Package_Clear(&proof);
+        }
+    }
+
+    XByteBuffer_Clear(&inner);
+    DirectGate_Package_Clear(&sealed);
+    return bValid;
+}
+
+/* The resume's answer: the session is on the new link under its new id, or - refused, or not proven - a forward
+   signs in afresh on this very link, and anything else ends */
+static int DirectGate_Client_HandleResumed(directgate_ctx_t *pCli, directgate_pkg_t *pMsg)
+{
+    const directgate_pkg_auth_t *pAuth = (const directgate_pkg_auth_t*)pMsg->pPackage;
+    xjson_obj_t *pRoot = pMsg->jsonHeader.pRootObj;
+    uint32_t nNewSid = pMsg->header.nSessionId;
+
+    xbool_t bResumed = (xstrused(pAuth->pAction) && xstrcmp(pAuth->pAction, "result") &&
+                        xstrused(pAuth->pStatus) && xstrcmp(pAuth->pStatus, "ok") &&
+                        XJSON_GetBool(XJSON_GetObject(pRoot, "resumed")) && nNewSid == pCli->nResumeNewSid &&
+                        DirectGate_Client_CheckResumed(pCli, XJSON_GetString(XJSON_GetObject(pRoot, "proof")), nNewSid)) ?
+                        XTRUE : XFALSE;
+
+    if (!bResumed)
+    {
+        char sReason[XSTR_MID];
+        DirectGate_CopyDisplaySafe(sReason, sizeof(sReason), xstrused(pAuth->pReason) ? pAuth->pReason : "no proven answer");
+
+        if (!DirectGate_Forward_IsListening(pCli->pRemote))
+        {
+            char sWhy[XSTR_MID + XSTR_TINY];
+            xstrncpyf(sWhy, sizeof(sWhy), "the device did not resume the session (%s)", sReason);
+            DirectGate_Client_GiveUp(pCli, sWhy);
+            return XAPI_DISCONNECT;
+        }
+
+        /* The relay keeps the link for the new id: the forward signs in on it, as on a link of its own */
+        xlogn("The device did not resume the session (%s), the forward signs in again", sReason);
+        DirectGate_Client_DropSession(pCli);
+        pCli->eRelink = DIRECTGATE_RELINK_LINK;
+        pCli->nSessionId = pCli->nResumeNewSid;
+        return DirectGate_Client_SendAuthHello(pCli);
+    }
+
+    uint64_t nNowMs = XTime_GetMonoMs();
+    xlogn("Resumed the session on a new relay link: sid(%u), prevSid(%u), awayMs(%llu)",
+        nNewSid, pCli->nResumeSid, (unsigned long long)(nNowMs - pCli->nRelinkLostMs));
+
+    pCli->nSessionId = nNewSid;
+    if (pCli->pRemote != NULL) pCli->pRemote->nSessionId = nNewSid;
+
+    pCli->eRelink = DIRECTGATE_RELINK_NONE;
+    pCli->nLinkUpMs = nNowMs;
+    pCli->nRelayHeardMs = nNowMs;
+    return XAPI_CONTINUE;
+}
+
+/* The new link: to the relay the envelope names, at the address the job found for it */
+static void DirectGate_Client_ConnectRelay(directgate_ctx_t *pCli, uint64_t nNowMs)
+{
+    const directgate_cfg_t *pCfg = pCli->pCfg;
+    xlink_t link;
+
+    if (XLink_Parse(&link, pCfg->sSignalingUrl) < 0 || !DirectGate_IsRelayEndpointAllowed(pCfg->sSignalingUrl))
+    {
+        xlogw("The relay link cannot be made: relay(%s)", pCfg->sSignalingUrl);
+        DirectGate_Client_ScheduleRelink(pCli, nNowMs);
+        return;
+    }
+
+    xapi_endpoint_t endpt;
+    XAPI_InitEndpoint(&endpt);
+
+    endpt.eType = XAPI_WS;
+    endpt.eRole = XAPI_CLIENT;
+    endpt.pAddr = link.sAddr;
+    endpt.nPort = link.nPort;
+    endpt.pUri = link.sUri;
+    endpt.bTLS = xstrcmp(link.sProtocol, "wss");
+    endpt.pIPAddr = xstrused(pCli->sRelinkAddr) ? pCli->sRelinkAddr : NULL;
+    endpt.bAsync = DIRECTGATE_CLIENT_ASYNC_CONNECT;
+    endpt.pSessionData = pCli;
+
+    xlogi("Making the relay link again: attempt(%u), target(%s:%u), fresh(%d)",
+        pCli->nRelinkAttempt, link.sAddr, (unsigned)link.nPort, pCli->bRelinkFresh);
+
+    pCli->eRelink = DIRECTGATE_RELINK_LINK;
+    pCli->nRelinkAttemptMs = nNowMs;
+
+    /* A connect that failed after its link was registered closed it already, and that scheduled the next attempt */
+    if (XAPI_Connect(pCli->pApi, &endpt) < 0 && pCli->eRelink == DIRECTGATE_RELINK_LINK && pCli->pWsSession == NULL)
+        DirectGate_Client_ScheduleRelink(pCli, nNowMs);
+}
+
+/* Every pass while the link is away: the next attempt when it is due, the job's answer, an attempt that hangs */
+static void DirectGate_Client_ServiceRelink(directgate_ctx_t *pCli, uint64_t nNowMs)
+{
+    /* A session resumed over its data channel needs the channel: without it nothing is left to resume */
+    if (!pCli->bRelinkFresh && !DirectGate_WebRTC_IsConnected(&pCli->webrtc))
+    {
+        if (!DirectGate_Forward_IsListening(pCli->pRemote))
+        {
+            DirectGate_Client_GiveUp(pCli, "the peer-to-peer connection went while the relay was away");
+            return;
+        }
+
+        xlogn("The data channel went while the relay was away, the forward signs in again");
+        DirectGate_Client_DropSession(pCli);
+        if (pCli->pWsSession != NULL) pCli->bDropLink = XTRUE;
+        return;
+    }
+
+    if (pCli->eRelink == DIRECTGATE_RELINK_WAIT)
+    {
+        if (nNowMs < pCli->nRelinkDueMs) return;
+
+        /* The relay's access token is used again while it is good for a while yet: a new one costs a new envelope */
+        xbool_t bFetch = DirectGate_Relink_TokenUsable(pCli->pCfg->sAccessToken, (uint64_t)time(NULL)) ? XFALSE : XTRUE;
+        pCli->pRelinkJob = DirectGate_Relink_Start(pCli->pCfg, bFetch);
+
+        if (pCli->pRelinkJob == NULL)
+        {
+            DirectGate_Client_ScheduleRelink(pCli, nNowMs);
+            return;
+        }
+
+        pCli->eRelink = DIRECTGATE_RELINK_PREPARE;
+        pCli->nRelinkAttemptMs = nNowMs;
+        return;
+    }
+
+    if (pCli->eRelink == DIRECTGATE_RELINK_PREPARE)
+    {
+        if (!DirectGate_Relink_Done(pCli->pRelinkJob))
+        {
+            if (nNowMs - pCli->nRelinkAttemptMs < DIRECTGATE_CLIENT_RELINK_ATTEMPT_MS) return;
+            xlogn("The relay envelope or the relay's address did not come in time: attempt(%u)", pCli->nRelinkAttempt);
+            DirectGate_Client_ScheduleRelink(pCli, nNowMs);
+            return;
+        }
+
+        xbool_t bTaken = DirectGate_Relink_Take(pCli->pRelinkJob, (directgate_cfg_t*)pCli->pCfg,
+            pCli->sRelinkAddr, sizeof(pCli->sRelinkAddr));
+
+        DirectGate_Relink_Release(pCli->pRelinkJob);
+        pCli->pRelinkJob = NULL;
+
+        if (bTaken) DirectGate_Client_ConnectRelay(pCli, nNowMs);
+        else DirectGate_Client_ScheduleRelink(pCli, nNowMs);
+        return;
+    }
+
+    /* Connecting, or waiting on the relay and the agent: an attempt that hangs is given up for the next one */
+    if (pCli->pWsSession != NULL && nNowMs - pCli->nRelinkAttemptMs >= DIRECTGATE_CLIENT_RELINK_ATTEMPT_MS)
+    {
+        xlogn("The new relay link did not come up in time: attempt(%u)", pCli->nRelinkAttempt);
+        pCli->bDropLink = XTRUE;
+    }
+}
+
+/* One probe per silent stretch of the relay link - at once when the data channel went - and a link that leaves it
+   unanswered, with nothing queued ahead of it, is given up. One queued behind data waits for the kernel's verdict. */
+static void DirectGate_Client_ProbeRelay(directgate_ctx_t *pCli, uint64_t nNowMs, xbool_t bNow)
+{
+    xapi_session_t *pRelay = pCli->pWsSession;
+    XCHECK_VOID_NL((pRelay != NULL && pRelay->bHandshakeDone && !pCli->bLink && pCli->eRelink == DIRECTGATE_RELINK_NONE));
+
+    if (pCli->nRelayProbeDueMs)
+    {
+        if (nNowMs < pCli->nRelayProbeDueMs) return;
+
+        xlogn("The relay link stopped answering: silentMs(%llu)", (unsigned long long)(nNowMs - pCli->nRelayHeardMs));
+        pCli->nRelayProbeDueMs = 0;
+        pCli->bDropLink = XTRUE;
+        return;
+    }
+
+    if (pCli->nRelayProbeMs >= pCli->nRelayHeardMs) return;
+    if (!bNow && nNowMs - pCli->nRelayHeardMs < DIRECTGATE_CLIENT_RELAY_PROBE_MS) return;
+
+    xbool_t bQueueEmpty = (pRelay->txBuffer.nUsed == 0 && XSock_PendingBytes(&pRelay->sock) <= 0) ? XTRUE : XFALSE;
+    pCli->nRelayProbeMs = nNowMs;
+    pCli->nRelayProbeDueMs = bQueueEmpty ? nNowMs + DIRECTGATE_CLIENT_RELAY_ANSWER_MS : 0;
+
+    xlogd("Probing the relay link: reason(%s), silentMs(%llu), answerDue(%s)", bNow ? "channel-lost" : "idle",
+        (unsigned long long)(nNowMs - pCli->nRelayHeardMs), bQueueEmpty ? "yes" : "no");
+
+    DirectGate_Client_SendFrame(pRelay, NULL, 0, XWS_PING);
+}
+
+/* Nothing byte-exact in flight: an agent that drops a retired channel's tail may be moved now without a loss */
+static xbool_t DirectGate_Client_IsIdle(const directgate_ctx_t *pCli)
+{
+    if (pCli->pWorker != NULL) return pCli->pWorker->pLink == NULL ? XTRUE : XFALSE;
+    if (pCli->pRemote == NULL) return XTRUE;
+    if (pCli->bServe) return pCli->bServeBusy ? XFALSE : XTRUE;
+    return DirectGate_Forward_IsIdle(pCli->pRemote);
+}
+
+/* Every pass of a signed-in session: the data channel kept, offered again, and moved to a direct route */
+static int DirectGate_Client_ServiceChannel(directgate_ctx_t *pCli, uint64_t nNowMs)
+{
+    XCHECK_NL((pCli->bAuthDone && pCli->channel.bOffered && !pCli->bRelayOnly), XAPI_CONTINUE);
+    directgate_remote_t *pRemote = pCli->pRemote;
+
+    /* A terminal keeps its channel; an operation started on the relay stays on it, and so does a link being made again */
+    directgate_channel_policy_t policy;
+    memset(&policy, 0, sizeof(policy));
+    policy.bKeep = (pRemote == NULL && !pCli->bAddKeyMode) ? XTRUE : XFALSE;
+    policy.bProbe = policy.bKeep;
+    policy.bIdle = DirectGate_Client_IsIdle(pCli);
+    policy.bUpgrade = (pCli->eRelink == DIRECTGATE_RELINK_NONE && DirectGate_Client_RelayUsable(pCli) &&
+                       !pCli->bChannelWait && (pRemote == NULL || pCli->bChannelUsed)) ? XTRUE : XFALSE;
+
+    switch (DirectGate_Channel_Service(&pCli->channel, &policy, nNowMs))
+    {
+        case DIRECTGATE_CHANNEL_SWAP_LOSSY:
+        {
+            /* What was in the old channel may be lost: an operation that moves bytes exactly cannot go on with a gap */
+            if (policy.bIdle) return DirectGate_Client_FlushHeld(pCli);
+            if (DirectGate_Forward_IsListening(pRemote))
+                return DirectGate_Client_RestartForward(pCli, "the move to a direct route lost data");
+
+            if (pCli->pWorker != NULL) DirectGate_Worker_End(pCli->pWorker, "the move to a direct route lost data");
+            else DirectGate_Client_GiveUp(pCli, "the move to a direct route lost data");
+            return pCli->pWorker != NULL ? DirectGate_Client_FlushHeld(pCli) : XAPI_DISCONNECT;
+        }
+        case DIRECTGATE_CHANNEL_SWAPPED:
+            return DirectGate_Client_FlushHeld(pCli);
+        case DIRECTGATE_CHANNEL_LOST:
+            /* The network under this side may have changed, and the relay link with it */
+            DirectGate_Client_ProbeRelay(pCli, nNowMs, XTRUE);
+            return DirectGate_Client_FlushHeld(pCli);
+        default:
+            break;
+    }
+
+    return XAPI_CONTINUE;
+}
+
+/* Every pass: the relay link watched and made again when it went, the data channel kept and moved */
+static int DirectGate_Client_ServiceLinks(directgate_ctx_t *pCli)
+{
+    XCHECK_NL((!pCli->bLink), XAPI_CONTINUE);
+    uint64_t nNowMs = XTime_GetMonoMs();
+
+    /* Closed here, not in the event that decided it: the link's own read or write may be the one under way */
+    if (pCli->bDropLink)
+    {
+        pCli->bDropLink = XFALSE;
+        if (pCli->pWsSession != NULL) XAPI_Disconnect(pCli->pWsSession);
+        if (g_bFinish) return XAPI_DISCONNECT;
+    }
+
+    if (pCli->eRelink != DIRECTGATE_RELINK_NONE) DirectGate_Client_ServiceRelink(pCli, nNowMs);
+    else DirectGate_Client_ProbeRelay(pCli, nNowMs, XFALSE);
+
+    if (g_bFinish) return XAPI_DISCONNECT;
+    return DirectGate_Client_ServiceChannel(pCli, nNowMs);
+}
+
 static int DirectGate_Client_InitSession(xapi_ctx_t *pCtx, xapi_session_t *pSession)
 {
     XCHECK((pSession != NULL), XAPI_DISCONNECT);
@@ -2222,6 +3104,18 @@ static int DirectGate_Client_InitSession(xapi_ctx_t *pCtx, xapi_session_t *pSess
     {
         pCli->pWsSession = pSession;
         pCli->bRoleSent = XFALSE;
+        pCli->bDropLink = XFALSE;
+        pCli->nRelayHeardMs = XTime_GetMonoMs();
+        pCli->nRelayProbeMs = 0;
+        pCli->nRelayProbeDueMs = 0;
+
+        /* A link that dies under data in flight is given up by the kernel, not after minutes of retransmissions */
+        if (XSock_UserTimeout(&pSession->sock, DIRECTGATE_CLIENT_RELAY_USER_TIMEOUT_MS) == XSTDERR)
+            xlogd("Relay link keeps the system retransmission timeout: fd(%d)", (int)pSession->sock.nFD);
+
+        /* A session resumed on this link keeps all it has: only the link is new */
+        if (pCli->eRelink != DIRECTGATE_RELINK_NONE && !pCli->bRelinkFresh) return XAPI_SetEvents(pSession, XPOLLIO);
+
         pCli->bAuthDone = XFALSE;
         pCli->bInputBlocked = XFALSE;
         pCli->nSessionId = 0;
@@ -2273,6 +3167,9 @@ static int DirectGate_Client_DestroySession(xapi_ctx_t *pCtx, xapi_session_t *pS
 
     directgate_ctx_t *pCli = (directgate_ctx_t*)pSession->pSessionData;
     xlogn("Connection closed: fd(%d)", (int)pSession->sock.nFD);
+
+    /* The session goes on without its relay link, and a new link is made in the background */
+    if (pCli != NULL && pSession == pCli->pWsSession && DirectGate_Client_OnLinkClosed(pCli)) return XAPI_DISCONNECT;
 
     if (pCli != NULL)
     {
@@ -2343,10 +3240,9 @@ static int DirectGate_Client_ServiceSession(directgate_ctx_t *pCli)
     return XAPI_DISCONNECT;
 }
 
-/* How long the loop may sleep. A data channel draining says nothing, so an upload on it is paced by the loop - as the
+/* How long the loop may sleep. A data channel draining says nothing, so an upload on it is paced by the loop as the
    agent paces its own downloads - and so are forwarded connections the transport holds back, on either route: they
-   resume below a low water, which no event marks. Every other wake-up is an event, or the 100 ms the loop has always
-   kept. */
+   resume below a low water, which no event marks. Other wake-ups are ans event, or the 100 ms the loop has always kept. */
 static int DirectGate_Client_GetWaitMs(const directgate_ctx_t *pCli)
 {
     if (pCli != NULL && pCli->pWorker != NULL) return DirectGate_Worker_GetWaitMs(pCli->pWorker);
@@ -2399,13 +3295,18 @@ static int DirectGate_Client_ServiceRemote(directgate_ctx_t *pCli)
     if (pCli->pWorker != NULL) return XAPI_CONTINUE;
 
     /* Started on the channel, and the channel is gone: what was in it cannot be known to have arrived. A session
-       answers the operation it was running, and ends: the next connection starts afresh. */
+       answers the operation it was running, and ends: the next connection starts afresh. A forward keeps its
+       listeners and goes on with a new session; the connections it carried are reset. */
     if (pCli->bChannelUsed && !DirectGate_WebRTC_IsConnected(&pCli->webrtc) &&
         (pCli->bServe ? pCli->bServeReady : !DirectGate_Remote_IsDone(pRemote)))
     {
+        if (DirectGate_Forward_IsListening(pRemote))
+            return DirectGate_Client_RestartForward(pCli, "the peer-to-peer connection was lost");
+
         if (!pCli->bServe || pCli->bServeBusy) DirectGate_Remote_Abort(pRemote, "the peer-to-peer connection was lost");
         if (pCli->bServe && pCli->bServeBusy) DirectGate_Client_ServeComplete(pCli);
         if (pCli->bServe) pCli->nServeExit = DIRECTGATE_REMOTE_EXIT_FAILED;
+
         g_bFinish = XTRUE;
         return XAPI_DISCONNECT;
     }
@@ -2422,11 +3323,13 @@ static int DirectGate_Client_ServiceRemote(directgate_ctx_t *pCli)
         }
     }
 
-    /* The window is the queue of the transport the upload takes */
-    if (pCli->bAuthDone && pCli->pWsSession != NULL && !pCli->bChannelWait)
+    /* The window is the queue of the transport the upload takes, and what waits for a channel being moved */
+    if (DirectGate_Client_IsLive(pCli) && !pCli->bChannelWait && (pCli->bChannelUsed || pCli->pWsSession != NULL))
     {
         int nBuffered = pCli->bChannelUsed ? DirectGate_WebRTC_GetBufferedAmount(&pCli->webrtc) : 0;
-        size_t nQueued = pCli->bChannelUsed ? (nBuffered > 0 ? (size_t)nBuffered : 0) : pCli->pWsSession->txBuffer.nUsed;
+        size_t nQueued = pCli->bChannelUsed ? (nBuffered > 0 ? (size_t)nBuffered : 0) + pCli->held.nUsed :
+                                              pCli->pWsSession->txBuffer.nUsed;
+
         DirectGate_Remote_Pump(pRemote, nQueued);
         if (!pCli->bServe) DirectGate_Client_PumpStdin(pCli, nQueued);
     }
@@ -2459,6 +3362,8 @@ static int DirectGate_Client_Tick(xapi_ctx_t *pCtx)
 {
     if (g_bFinish) return XAPI_DISCONNECT;
     directgate_ctx_t *pCli = (directgate_ctx_t*)pCtx->pApi->pUserCtx;
+
+    if (pCli != NULL && DirectGate_Client_ServiceLinks(pCli) < 0) return XAPI_DISCONNECT;
     if (pCli != NULL && pCli->pRemote != NULL) return DirectGate_Client_ServiceRemote(pCli);
 
     if (pCli != NULL && pCli->transfer.eState == XTRANSFER_STATE_SENDING)
@@ -2468,7 +3373,7 @@ static int DirectGate_Client_Tick(xapi_ctx_t *pCtx)
     }
 
     /* A terminal's stdin that the event loop cannot watch is read once it is signed in: before, input is dropped */
-    if (pCli != NULL && pCli->bStdinDirect && pCli->bAuthDone && pCli->pWsSession != NULL)
+    if (pCli != NULL && pCli->bStdinDirect && DirectGate_Client_IsLive(pCli))
         DirectGate_Client_PumpStdin(pCli, DirectGate_Client_GetQueued(pCli));
 
 #ifdef _WIN32
@@ -2484,7 +3389,7 @@ static int DirectGate_Client_Tick(xapi_ctx_t *pCtx)
         bAuthDone and not on bRaw. The post-auth path sends the initial
         resize itself, so nothing is lost by waiting.
     */
-    if (pCli != NULL && pCli->bAuthDone && pCli->pWsSession != NULL && !pCli->bAddKeyMode)
+    if (pCli != NULL && DirectGate_Client_IsLive(pCli) && !pCli->bAddKeyMode)
     {
         int nResize = DirectGate_Client_SendResize(pCli);
         if (nResize < 0) return nResize;
@@ -2902,6 +3807,7 @@ static XSTATUS DirectGate_Client_PrepareDevice(directgate_ctx_t *pCli, directgat
         if (!DirectGate_Login_Ensure(pAccount, &login, pCfg->sAuthPath, bInteractive)) return XSTDERR;
 
         xstrncpy(pCfg->sApiToken, sizeof(pCfg->sApiToken), pAccount->sAccessToken);
+        pCfg->bAccountToken = XTRUE;
     }
 
     if (pCfg->eCommand == DIRECTGATE_CMD_WHOAMI)
@@ -3112,15 +4018,18 @@ static XSTATUS DirectGate_Client_Run(directgate_ctx_t *pClient, directgate_cfg_t
     endpt.pUri = link.sUri;
     endpt.bTLS = xstrcmp(link.sProtocol, "wss");
     endpt.pSessionData = pClient;
+    pClient->pApi = &api;
 
     if (XAPI_AddEndpoint(&api, &endpt) < 0)
     {
+        pClient->pApi = NULL;
         XAPI_Destroy(&api);
         return XSTDERR;
     }
 
     if (pClient->pWorker != NULL && DirectGate_Worker_Register(pClient->pWorker, &api) != XSTDOK)
     {
+        pClient->pApi = NULL;
         XAPI_Destroy(&api);
         return XSTDERR;
     }
@@ -3128,6 +4037,7 @@ static XSTATUS DirectGate_Client_Run(directgate_ctx_t *pClient, directgate_cfg_t
     /* A terminal reads keystrokes from the start; a remote command's input is opened once it runs */
     if (pClient->pRemote == NULL && DirectGate_Client_OpenStdin(pClient, &api) != XSTDOK)
     {
+        pClient->pApi = NULL;
         XAPI_Destroy(&api);
         return XSTDERR;
     }
@@ -3153,6 +4063,11 @@ static XSTATUS DirectGate_Client_Run(directgate_ctx_t *pClient, directgate_cfg_t
     do status = XAPI_Service(&api, DirectGate_Client_GetWaitMs(pClient));
     while (status == XEVENTS_SUCCESS && !g_bFinish);
 
+    /* A link closed by the teardown below is not one to make again */
+    pClient->pApi = NULL;
+    DirectGate_Relink_Release(pClient->pRelinkJob);
+    pClient->pRelinkJob = NULL;
+    pClient->eRelink = DIRECTGATE_RELINK_NONE;
     DirectGate_Client_RestoreIO(&pClient->io);
 
     /*
@@ -3161,7 +4076,7 @@ static XSTATUS DirectGate_Client_Run(directgate_ctx_t *pClient, directgate_cfg_t
         before authentication left the terminal with no output at all -
         indistinguishable from a crash. This one prints unconditionally.
     */
-    if (!pClient->bAuthDone && !pClient->bKeyAuthFailed)
+    if (!pClient->bAuthDone && !pClient->bKeyAuthFailed && !pClient->bRelinkGaveUp)
     {
         /* With -v it is the last line of the log above it */
         if (DirectGate_Remote_LogsOnScreen())
@@ -3235,7 +4150,7 @@ static size_t DirectGate_Client_WorkerQueued(void *pCtx)
     if (!pCli->bChannelUsed) return pCli->pWsSession != NULL ? pCli->pWsSession->txBuffer.nUsed : 0;
 
     int nBuffered = DirectGate_WebRTC_GetBufferedAmount(&pCli->webrtc);
-    return nBuffered > 0 ? (size_t)nBuffered : 0;
+    return (nBuffered > 0 ? (size_t)nBuffered : 0) + pCli->held.nUsed;
 }
 
 static xbool_t DirectGate_Client_WorkerAlive(void *pCtx)
@@ -3346,6 +4261,7 @@ static XSTATUS DirectGate_Client_RunLink(directgate_ctx_t *pCli, XSOCKET nFd, ui
     xapi_t api;
     XAPI_Init(&api, DirectGate_Client_ServiceCallback, pCli);
 
+    pCli->pApi = &api;
     pCli->bLink = XTRUE;
     pCli->bAuthDone = XTRUE;
     pCli->bRelayOnly = XTRUE;
@@ -3362,6 +4278,7 @@ static XSTATUS DirectGate_Client_RunLink(directgate_ctx_t *pCli, XSOCKET nFd, ui
 
     if (XAPI_AddPeer(&api, &endpt) < 0)
     {
+        pCli->pApi = NULL;
         XAPI_Destroy(&api);
         return XSTDERR;
     }
@@ -3373,6 +4290,7 @@ static XSTATUS DirectGate_Client_RunLink(directgate_ctx_t *pCli, XSOCKET nFd, ui
     while (status == XEVENTS_SUCCESS && !g_bFinish)
         status = XAPI_Service(&api, DirectGate_Client_GetWaitMs(pCli));
 
+    pCli->pApi = NULL;
     XAPI_Destroy(&api);
     return XSTDOK;
 }

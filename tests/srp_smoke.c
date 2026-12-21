@@ -149,6 +149,84 @@ static int srp_refusals(const uint8_t *pSalt, const char *pSaltHex, const char *
     return 0;
 }
 
+/* One sign-in against a server holding pVerifierHex for pSalt: the client with a password, or with what it kept of one.
+   1 when the server took the proof and both ends agreed on the key, 0 when it did not, -1 when the client refused. */
+static int srp_sign_in(const uint8_t *pSalt, const char *pClientSaltHex, const char *pVerifierHex, const char *pPassword,
+                       directgate_srp_cred_t *pCred)
+{
+    directgate_srp_client_t client;
+    directgate_srp_t server;
+    if (!DirectGate_SRP_ClientInit(&client) || !DirectGate_SRP_Init(&server)) return -2;
+    xstrncpy(server.sDeviceId, sizeof(server.sDeviceId), "dev-srp");
+
+    char aHex[1024], bHex[1024], m1Hex[DIRECTGATE_SRP_KEY_SIZE * 2 + 1], m2Hex[DIRECTGATE_SRP_KEY_SIZE * 2 + 1];
+    char clientNonceHex[DIRECTGATE_SRP_NONCE_SIZE * 2 + 1], agentNonceHex[DIRECTGATE_SRP_NONCE_SIZE * 2 + 1];
+    size_t nBytes = 0;
+    int nResult = -2;
+
+    if (DirectGate_SRP_LoadVerifier(&server, pSalt, DIRECTGATE_SRP_SALT_SIZE, pVerifierHex) &&
+        DirectGate_SRP_ClientGenerateA(&client, aHex, sizeof(aHex), clientNonceHex, sizeof(clientNonceHex)) &&
+        DirectGate_SRP_SetClientPublic(&server, aHex) &&
+        DirectGate_SRP_GenerateChallenge(&server, bHex, sizeof(bHex), agentNonceHex, sizeof(agentNonceHex)) &&
+        DirectGate_SRP_HexToBytes(clientNonceHex, server.clientNonce, sizeof(server.clientNonce), &nBytes) &&
+        DirectGate_SRP_HexToBytes(agentNonceHex, client.agentNonce, sizeof(client.agentNonce), &nBytes))
+    {
+        if (!DirectGate_SRP_ClientComputeKeyCred(&client, "dev-srp", pPassword, pCred, pClientSaltHex, bHex,
+                DIRECTGATE_SRP_SUITE, m1Hex, sizeof(m1Hex))) nResult = -1;
+        else nResult = (DirectGate_SRP_VerifyClientProof(&server, m1Hex, m2Hex, sizeof(m2Hex)) &&
+                        memcmp(server.K, client.K, sizeof(server.K)) == 0 &&
+                        DirectGate_SRP_ClientVerifyM2(&client, bHex, m2Hex)) ? 1 : 0;
+    }
+
+    DirectGate_SRP_Destroy(&server);
+    DirectGate_SRP_ClientCleanse(&client);
+    return nResult;
+}
+
+/* A forward signs in again with what its first sign-in derived from the password, not the password: for that salt
+   only, and never with nothing kept */
+static int srp_kept_credential(const uint8_t *pSalt, const char *pSaltHex, const char *pVerifierHex)
+{
+    directgate_srp_cred_t cred;
+    memset(&cred, 0, sizeof(cred));
+
+    CHECK(srp_sign_in(pSalt, pSaltHex, pVerifierHex, NULL, &cred) == -1, "nothing kept and no password signs nobody in");
+    CHECK(srp_sign_in(pSalt, pSaltHex, pVerifierHex, "correct horse battery staple", &cred) == 1 && cred.bSet,
+        "a sign-in with the password keeps what it derived");
+    CHECK(memcmp(cred.salt, pSalt, sizeof(cred.salt)) == 0, "for the salt it was derived for");
+    CHECK(srp_sign_in(pSalt, pSaltHex, pVerifierHex, NULL, &cred) == 1, "and that alone signs in again");
+    CHECK(srp_sign_in(pSalt, pSaltHex, pVerifierHex, NULL, &cred) == 1, "as many times as it is needed");
+
+    /* The device's password changed: a new salt, which the kept value was not derived for */
+    char sOtherSaltHex[DIRECTGATE_SRP_SALT_SIZE * 2 + 1];
+    xstrncpy(sOtherSaltHex, sizeof(sOtherSaltHex), pSaltHex);
+    sOtherSaltHex[0] = sOtherSaltHex[0] == 'f' ? 'e' : 'f';
+    CHECK(srp_sign_in(pSalt, sOtherSaltHex, pVerifierHex, NULL, &cred) == -1, "another salt is refused before any proof");
+    char sShortSaltHex[DIRECTGATE_SRP_SALT_SIZE + 1];
+    xstrncpy(sShortSaltHex, sizeof(sShortSaltHex), pSaltHex);
+    CHECK(srp_sign_in(pSalt, sShortSaltHex, pVerifierHex, NULL, &cred) == -1, "and so is a salt of another size");
+
+    /* A salt of another size is no salt at all, password or not: nothing is derived from it, nor kept */
+    directgate_srp_cred_t other;
+    memset(&other, 0, sizeof(other));
+    CHECK(srp_sign_in(pSalt, sShortSaltHex, pVerifierHex, "correct horse battery staple", &other) == -1 && !other.bSet,
+        "a password with a salt of another size is refused, and nothing is kept");
+    CHECK(srp_sign_in(pSalt, pSaltHex, pVerifierHex, NULL, NULL) == -1, "and no password with nothing kept signs nobody in");
+
+    /* A wrong password still fails at the server, and what was kept is replaced by what it derived */
+    CHECK(srp_sign_in(pSalt, pSaltHex, pVerifierHex, "wrong password", &cred) == 0 && cred.bSet,
+        "a wrong password is the server's to refuse");
+    CHECK(srp_sign_in(pSalt, pSaltHex, pVerifierHex, NULL, &cred) == 0, "and what it left signs nobody in");
+
+    DirectGate_SRP_CredCleanse(&cred);
+    uint8_t zero[DIRECTGATE_SRP_KEY_SIZE];
+    memset(zero, 0, sizeof(zero));
+    CHECK(!cred.bSet && memcmp(cred.x, zero, sizeof(zero)) == 0, "cleansed, nothing of it is left");
+    CHECK(srp_sign_in(pSalt, pSaltHex, pVerifierHex, NULL, &cred) == -1, "and nothing signs in with it");
+    DirectGate_SRP_CredCleanse(NULL);
+    return 0;
+}
+
 int main(void)
 {
     uint8_t tiny;
@@ -309,6 +387,7 @@ int main(void)
     DirectGate_SRP_Destroy(&server);
     DirectGate_SRP_ClientCleanse(&client);
     CHECK(srp_refusals(salt, saltHex, verifierHex) == 0, "every refusal and guard holds");
+    CHECK(srp_kept_credential(salt, saltHex, verifierHex) == 0, "a kept credential signs in as the password did");
 
     puts("srp_smoke: OK");
     return 0;

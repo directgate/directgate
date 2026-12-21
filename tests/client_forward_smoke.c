@@ -1510,6 +1510,89 @@ static int check_clock(uint16_t nTargetPort)
 }
 #endif
 
+/* The session under the forward is lost and a new one comes: the connections it carried are reset, the listeners
+   stay and take nothing meanwhile, and the new session's checks let them take connections again - said once each */
+static int check_restart(int nTarget, uint16_t nTargetPort)
+{
+    char sSpec[64];
+    snprintf(sSpec, sizeof(sSpec), "0:localhost:%u", (unsigned)nTargetPort);
+    const char *specs[] = { sSpec };
+
+    CHECK(!DirectGate_Forward_IsListening(NULL) && !DirectGate_Forward_IsIdle(NULL), "no forward listens or idles");
+    DirectGate_Forward_Reset(NULL);
+
+    CHECK(fwd_begin(specs, 1, XFALSE) == XSTDOK, "the restarted forward's listener binds");
+    g_host.nAllowed = nTargetPort;
+    CHECK(!DirectGate_Forward_IsListening(&g_rem), "a forward that never listened is not one to start over");
+
+    fwd_start(XTRUE);
+    RUN_UNTIL(lines_of(&g_out) == 1 || g_rem.bDone);
+    uint16_t nPort = said_port(0);
+    CHECK(nPort && DirectGate_Forward_IsListening(&g_rem) && DirectGate_Forward_IsIdle(&g_rem),
+        "listening, with nothing open through it");
+
+    int nApp = app_tcp(nPort);
+    CHECK(nApp >= 0, "an application connects");
+    int nConn = target_accept(nTarget);
+    CHECK(nConn >= 0 && send(nApp, "one", 3, MSG_NOSIGNAL) == 3 && expect(nConn, "one", XFALSE),
+        "and its bytes reach the target");
+    CHECK(!DirectGate_Forward_IsIdle(&g_rem), "an open connection is something in flight");
+
+    /* The session goes, and with it the device's side - its tunnel and whatever was on the way from either end. On
+       dg's side the connection is reset, and that is said once */
+    int nChecks = g_host.nChecks;
+    DirectGate_Tunnel_Clear(&g_host.tunnel);
+    XByteBuffer_Clear(&g_toDg);
+    XByteBuffer_Clear(&g_host.inbox);
+    DirectGate_Forward_Reset(&g_rem);
+    CHECK(expect_end(nApp, XTRUE), "the application's connection is reset");
+    close(nApp);
+    close(nConn);
+    CHECK(has(&g_err, "dg: forward: the connection to the device was lost; open connections were reset, "
+        "new connections wait for the reconnect\n"), "dg says the connection was lost, and what became of the open ones");
+    CHECK(DirectGate_Forward_IsListening(&g_rem) && DirectGate_Forward_IsIdle(&g_rem) && !g_rem.bDone,
+        "the forward goes on, listening, with nothing open");
+
+    DirectGate_Forward_Reset(&g_rem);
+    CHECK(count_of(&g_err, "was lost") == 1, "a session lost again before the next was up is not said again");
+
+    /* Meanwhile a connection waits in the backlog: nothing takes it */
+    int nWaiting = app_tcp(nPort);
+    CHECK(nWaiting >= 0, "an application connects meanwhile");
+    for (int i = 0; i < 20; i++) turn();
+    CHECK(DirectGate_Forward_IsIdle(&g_rem) && g_host.tunnel.nCount == 0 && nothing_waiting(nWaiting),
+        "and is not taken while there is no session");
+
+    /* The new session: the device's tunnel is a new one, its checks pass, the listener takes what waited */
+    DirectGate_Tunnel_Clear(&g_host.tunnel);
+    DirectGate_Tunnel_Init(&g_host.tunnel);
+    g_host.tunnel.pApi = &g_api;
+    g_host.tunnel.pEndpointData = &g_host;
+    g_host.tunnel.pCtx = &g_host;
+    g_host.tunnel.nSessionId = SESSION_ID;
+    g_host.tunnel.sendFn = host_send;
+    g_host.tunnel.connectFn = host_connected;
+
+    fwd_start(XTRUE);
+    RUN_UNTIL(has(&g_err, "reconnected to the device") || g_rem.bDone);
+    CHECK(g_host.nChecks == nChecks + 1 && has(&g_err, "dg: forward: reconnected to the device\n"),
+        "the new session checks the target again, and dg says it is back");
+    CHECK(lines_of(&g_out) == 1, "where dg listens is not said again: it is where it was");
+
+    nConn = target_accept(nTarget);
+    CHECK(nConn >= 0, "the connection that waited reaches the target now");
+    CHECK(send(nWaiting, "two", 3, MSG_NOSIGNAL) == 3 && expect(nConn, "two", XFALSE) &&
+        send(nConn, "back", 4, MSG_NOSIGNAL) == 4 && expect(nWaiting, "back", XFALSE), "and carries bytes both ways");
+    close(nWaiting);
+    close(nConn);
+
+    CHECK(DirectGate_Remote_Interrupt(&g_rem, XFALSE) == XAPI_DISCONNECT && DirectGate_Remote_ExitCode(&g_rem) == 0,
+        "Ctrl-C ends it with 0, as any forward");
+    CHECK(!DirectGate_Forward_IsListening(&g_rem), "and one that ended is not started over");
+    fwd_end();
+    return 0;
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -1524,7 +1607,7 @@ int main(void)
     int nFailed = check_specs() || check_listen_failures() || check_forwarding(nTarget, nTargetPort) ||
         check_refusals(nTarget, nTargetPort) || check_limit(nTargetPort) || check_checks() ||
         check_breaks(nTarget, nTargetPort) || check_transport(nTarget, nTargetPort) || check_mode() || check_socket_file() ||
-        check_log_words() || check_log_connections(nTarget, nTargetPort);
+        check_log_words() || check_log_connections(nTarget, nTargetPort) || check_restart(nTarget, nTargetPort);
 #ifdef FWD_SMOKE_CLOCK
     if (!nFailed) nFailed = check_clock(nTargetPort);
 #endif

@@ -227,7 +227,7 @@ if(UNIX AND NOT APPLE)
         SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS "e2e")
 
     # The same host, forwarding a port with the agent's own tunnel code: over the data channel, over the relay, and a
-    # channel lost while bytes flow
+    # channel lost while bytes flow, after which the forward signs in again on the port it had
     add_test(NAME client_forward_e2e_smoke COMMAND client_e2e_smoke forward)
     set_tests_properties(client_forward_e2e_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS "e2e")
 
@@ -235,6 +235,12 @@ if(UNIX AND NOT APPLE)
     # nothing to read yet, by a terminal, a command and a session
     add_test(NAME client_stdin_e2e_smoke COMMAND client_e2e_smoke stdin)
     set_tests_properties(client_stdin_e2e_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS "e2e")
+
+    # The same host, dropping the relay link under a session that went direct: kept over its data channel and resumed
+    # on a new link, refused, or ended by a host that keeps nothing; a forward resumed with its connections open, or
+    # signed in again with its password or its key
+    add_test(NAME client_resilience_e2e_smoke COMMAND client_e2e_smoke resilience)
+    set_tests_properties(client_resilience_e2e_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180 LABELS "e2e")
 
     directgate_smoke(openh264_smoke ${AGENT_DIR}/desktop/openh264.c)
     target_include_directories(openh264_smoke PRIVATE ${AGENT_DIR}/openh264)
@@ -487,6 +493,7 @@ directgate_smoke(client_config_smoke  ${CLIENT_DIR}/config.c ${CLIENT_DIR}/devic
 directgate_smoke(client_login_smoke   ${CLIENT_DIR}/login.c ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_login_guards_smoke ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_relay_smoke   ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/webapi.c)
+directgate_smoke(client_relink_smoke  ${CLIENT_DIR}/relink.c ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/login.c ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_webapi_smoke  ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_mcp_smoke     ${CLIENT_DIR}/mcp.c)
 
@@ -495,11 +502,20 @@ directgate_smoke(client_mcp_smoke     ${CLIENT_DIR}/mcp.c)
 if(NOT WIN32)
     directgate_smoke(client_io_smoke ${CLIENT_DIR}/config.c ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/login.c
         ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/forward.c ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/mcp.c
-        ${CLIENT_DIR}/worker.c ${CLIENT_DIR}/webapi.c)
+        ${CLIENT_DIR}/worker.c ${CLIENT_DIR}/webapi.c ${CLIENT_DIR}/channel.c ${CLIENT_DIR}/relink.c)
     directgate_smoke(client_guards_smoke ${CLIENT_DIR}/config.c ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/login.c
         ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/forward.c ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/mcp.c
-        ${CLIENT_DIR}/worker.c ${CLIENT_DIR}/webapi.c)
+        ${CLIENT_DIR}/worker.c ${CLIENT_DIR}/webapi.c ${CLIENT_DIR}/channel.c ${CLIENT_DIR}/relink.c)
+    # The session outliving its relay link: the relink's schedule, the resume and its proof, the probe, the held sends
+    directgate_smoke(client_resilience_smoke ${CLIENT_DIR}/config.c ${CLIENT_DIR}/devices.c ${CLIENT_DIR}/login.c
+        ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/remote.c ${CLIENT_DIR}/forward.c ${CLIENT_DIR}/tree.c ${CLIENT_DIR}/mcp.c
+        ${CLIENT_DIR}/worker.c ${CLIENT_DIR}/webapi.c ${CLIENT_DIR}/channel.c ${CLIENT_DIR}/relink.c)
 endif()
+
+# dg's data channel on the offering side - tries, the move to a direct route, the probe - over a stand-in peer and a
+# clock each pass is given
+directgate_smoke(client_channel_smoke ${CLIENT_DIR}/channel.c)
+target_include_directories(client_channel_smoke PRIVATE ${CLIENT_DIR})
 
 # cp -r and mv between the two sides, against a stand-in device acting on a real directory
 if(NOT WIN32)
@@ -536,6 +552,7 @@ foreach(test
         client_login_smoke
         client_login_guards_smoke
         client_relay_smoke
+        client_relink_smoke
         client_webapi_smoke
         client_mcp_smoke)
     target_include_directories(${test} PRIVATE ${CLIENT_DIR})

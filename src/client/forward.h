@@ -75,6 +75,16 @@ XSTATUS DirectGate_Forward_Start(directgate_remote_t *pRemote);
 /* A "forward" message from the device. XAPI_CONTINUE, or XAPI_DISCONNECT once the operation is over. */
 int DirectGate_Forward_HandleMessage(directgate_remote_t *pRemote, const directgate_pkg_forward_t *pFwd);
 
+/* The session under the forward was lost and a new one is coming: the streams are reset, and the listeners take
+   nothing until the new session allows every target again (DirectGate_Forward_Start, then its checks) */
+void DirectGate_Forward_Reset(directgate_remote_t *pRemote);
+
+/* The listeners took connections once: losing the session from here on is a reconnect, not the end */
+xbool_t DirectGate_Forward_IsListening(const directgate_remote_t *pRemote);
+
+/* Listening, and no connection open through the tunnel: nothing byte-exact is in flight */
+xbool_t DirectGate_Forward_IsIdle(const directgate_remote_t *pRemote);
+
 /* Ctrl-C or SIGTERM: forwarding stops, and that is how it was meant to end */
 int DirectGate_Forward_Interrupt(directgate_remote_t *pRemote);
 

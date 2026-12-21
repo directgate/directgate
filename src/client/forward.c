@@ -69,6 +69,8 @@ struct directgate_forward_ {
     xbool_t bReady;                         /* The device said it forwards */
     xbool_t bStarted;                       /* The checks went out */
     xbool_t bListening;                     /* Every target was allowed: the listeners take connections */
+    xbool_t bListened;                      /* ... once already: a new session's answer only lets them take more */
+    xbool_t bRelaySaid;                     /* The relay route was said, and nothing since said otherwise */
     xbool_t bLimitSaid;
 };
 
@@ -573,6 +575,13 @@ static void DirectGate_Forward_Listening(directgate_forward_t *pFwd)
     {
         directgate_forward_listener_t *pListener = &pFwd->listeners[i];
 
+        /* A new session's answer: the listener is the event loop's already, and takes connections again */
+        if (pListener->bHandedOff)
+        {
+            if (pListener->pEvent != NULL) XAPI_EnableEvent(pListener->pEvent, XPOLLIN);
+            continue;
+        }
+
         xapi_endpoint_t endpt;
         XAPI_InitEndpoint(&endpt);
         endpt.eType = XAPI_EVENT;
@@ -594,8 +603,12 @@ static void DirectGate_Forward_Listening(directgate_forward_t *pFwd)
     }
 
     pFwd->bListening = XTRUE;
+    xbool_t bAgain = pFwd->bListened;
+    pFwd->bListened = XTRUE;
 
-    for (uint32_t i = 0; i < pFwd->nListeners; i++)
+    if (bAgain) DirectGate_Remote_Tell(pRemote, "dg: forward: reconnected to the device\n");
+
+    for (uint32_t i = 0; i < pFwd->nListeners && !bAgain; i++)
     {
         const directgate_forward_listener_t *pListener = &pFwd->listeners[i];
         char sLine[DIRECTGATE_FORWARD_ADDR_MAX * 2 + 8];
@@ -610,11 +623,65 @@ static void DirectGate_Forward_Listening(directgate_forward_t *pFwd)
         }
     }
 
-    if (pRemote->bRelayRoute)
+    /* Said when the route goes to the relay, not again for every session that stays there */
+    if (pRemote->bRelayRoute && !pFwd->bRelaySaid)
     {
         DirectGate_Remote_Tell(pRemote, "dg: forward: no direct connection to the device; "
             "the data goes through the relay, slower and rate-limited\n");
     }
+
+    pFwd->bRelaySaid = pRemote->bRelayRoute;
+}
+
+void DirectGate_Forward_Reset(directgate_remote_t *pRemote)
+{
+    XCHECK_VOID_NL((pRemote != NULL && pRemote->pForward != NULL && !pRemote->bDone));
+    directgate_forward_t *pFwd = pRemote->pForward;
+    uint32_t nStreams = DirectGate_Tunnel_Count(&pFwd->tunnel);
+    xbool_t bWasListening = pFwd->bListening;
+
+    /* What was open is reset, as an end that cannot be known to have come whole; the tunnel serves the next session */
+    DirectGate_Tunnel_Clear(&pFwd->tunnel);
+    pFwd->tunnel.bBroken = XFALSE;
+    pFwd->tunnel.sError[0] = XSTR_NUL;
+
+    /* The kernel holds the connections that come meanwhile, up to each listener's backlog */
+    for (uint32_t i = 0; i < pFwd->nListeners; i++)
+    {
+        directgate_forward_listener_t *pListener = &pFwd->listeners[i];
+        pListener->nRestUntilMs = 0;
+        if (pListener->pEvent != NULL) XAPI_DisableEvent(pListener->pEvent, XPOLLIN);
+    }
+
+    pFwd->nAnswered = 0;
+    pFwd->nRefused = 0;
+    pFwd->nStartMs = 0;
+    pFwd->nQueued = 0;
+    pFwd->nSentSince = 0;
+    pFwd->bReady = XFALSE;
+    pFwd->bStarted = XFALSE;
+    pFwd->bListening = XFALSE;
+    pFwd->bLimitSaid = XFALSE;
+    pRemote->bStarted = XFALSE;
+
+    xlogn("Forwarding waits for a new session with the device: streamsReset(%u)", nStreams);
+
+    /* Said once per loss: a session that fails again before the listeners took anything changes nothing for them */
+    if (!bWasListening) return;
+    DirectGate_Remote_Tell(pRemote, "dg: forward: the connection to the device was lost; %s"
+        "new connections wait for the reconnect\n", nStreams ? "open connections were reset, " : "");
+}
+
+xbool_t DirectGate_Forward_IsListening(const directgate_remote_t *pRemote)
+{
+    return (pRemote != NULL && pRemote->pForward != NULL &&
+            pRemote->pForward->bListened && !pRemote->bDone) ? XTRUE : XFALSE;
+}
+
+xbool_t DirectGate_Forward_IsIdle(const directgate_remote_t *pRemote)
+{
+    XCHECK_NL((DirectGate_Forward_IsListening(pRemote)), XFALSE);
+    return DirectGate_Tunnel_Count(&pRemote->pForward->tunnel) == 0 ? XTRUE : XFALSE;
 }
 
 static int DirectGate_Forward_HandleChecked(directgate_forward_t *pFwd, const directgate_pkg_forward_t *pPkg)

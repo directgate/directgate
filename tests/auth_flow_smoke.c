@@ -435,6 +435,17 @@ static int test_srp_challenge_and_proof(void)
         "the client can answer the agent's challenge");
     DirectGate_Package_Clear(&chal);
 
+    /* Whether the client resumes is said in its hello and noted, and decides nothing until the session is proven */
+    directgate_session_t *pPane = DirectGate_SessionMgr_Find(&fix.conn.mgr, 41);
+    CHECK(pPane != NULL && !pPane->bClientResumes, "a hello that says nothing of it is a client that does not resume");
+
+    xjson_obj_t *pResumable = DirectGate_Proto_BuildAuthHello(AGENT_DEVICE_ID, sAHex, sClientNonceHex, 43);
+    CHECK(pResumable != NULL && XJSON_AddBool(pResumable, "resumable", XTRUE) == XJSON_ERR_NONE, "build dg's hello");
+    drain(&fix);
+    CHECK(deliver(&fix, pResumable) == XAPI_CONTINUE, "dg's hello is handled");
+    directgate_session_t *pDg = DirectGate_SessionMgr_Find(&fix.conn.mgr, 43);
+    CHECK(pDg != NULL && pDg->bClientResumes && !pDg->bAuthenticated, "dg's is noted, and nothing more");
+
     /* A proof that is not the client's must never authenticate the session. */
     char sWrongM1[256];
     xstrncpy(sWrongM1, sizeof(sWrongM1), sM1);
@@ -1633,6 +1644,10 @@ static int test_dispatch_corners(void)
         XAPI_CONTINUE, "an offer that is not a session description is survived");
     CHECK(deliver_as(&fix, &peer, webrtc_header("migration-commit", NULL, NULL, 130), 130) == XAPI_CONTINUE &&
         no_answer(&fix), "a migration commit with nothing pending changes nothing");
+    xjson_obj_t *pDrain = webrtc_header("migration-commit", NULL, NULL, 130);
+    if (pDrain != NULL) XJSON_AddBool(pDrain, "drain", XTRUE);
+    CHECK(deliver_as(&fix, &peer, pDrain, 130) == XAPI_CONTINUE && no_answer(&fix) && !pSession->webrtc.bSwapCommitted,
+        "nor does one that asks for the old channel's end");
     CHECK(deliver_as(&fix, &peer, webrtc_header("ice", "candidate", "candidate:1 1 UDP 1 127.0.0.1 9 typ host", 130), 130) ==
         XAPI_CONTINUE && no_answer(&fix), "a candidate for a connection that does not exist is dropped");
     CHECK(deliver_as(&fix, &peer, webrtc_header("ice", NULL, NULL, 130), 130) == XAPI_CONTINUE && no_answer(&fix),

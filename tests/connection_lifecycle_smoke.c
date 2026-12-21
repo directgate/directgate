@@ -522,6 +522,72 @@ static int test_detach(void)
     CHECK(DirectGate_SessionMgr_Find(&conn.mgr, 64) == NULL, "a desktop without a data channel ends");
     CHECK(DirectGate_SessionMgr_Find(&conn.mgr, 65) == NULL, "a temporary share's guest ends");
 
+    /* dg said in its hello that it resumes: its shell, command, forward and file sessions outlive the relay route */
+    static const directgate_session_mode_t eDgModes[] = {
+        DIRECTGATE_SESSION_MODE_TERMINAL,
+        DIRECTGATE_SESSION_MODE_FILE_MANAGER,
+        DIRECTGATE_SESSION_MODE_EXEC,
+        DIRECTGATE_SESSION_MODE_REMOTE,
+        DIRECTGATE_SESSION_MODE_FORWARD
+    };
+
+    directgate_e2e_t dgPeer;
+    for (uint32_t i = 0; i < XARR_SIZE(eDgModes); i++)
+    {
+        directgate_session_t *pDg = detach_session(&conn, &relay, 131 + i, i == 0 ? &dgPeer : NULL);
+        CHECK(pDg != NULL, "a dg session is up");
+        pDg->eActiveMode = eDgModes[i];
+        pDg->bClientResumes = XTRUE;
+        relay_status(&conn, &relay, 131 + i, "lost");
+        CHECK(DirectGate_SessionMgr_Find(&conn.mgr, 131 + i) == pDg && pDg->bDetached, "a dg session that resumes detaches");
+    }
+
+    /* Not without its data channel, nor in a mode it never resumes */
+    directgate_session_t *pDgDown = detach_session(&conn, &relay, 136, NULL);
+    directgate_session_t *pDgIdle = detach_session(&conn, &relay, 137, NULL);
+    CHECK(pDgDown != NULL && pDgIdle != NULL, "the excluded dg sessions are up");
+    pDgDown->eActiveMode = DIRECTGATE_SESSION_MODE_TERMINAL;
+    pDgDown->bClientResumes = XTRUE;
+    pDgDown->webrtc.bConnected = XFALSE;
+    pDgIdle->eActiveMode = DIRECTGATE_SESSION_MODE_NONE;
+    pDgIdle->bClientResumes = XTRUE;
+    relay_status(&conn, &relay, 136, "lost");
+    relay_status(&conn, &relay, 137, "lost");
+    CHECK(DirectGate_SessionMgr_Find(&conn.mgr, 136) == NULL, "a dg session without a data channel ends");
+    CHECK(DirectGate_SessionMgr_Find(&conn.mgr, 137) == NULL, "and so does one that never started a mode");
+
+    /* Detached, a dg session takes what its own work is made of, and nothing that starts or renegotiates anything */
+    directgate_session_t *pShell = DirectGate_SessionMgr_Find(&conn.mgr, 131);
+    XByteBuffer_Clear(&relay.txBuffer);
+    XByteBuffer_Clear(&conn.detachLink.txBuffer);
+    g_sLogged[0] = '\0';
+    xjson_obj_t *pTyped = DirectGate_Proto_BuildData(131);
+    XJSON_AddString(pTyped, "payloadType", "terminal/raw");
+    data_channel(pShell, &dgPeer, pTyped, "ls\n");
+    data_channel(pShell, &dgPeer, DirectGate_Proto_BuildResize(24, 80, 0, 0, 131), NULL);
+    data_channel(pShell, &dgPeer, DirectGate_Proto_BuildKeepalive("pong", 131), NULL);
+    CHECK(strstr(g_sLogged, "not taken by a detached session") == NULL, "typed input, a resize and a keepalive are taken");
+    data_channel(pShell, &dgPeer, DirectGate_Proto_BuildCmd("start", NULL, NULL, "terminal", 131), NULL);
+    CHECK(strstr(g_sLogged, "not taken by a detached session") != NULL, "a start is not");
+    g_sLogged[0] = '\0';
+    data_channel(pShell, &dgPeer, DirectGate_Proto_BuildWebRTC("offer", 131), NULL);
+    CHECK(strstr(g_sLogged, "not taken by a detached session") != NULL, "nor is a renegotiation");
+
+    /* A command's, a forward's and a file operation's messages are taken too, by sessions of those modes */
+    g_sLogged[0] = '\0';
+    data_channel(DirectGate_SessionMgr_Find(&conn.mgr, 133), &dgPeer, DirectGate_Proto_BuildExec("signal", NULL, NULL, 133),
+        NULL);
+    data_channel(DirectGate_SessionMgr_Find(&conn.mgr, 135), &dgPeer, DirectGate_Proto_BuildForward("close", 9, 135), NULL);
+    data_channel(DirectGate_SessionMgr_Find(&conn.mgr, 132), &dgPeer, DirectGate_Proto_BuildFileCancel("t-1", "user"), NULL);
+    data_channel(DirectGate_SessionMgr_Find(&conn.mgr, 132), &dgPeer,
+        DirectGate_Proto_BuildManager("list", NULL, "/nonexistent-directgate", NULL, 132), NULL);
+    CHECK(strstr(g_sLogged, "not taken by a detached session") == NULL, "a command's, a forward's and a file operation's");
+
+    for (uint32_t i = 0; i < XARR_SIZE(eDgModes); i++) relay_status(&conn, &relay, 131 + i, NULL);
+    CHECK(DirectGate_SessionMgr_Find(&conn.mgr, 131) == NULL, "the relay ending the client ends a detached dg session");
+    CHECK(relay.txBuffer.nUsed == 0 && conn.detachLink.txBuffer.nUsed == 0, "none of it reached a relay");
+    DirectGate_E2E_Clear(&dgPeer);
+
     /* What the viewer sends while it watches reaches the detached desktop; nothing that would need the relay does */
     g_sLogged[0] = '\0';
     data_channel(pDesk, &peer, DirectGate_Proto_BuildKeepalive("pong", 61), NULL);
@@ -1177,6 +1243,33 @@ static int test_resume(void)
     CHECK(DirectGate_SessionMgr_Find(&conn.mgr, 112) == NULL, "and no longer goes by its old one");
     DirectGate_E2E_Clear(&stalePeer);
     DirectGate_E2E_Clear(&targetPeer);
+
+    /* dg's shell, its client having said in its hello that it resumes, comes back on a new relay socket like a desktop */
+    directgate_e2e_t dgPeer;
+    directgate_session_t *pShell = detach_session(&conn, &relay, 121, &dgPeer);
+    CHECK(pShell != NULL, "a dg shell is up");
+    pShell->eActiveMode = DIRECTGATE_SESSION_MODE_TERMINAL;
+    pShell->bClientResumes = XTRUE;
+    relay_status(&conn, &relay, 121, "lost");
+    CHECK(pShell->bDetached, "and detached");
+    CHECK(seal_resume_proof(&dgPeer, 121, 122, DETACH_DEVICE_ID, sProof, sizeof(sProof)), "its proof is sealed");
+    XByteBuffer_Clear(&relay.txBuffer);
+    send_resume(&conn, &relay, 122, 121, sProof);
+    CHECK(DirectGate_SessionMgr_Find(&conn.mgr, 122) == pShell && !pShell->bDetached && pShell->pWsSession == &relay,
+        "a dg shell is resumed");
+    CHECK(read_auth_result(&relay.txBuffer, 122, &result) && result.bResumed &&
+        open_resume_answer(&dgPeer, result.sProof, 122, 121, DETACH_DEVICE_ID), "and answered with the agent's proof");
+    XByteBuffer_Clear(&relay.txBuffer);
+
+    /* The same shell from a client that never said so - a browser pane - is refused, as it always was */
+    relay_status(&conn, &relay, 122, "lost");
+    CHECK(pShell->bDetached, "a resumed shell detaches again");
+    pShell->bClientResumes = XFALSE;
+    CHECK(seal_resume_proof(&dgPeer, 122, 123, DETACH_DEVICE_ID, sProof, sizeof(sProof)), "another proof is sealed");
+    send_resume(&conn, &relay, 123, 122, sProof);
+    if (expect_refused(&conn, &relay, 123, pShell, 122, "a shell of a client that does not resume",
+        "session cannot be resumed") != 0) return 1;
+    DirectGate_E2E_Clear(&dgPeer);
 
     XByteBuffer_Clear(&relay.txBuffer);
     DirectGate_E2E_Clear(&peer);

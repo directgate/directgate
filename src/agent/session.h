@@ -148,6 +148,9 @@ typedef struct directgate_session_ {
        reconnects. It never sends to the relay, and no relay message reaches it: see DirectGate_DetachSession. */
     xbool_t bDetached;
     uint64_t nDetachedMs;
+    /* Its client said in its hello that it resumes a session that lost its relay route (dg): a shell, a command, a
+       forward or file operations may then detach and be resumed as a desktop is. A browser pane never says so. */
+    xbool_t bClientResumes;
     /* The id the session had before its client resumed it under a new relay socket, and until when data-channel
        messages still sealed under that id are taken as this session's: see DirectGate_Session_HandleResume. */
     uint32_t nPrevSessionId;
@@ -329,6 +332,11 @@ void DirectGate_Session_Remove(directgate_session_t *pSession);
  * @brief Whether the session may outlive its relay route on its data channel, and so be resumed under a new one.
  */
 xbool_t DirectGate_Session_CanDetach(const directgate_session_t *pSession);
+
+/*!
+ * @brief Mark the end of the data channel a drained swap retired: the client takes the new one's messages from here.
+ */
+int DirectGate_Session_SendDrained(directgate_session_t *pSession, uint32_t nGeneration);
 
 /*!
  * @brief Answer an auth "resume" that arrived on the relay link @p pRelay.

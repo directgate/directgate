@@ -370,6 +370,24 @@ int main(void)
     CHECK(!DirectGate_Proto_BindInnerSessionId(0, &pkg),
         "encrypted outer session id must be present");
 
+    /* A message held while the session moved, sent under the id it has by then: a parsed header's member replaced */
+    xjson_t held;
+    const char *pHeld = "{\"type\":\"data\",\"sessionId\":7,\"cc\":3}";
+    CHECK(XJSON_Parse(&held, NULL, pHeld, strlen(pHeld)), "a held header parses");
+    CHECK(!held.pRootObj->nAllowUpdate, "a parsed header refuses to replace a member");
+    CHECK(DirectGate_Proto_SetSessionId(held.pRootObj, 7), "the id it has already is kept");
+    CHECK(DirectGate_Proto_SetSessionId(held.pRootObj, 9), "the new id replaces it");
+    CHECK(XJSON_GetU32(XJSON_GetObject(held.pRootObj, "sessionId")) == 9, "and is the one it carries");
+    CHECK(!held.pRootObj->nAllowUpdate, "nothing else may be replaced afterwards");
+    CHECK(XJSON_AddU32(held.pRootObj, "cc", 4) != XJSON_ERR_NONE, "the counter included");
+    XJSON_Destroy(&held);
+
+    xjson_obj_t *pFresh = DirectGate_Proto_NewHeader("data", 0);
+    CHECK(pFresh != NULL && DirectGate_Proto_SetSessionId(pFresh, 11) &&
+        XJSON_GetU32(XJSON_GetObject(pFresh, "sessionId")) == 11, "a header built without an id is given one");
+    XJSON_FreeObject(pFresh);
+    CHECK(!DirectGate_Proto_SetSessionId(NULL, 1), "and nothing is given none");
+
     XByteBuffer_Reset(&packet);
     pHeader = DirectGate_Proto_NewHeader("unknown", 1);
     CHECK(pHeader != NULL, "build unknown header");

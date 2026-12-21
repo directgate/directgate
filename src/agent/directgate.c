@@ -2330,10 +2330,20 @@ static int DirectGate_HandleWebRTC(xapi_session_t *pApiSession, directgate_pkg_t
     }
     else if (xstrcmp(pWebRTC->pAction, "migration-commit"))
     {
-        if (DirectGate_WebRTC_CommitPending(pRTC, nGeneration) < 0)
+        /* A client that holds the new channel's messages until the old one's end asks for that end to be marked:
+           the old channel stays open until what was queued in it, and then the mark, have gone out */
+        xbool_t bDrain = pHdrObj != NULL ? XJSON_GetBool(XJSON_GetObject(pHdrObj, "drain")) : XFALSE;
+        XSTATUS nCommit = bDrain ? DirectGate_WebRTC_CommitDrained(pRTC, nGeneration) :
+                                   DirectGate_WebRTC_CommitPending(pRTC, nGeneration);
+
+        if (nCommit < 0)
         {
             xlogw("P2P migration commit was not ready: sid(%u), generation(%u)",
                 pSession->nSessionId, nGeneration);
+        }
+        else if (bDrain && DirectGate_WebRTC_IsRetiring(pRTC))
+        {
+            return DirectGate_Session_SendDrained(pSession, nGeneration);
         }
     }
     else if (xstrcmp(pWebRTC->pAction, "ice"))
@@ -2420,6 +2430,11 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
     }
 
     xbool_t bKeyMethod = (xstrused(pAuth->pMethod) && xstrcmp(pAuth->pMethod, "key"));
+
+    /* Said in the hello and only there, before anything is proven: it widens nothing until the session is
+       authenticated, and only decides whether that session may outlive its relay route (CanDetach) */
+    if (xstrcmp(pAuth->pAction, "hello"))
+        pSession->bClientResumes = XJSON_GetBool(XJSON_GetObject(pPkg->jsonHeader.pRootObj, "resumable"));
 
     if (bKeyMethod && xstrused(pAuth->pDesktopShareId))
     {
@@ -3002,10 +3017,23 @@ static xbool_t DirectGate_TemporaryDesktopShare_AllowsPackage(const directgate_s
 }
 
 /* A detached session takes what a desktop viewer sends while it watches input, controls, keepalive answers and
-   nothing that would start, renegotiate or administer anything: none of that has a relay to answer it over. */
-static xbool_t DirectGate_DetachedSession_AllowsPackage(const directgate_pkg_t *pPkg)
+   nothing that would start, renegotiate or administer anything: none of that has a relay to answer it over. A dg
+   session takes what its own work is made of - typed input and resizes, a command's, a forward's or a file
+   operation's messages - and nothing that starts, renegotiates or administers anything either. */
+static xbool_t DirectGate_DetachedSession_AllowsPackage(const directgate_session_t *pSession, const directgate_pkg_t *pPkg)
 {
     if (xstrcmp(pPkg->header.pType, "keepalive")) return XTRUE;
+
+    if (pSession->eActiveMode != DIRECTGATE_SESSION_MODE_DESKTOP)
+    {
+        return (xstrcmp(pPkg->header.pType, "data") ||
+                xstrcmp(pPkg->header.pType, "resize") ||
+                xstrcmp(pPkg->header.pType, "exec") ||
+                xstrcmp(pPkg->header.pType, "forward") ||
+                xstrcmp(pPkg->header.pType, "file") ||
+                xstrcmp(pPkg->header.pType, "manager")) ? XTRUE : XFALSE;
+    }
+
     if (!xstrcmp(pPkg->header.pType, "data")) return XFALSE;
 
     const directgate_pkg_data_t *pData = (const directgate_pkg_data_t*)pPkg->pPackage;
@@ -3033,7 +3061,7 @@ static int DirectGate_DispatchMessage(xapi_session_t *pApiSession, directgate_pk
         return DirectGate_Session_Close(pSession, "temporary share capability violation");
     }
 
-    if (pSession != NULL && pSession->bDetached && !DirectGate_DetachedSession_AllowsPackage(pPkg))
+    if (pSession != NULL && pSession->bDetached && !DirectGate_DetachedSession_AllowsPackage(pSession, pPkg))
     {
         xlogd("Message not taken by a detached session: sid(%u), type(%s)", pPkg->header.nSessionId, pPkg->header.pType);
         return XAPI_CONTINUE;

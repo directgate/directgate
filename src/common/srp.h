@@ -125,6 +125,27 @@ xbool_t DirectGate_SRP_ClientComputeKey(directgate_srp_client_t *pClient,
                                         char *pM1Hex,
                                         size_t nM1Size);
 
+/* What a password becomes for one salt: the SRP private value x. Kept in its stead by a client that has to sign in
+   again with nobody to ask (a forward that reconnects): it opens that device, for that salt, and nothing else. */
+typedef struct directgate_srp_cred_ {
+    uint8_t salt[DIRECTGATE_SRP_SALT_SIZE];
+    uint8_t x[DIRECTGATE_SRP_KEY_SIZE];
+    xbool_t bSet;
+} directgate_srp_cred_t;
+
+/* ClientComputeKey that also fills pCred from the password, or signs in with pCred alone when pPassword is NULL */
+xbool_t DirectGate_SRP_ClientComputeKeyCred(directgate_srp_client_t *pClient,
+                                            const char *pDeviceId,
+                                            const char *pPassword,
+                                            directgate_srp_cred_t *pCred,
+                                            const char *pSaltHex,
+                                            const char *pBHex,
+                                            uint32_t nSuite,
+                                            char *pM1Hex,
+                                            size_t nM1Size);
+
+void DirectGate_SRP_CredCleanse(directgate_srp_cred_t *pCred);
+
 #ifdef __cplusplus
 }
 #endif

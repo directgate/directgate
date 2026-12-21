@@ -273,6 +273,25 @@ A production build of `dg` connects only to a `wss://` relay, whether the URL ca
 
 `dg` exits `0` when the session ran and ended: the host closed it, or `-A` authorized the key (or found it already authorized). Anything a script has to be able to tell apart from that exits non-zero: a configuration that does not load, a device that cannot be connected, a login that did not complete (a wrong password, a host that could not prove itself), a host with nobody logged on (it serves desktop sessions only, and `dg` has no desktop client), a session broken by a protocol violation after the login, and a key the device refused.
 
+### Staying connected
+
+`dg` keeps a session the way the workspace does (the rules are in [WebRTC](webrtc.md#fallback) and
+[the protocol](../../docs/protocol.md#dg-keeps-its-session)):
+
+- It prefers a direct peer-to-peer channel. A terminal that could not get one stays on the relay and tries again in
+  the background, and one that went through TURN keeps looking for a direct route and moves to it without losing a
+  byte. A channel that goes quiet is probed and replaced.
+- A relay link that drops does not end a session whose data channel is up, when the device's agent can resume it:
+  the session goes on over the channel while `dg` reconnects to the relay in the background, and resumes on the new
+  link. Past 60 s without a relay, or with the channel gone too, the session ends with exit 255 and says why -
+  `The connection to the device was lost: ...` - a shell on the terminal `dg` has given back by then.
+- `dg forward` goes further: a session it cannot resume is replaced by a new one, for up to 10 minutes (see
+  [Port forwarding with dg](#port-forwarding-with-dg)).
+
+None of it needs configuring. `-v 2` or more logs each step (`The relay link was lost`, `Resumed the session on a new
+relay link`, `The session moved to a direct route`); a shell's terminal is the session's, so there they go only to the
+log file. An agent from before resume ends the session with its relay link, as it always did.
+
 ### Key authentication
 
 `dg` can authenticate with an Ed25519 key instead of typing the device password every time. The key is always tried first; the password is only reached when there is no usable key or the host refuses the one offered.
@@ -415,7 +434,7 @@ A spec is what `ssh -L` takes: `[<bind>:]<local port>:<host>:<port>`, with a bar
 With `-v 2` or more on the same terminal, that line is a line of the log instead (see [CLI client](#cli-client)); at
 `-v 3` the log has each connection too, who made it and, when it ends, the bytes each way and how long it lasted.
 
-Each connection that comes is carried to the device as a stream of its own; one the device cannot make is closed here and said on stderr. The streams take the data channel, or the relay when WebRTC cannot be established (`dg` says so on stderr, since the relay's limit then caps the throughput). A data channel that goes ends the forward: it is never moved to the relay midway. Ctrl-C or SIGTERM ends it with exit 0; a device that cannot forward, a refused target, a lost session or anything else that ends it exits 255. Each connection still open then is reset at both ends.
+Each connection that comes is carried to the device as a stream of its own; one the device cannot make is closed here and said on stderr. The streams take the data channel, or the relay when WebRTC cannot be established (`dg` says so on stderr, since the relay's limit then caps the throughput). A forward is never moved to the relay midway, and a session it loses - its data channel, its relay link, the device's agent restarting - does not end it: the connections it carried are reset at both ends, `dg` says so on stderr, keeps listening, and signs in again on a new session with the key or the password it started with (it never asks again, and keeps of the password only what it derived from it, in memory). Connections made meanwhile wait in the listen backlog and are carried once the new session is up. A session it can resume instead is simply resumed, and nothing is reset. It gives up 10 minutes after the loss, after five sessions in a row that lived less than 15 s, or when the device refuses the new sign-in. Ctrl-C or SIGTERM ends it with exit 0; a device that cannot forward, a refused target, a forward that gave up or anything else that ends it exits 255. Each connection still open then is reset at both ends.
 
 A key that is only to forward ports gets `-S forward`. `dg forward` never keeps a connection in a [worker](#workers).
 

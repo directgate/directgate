@@ -660,10 +660,12 @@ set(DIRECTGATE_WEB_URL "https://directgate.io" CACHE STRING "Default web app ori
 
 add_executable(dg
     ${CLIENT_DIR}/client.c
+    ${CLIENT_DIR}/channel.c
     ${CLIENT_DIR}/config.c
     ${CLIENT_DIR}/devices.c
     ${CLIENT_DIR}/login.c
     ${CLIENT_DIR}/relay.c
+    ${CLIENT_DIR}/relink.c
     ${CLIENT_DIR}/mcp.c
     ${CLIENT_DIR}/worker.c
     ${CLIENT_DIR}/remote.c
