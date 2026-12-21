@@ -2976,7 +2976,10 @@ static int DirectGate_HandleKeepalive(xapi_session_t *pApiSession, directgate_pk
         xlogd("Received keepalive ping, sending pong: sid(%u), wsfd(%d)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
-        return DirectGate_Session_SendKeepalive(pSession, "pong");
+        /* A ping's seq comes back with its pong: the sender learns that this ping - and all it sent before it on the
+           same route - was taken, whichever route the pong takes (dg's kept connection moving to a data channel) */
+        uint32_t nSeq = XJSON_GetU32(XJSON_GetObject(pPkg->jsonHeader.pRootObj, "seq"));
+        return DirectGate_Session_SendKeepalive(pSession, "pong", nSeq);
     }
 
     return XAPI_CONTINUE;
@@ -3867,7 +3870,7 @@ static void DirectGate_CheckWebRTCKeepalive(directgate_conn_t *pConn)
         xlogd("Sending keepalive ping: sid(%u), wsfd(%d)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
-        DirectGate_Session_SendKeepalive(pSession, "ping");
+        DirectGate_Session_SendKeepalive(pSession, "ping", XSTDNON);
         pSession->nLastKAPingMs = nNowMs;
     }
 }

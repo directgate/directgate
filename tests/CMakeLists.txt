@@ -226,6 +226,11 @@ if(UNIX AND NOT APPLE)
     set_tests_properties(client_workers_e2e_smoke client_workers_ends_e2e_smoke client_workers_names_e2e_smoke PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS "e2e")
 
+    # One kept on the relay, the device's channel coming up only later: the offers it makes again while idle, and its
+    # move to the channel. It waits out the channel's first try and the next offer's turn: a longer limit.
+    add_test(NAME client_workers_move_e2e_smoke COMMAND client_e2e_smoke workers-move)
+    set_tests_properties(client_workers_move_e2e_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240 LABELS "e2e")
+
     # The same host, forwarding a port with the agent's own tunnel code: over the data channel, over the relay, and a
     # channel lost while bytes flow, after which the forward signs in again on the port it had
     add_test(NAME client_forward_e2e_smoke COMMAND client_e2e_smoke forward)

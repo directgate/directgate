@@ -1184,6 +1184,7 @@ static int DirectGate_Worker_LetIn(directgate_worker_t *pWorker, xapi_session_t 
     XAPI_DeleteTimer(pSession);
     pWorker->pWaiting = NULL;
     pWorker->pLink = pSession;
+    pWorker->nLetIn++;
     pWorker->bLinkSent = XFALSE;
     pWorker->bLinkPaused = XFALSE;
 

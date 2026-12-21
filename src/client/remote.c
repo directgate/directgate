@@ -161,7 +161,7 @@ void DirectGate_Remote_Say(directgate_remote_t *pRemote, xbool_t bStdErr, const 
     {
         const char *pEnd = memchr(pText, '\n', nLength);
         size_t nLine = pEnd != NULL ? (size_t)(pEnd - pText) : nLength;
-        if (nLine > 0) xlog("%.*s", (int)nLine, pText);
+        if (nLine > 0) xlogn("%.*s", (int)nLine, pText);
 
         size_t nNext = pEnd != NULL ? nLine + 1 : nLine;
         pText += nNext;

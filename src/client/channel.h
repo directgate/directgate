@@ -42,9 +42,11 @@ extern "C" {
 #define DIRECTGATE_CHANNEL_UPGRADE_FAST     3U
 #define DIRECTGATE_CHANNEL_UPGRADE_MAX_MS   300000U
 
-/* How long the old channel has to bring its end mark once the move was committed. Past it the move is made
-   anyway, and what was still in the old channel may be lost. */
+/* Once the move is committed the old channel's end mark is waited for while the channel still brings something:
+   until it has been silent this long, and never past the cap. Then the move is made anyway, and what was still in
+   the old channel may be lost. The agent keeps a retired channel past the cap (DIRECTGATE_RTC_RETIRING_MAX_MS). */
 #define DIRECTGATE_CHANNEL_DRAIN_MS         5000U
+#define DIRECTGATE_CHANNEL_DRAIN_MAX_MS     60000U
 
 /* An agent that does not mark the old channel's end is moved only when nothing went either way for this long */
 #define DIRECTGATE_CHANNEL_QUIET_MS         1000U
@@ -67,6 +69,7 @@ typedef struct directgate_channel_policy_ {
     xbool_t bUpgrade;                   /* A direct route may be looked for: authenticated, on a channel, relay up */
     xbool_t bIdle;                      /* Nothing byte-exact in flight: an agent that does not drain may be moved */
     xbool_t bProbe;                     /* A silent channel is asked whether it lives, and replaced if not */
+    xbool_t bDefer;                     /* No new offer now: one that is due waits (a kept connection at work) */
 } directgate_channel_policy_t;
 
 /* Sends a signal the channel makes itself (a commit, a probe) on the session's route. Below 0 when it could not. */

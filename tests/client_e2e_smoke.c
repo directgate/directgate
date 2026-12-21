@@ -239,6 +239,7 @@ typedef struct {
     xatomic_t nTermBytes;
     int nHostPings;                 /* keepalive pings that reached it */
     int bHostMute;                  /* It leaves them unanswered, as a device that is gone */
+    int nHostMarks;                 /* Those of them with a seq: a worker on the relay asking whether all of it was taken */
     int bDropRelay;                 /* It hangs up on the relay connection on the next tick */
     xbool_t bInRtcData;             /* Server thread: the message being handled came over the data channel */
     xbool_t bDropChannel;           /* Server thread: tear the channel down on the next tick, outside its own dispatch */
@@ -262,6 +263,7 @@ typedef struct {
     xbool_t bSessionKept;           /* Server thread: there is a session to come back for */
     xbool_t bResuming;              /* Server thread: a new socket came, for it or for a new one */
     xbool_t bHostDropped;           /* Server thread: the host hung up on the relay socket itself, not the client */
+    xbool_t bRefusedOpen;           /* Server thread: a refused resume's channel, open until its client signs in again */
 
     host_stage_t eStage;
     xbool_t bKeyMethod;
@@ -1407,11 +1409,12 @@ static int host_on_sealed(xapi_session_t *pSession, directgate_pkg_t *pPkg)
     const char *pType = msg.header.pType != NULL ? msg.header.pType : "";
     xjson_obj_t *pRoot = msg.jsonHeader.pRootObj;
 
-    /* Which way an operation's own traffic came: the data channel, or the relay */
+    /* Which way an operation's own traffic came: the data channel, or the relay - the socket of the client served now,
+       not the tail of one that went before it, which this thread may read after the next one has come */
     if (g_cli.eStage == HOST_REMOTE && (!strcmp(pType, "exec") || !strcmp(pType, "manager") || !strcmp(pType, "file")))
     {
         if (g_cli.bInRtcData) XSYNC_ATOMIC_ADD(&g_cli.nRemoteRtcMsgs, 1);
-        else XSYNC_ATOMIC_ADD(&g_cli.nRemoteRelayMsgs, 1);
+        else if (pSession == g_cli.pRelay) XSYNC_ATOMIC_ADD(&g_cli.nRemoteRelayMsgs, 1);
     }
 
     if (strcmp(pType, "admin") == 0)
@@ -1502,9 +1505,15 @@ static int host_on_sealed(xapi_session_t *pSession, directgate_pkg_t *pPkg)
         const char *pAction = XJSON_GetString(XJSON_GetObject(pRoot, "action"));
         if (pAction != NULL && strcmp(pAction, "ping") == 0)
         {
+            /* As the agent: a ping's seq comes back with its pong */
+            uint32_t nSeq = XJSON_GetU32(XJSON_GetObject(pRoot, "seq"));
             XSYNC_ATOMIC_ADD(&g_cli.nHostPings, 1);
-            if (!XSYNC_ATOMIC_GET(&g_cli.bHostMute))
-                nStatus = host_send(pSession, DirectGate_Proto_BuildKeepalive("pong", CLI_SESSION_ID), NULL, 0);
+            if (nSeq) XSYNC_ATOMIC_ADD(&g_cli.nHostMarks, 1);
+
+            xjson_obj_t *pPong = NULL;
+            if (!XSYNC_ATOMIC_GET(&g_cli.bHostMute)) pPong = DirectGate_Proto_BuildKeepalive("pong", CLI_SESSION_ID);
+            if (pPong != NULL && nSeq) XJSON_AddU32(pPong, "seq", nSeq);
+            if (pPong != NULL) nStatus = host_send(pSession, pPong, NULL, 0);
         }
     }
     else if (strcmp(pType, "cmd") == 0)
@@ -1618,10 +1627,13 @@ static int host_on_sealed(xapi_session_t *pSession, directgate_pkg_t *pPkg)
     return nStatus;
 }
 
-/* The kept session given up: its client signs in afresh, as on a host that kept nothing */
-static void host_forget_session(void)
+/* The kept session given up: its client signs in afresh, as on a host that kept nothing. bKeepChannel leaves its data
+   channel open, as the agent leaves a session it refused to resume: the client closes it once it reads the refusal, and
+   its next sign-in - a session of its own to the agent - gets a new one (bRefusedOpen). */
+static void host_forget_session(int bKeepChannel)
 {
-    host_rtc_stop();
+    if (!bKeepChannel) host_rtc_stop();
+    g_cli.bRefusedOpen = bKeepChannel && g_cli.bRtcActive;
     host_fwd_stop();
     DirectGate_E2E_Clear(&g_cli.e2e);
     DirectGate_E2E_Init(&g_cli.e2e);
@@ -1671,7 +1683,8 @@ static int host_resume(xapi_session_t *pSession, const directgate_pkg_t *pPkg)
     XByteBuffer_Clear(&opened);
     if (!bProven)
     {
-        host_forget_session();
+        /* The refusal is all that goes: a channel closed ahead of it could reach the client first */
+        host_forget_session(1);
         g_cli.eStage = HOST_WAIT_HELLO;
         return host_send_plain(pSession, DirectGate_Proto_BuildAuthResult("failed", NULL, "resume refused", nNewId, XFALSE),
             NULL, 0);
@@ -1760,8 +1773,15 @@ static int host_frame(xapi_session_t *pSession)
             /* A sign-in on the socket a session would have been resumed on: that session is given up */
             if (g_cli.bResuming && strcmp(pAuth->pAction, "hello") == 0)
             {
-                host_forget_session();
+                host_forget_session(0);
                 g_cli.eStage = HOST_WAIT_HELLO;
+            }
+
+            /* A sign-in after a refused resume: the refused session's channel is the agent's to drop, not to reuse */
+            if (g_cli.bRefusedOpen && strcmp(pAuth->pAction, "hello") == 0)
+            {
+                host_rtc_stop();
+                g_cli.bRefusedOpen = XFALSE;
             }
             if (g_cli.eStage == HOST_WAIT_HELLO)
                 g_cli.bKeyMethod = pAuth->pMethod != NULL && strcmp(pAuth->pMethod, "key") == 0;
@@ -1799,8 +1819,14 @@ static int service_callback(xapi_ctx_t *pCtx, xapi_session_t *pSession)
                 g_cli.bSessionKept = XFALSE;
                 g_cli.bResuming = XFALSE;
                 host_rtc_stop();
+                g_cli.bRefusedOpen = XFALSE;
                 host_fwd_stop();
                 g_cli.pRelay = pSession;
+
+                /* What the operation before sent and this thread handled only now is not this client's: counted from
+                   here, and its channel's queue was dropped with it */
+                XSYNC_ATOMIC_SET(&g_cli.nRemoteRtcMsgs, 0);
+                XSYNC_ATOMIC_SET(&g_cli.nRemoteRelayMsgs, 0);
                 g_cli.eStage = HOST_WAIT_ROLE;
                 g_cli.bKeyMethod = XFALSE;
                 DirectGate_E2E_Clear(&g_cli.e2e);
@@ -5892,6 +5918,47 @@ static int worker_losses(tty_t *pTty, const char *pCfg, const char *pRoot)
 }
 
 /*
+ * A connection kept on the relay - the device left the offer unanswered - offers a data channel again while nothing is
+ * attached to it, and moves to the one that comes up. Operations attached meanwhile run on the relay, and the move waits
+ * for the device to have taken all of them; the operations after it run over the channel alone.
+ */
+static int worker_moves(tty_t *pTty, const char *pCfg, const char *pRoot)
+{
+    xexec_result_t res;
+    const char *failing[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "fail", "3", NULL };
+
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.eRtcMode, HOST_RTC_IGNORE);
+    XSYNC_ATOMIC_SET(&g_cli.nHostMarks, 0);
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_connected() && XSYNC_ATOMIC_GET(&g_cli.nRemoteRelayMsgs) > 0 &&
+        XSYNC_ATOMIC_GET(&g_cli.nRemoteRtcMsgs) == 0, "an offer left unanswered keeps the connection on the relay");
+    XExec_ResultClear(&res);
+
+    /* The host answers from here on. The operations come with gaps, in which the offer goes out and the move is made. */
+    int bMoved = 0;
+    uint64_t nDeadlineMs = XTime_GetMonoMs() + 120000U;
+    while (!bMoved && XTime_GetMonoMs() < nDeadlineMs)
+    {
+        usleep(500000);
+        reset_outputs();
+        CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_reused(), "the connection serves operations meanwhile");
+        XExec_ResultClear(&res);
+        bMoved = XSYNC_ATOMIC_GET(&g_cli.nRemoteRelayMsgs) == 0 && XSYNC_ATOMIC_GET(&g_cli.nRemoteRtcMsgs) > 0;
+    }
+
+    CHECK(bMoved, "it moves to the data channel once one is up");
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_reused() && XSYNC_ATOMIC_GET(&g_cli.nRemoteRelayMsgs) == 0 &&
+        XSYNC_ATOMIC_GET(&g_cli.nRemoteRtcMsgs) > 0, "and the operations after it run over the channel alone");
+    XExec_ResultClear(&res);
+
+    const char *dropAll[] = { "disconnect", "-c", pCfg, NULL };
+    CHECK(cli_run(pTty, dropAll, NULL, 0, &res) == 0 && worker_wait_gone(pRoot, 20000), "end it");
+    XExec_ResultClear(&res);
+    return 0;
+}
+
+/*
  * dg -A, with something kept at pSocket: a listener of the test's own, as this relay has one session at a time and would
  * end a real one by itself. Let in, the key has what was kept for that device closed; not let in, nothing is.
  */
@@ -6314,7 +6381,8 @@ static int worker_names(tty_t *pTty, const char *pCfg, const char *pRoot)
 typedef enum {
     WORKERS_USE,                    /* Operations on the connections that are kept */
     WORKERS_ENDS,                   /* How those are opened, and lost */
-    WORKERS_NAMES                   /* And found, whatever the device is called */
+    WORKERS_NAMES,                  /* And found, whatever the device is called */
+    WORKERS_MOVE                    /* One kept on the relay, moved to a data channel */
 } workers_part_t;
 
 static int scenario_workers(tty_t *pTty, const char *pOffCfg, const char *pRoot, workers_part_t ePart)
@@ -6335,6 +6403,10 @@ static int scenario_workers(tty_t *pTty, const char *pOffCfg, const char *pRoot,
     if (ePart == WORKERS_NAMES)
     {
         nResult = worker_names(pTty, sCfg, pRoot);
+    }
+    else if (ePart == WORKERS_MOVE)
+    {
+        nResult = worker_moves(pTty, sCfg, pRoot);
     }
     else if (ePart == WORKERS_USE)
     {
@@ -6367,6 +6439,7 @@ int main(int argc, char *argv[])
     workers_part_t eWorkersPart = WORKERS_USE;
     if (strcmp(pMode, "workers-ends") == 0) eWorkersPart = WORKERS_ENDS;
     if (strcmp(pMode, "workers-names") == 0) eWorkersPart = WORKERS_NAMES;
+    if (strcmp(pMode, "workers-move") == 0) eWorkersPart = WORKERS_MOVE;
     memset(&g_cli, 0, sizeof(g_cli));
     signal(SIGPIPE, SIG_IGN);
 

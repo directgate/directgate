@@ -27,9 +27,11 @@
 #define DIRECTGATE_RTC_QUEUE_MAX_EVENTS 4096U
 #define DIRECTGATE_RTC_MAX_PENDING_ICE 256U
 
-/* How long a drained swap's retired channel may stay open for its end mark to be taken:
-   the other side closes it on the mark, so this bounds only a side that never does */
+/* A drained swap's retired channel stays open while its queue goes down, for its end mark to be taken.
+   The other side closes it on the mark, so these bound only a side that never does: one whose queue
+   stopped going down, past the longest drain the other side waits for (DIRECTGATE_CHANNEL_DRAIN_MAX_MS) */
 #define DIRECTGATE_RTC_RETIRING_MS 10000U
+#define DIRECTGATE_RTC_RETIRING_MAX_MS 90000U
 
 /* What the offering side may hold of the new channel's messages while the old one drains:
    about one round trip of data at full speed, as much again as the event queue may carry */
@@ -41,8 +43,8 @@
 #define DIRECTGATE_RTC_H264_PAYLOAD_TYPE 102U
 #define DIRECTGATE_RTC_OPUS_PAYLOAD_TYPE 111U
 
-/* One 20 ms Opus frame at 48 kHz; the audio RTP timestamp default step and the
- * clock fallback when a PTS gap cannot be measured. */
+/* One 20 ms Opus frame at 48 kHz; the audio RTP timestamp default
+ * step and the clock fallback when a PTS gap cannot be measured. */
 #define DIRECTGATE_RTC_OPUS_FRAME_SAMPLES 960U
 #define DIRECTGATE_RTC_RTP_HEADER_BYTES 12U
 #define DIRECTGATE_RTC_RTP_MAX_PAYLOAD 1188U
@@ -881,9 +883,12 @@ void DirectGate_WebRTC_Init(directgate_webrtc_t *pRTC)
 
     pRTC->nRetiringPeerConnectionID = -1;
     pRTC->nRetiringDataChannelID = -1;
+    pRTC->nRetiringBuffered = 0;
     pRTC->nRetiringSinceMs = 0;
-    pRTC->bOfferer = XFALSE;
+    pRTC->nRetiringMovedMs = 0;
     pRTC->bSwapCommitted = XFALSE;
+    pRTC->bOldClosed = XFALSE;
+    pRTC->bOfferer = XFALSE;
     pRTC->bSwapped = XFALSE;
     pRTC->pHeldHead = NULL;
     pRTC->pHeldTail = NULL;
@@ -1014,6 +1019,7 @@ static void DirectGate_WebRTC_DestroyPending(directgate_webrtc_t *pRTC)
     pRTC->pHeldTail = NULL;
     pRTC->nHeldBytes = 0;
     pRTC->bSwapCommitted = XFALSE;
+    pRTC->bOldClosed = XFALSE;
 
     if (nDC >= 0) DirectGate_WebRTC_CloseDataChannel(nDC);
     if (nInputDC >= 0) DirectGate_WebRTC_CloseDataChannel(nInputDC);
@@ -1038,7 +1044,9 @@ static void DirectGate_WebRTC_DestroyRetiring(directgate_webrtc_t *pRTC)
     /* Invalidated first, as everything else here: what closing them produces is stale */
     pRTC->nRetiringPeerConnectionID = -1;
     pRTC->nRetiringDataChannelID = -1;
+    pRTC->nRetiringBuffered = 0;
     pRTC->nRetiringSinceMs = 0;
+    pRTC->nRetiringMovedMs = 0;
 
     if (nDC >= 0) DirectGate_WebRTC_CloseDataChannel(nDC);
     DirectGate_WebRTC_DetachPeerConnection(nPC);
@@ -1046,6 +1054,26 @@ static void DirectGate_WebRTC_DestroyRetiring(directgate_webrtc_t *pRTC)
     rtcDeletePeerConnection(nPC);
 
     xlogi("Retired WebRTC peer closed: pc(%d), dc(%d)", nPC, nDC);
+}
+
+/* A retired channel is let go once its queue has stopped going down for a while, or after the longest drain */
+static void DirectGate_WebRTC_CheckRetiring(directgate_webrtc_t *pRTC, uint64_t nNowMs)
+{
+    int nBuffered = rtcGetBufferedAmount(pRTC->nRetiringDataChannelID);
+    if (nBuffered >= 0 && nBuffered < pRTC->nRetiringBuffered)
+    {
+        pRTC->nRetiringBuffered = nBuffered;
+        pRTC->nRetiringMovedMs = nNowMs;
+    }
+
+    if (nNowMs - pRTC->nRetiringMovedMs < DIRECTGATE_RTC_RETIRING_MS &&
+        nNowMs - pRTC->nRetiringSinceMs < DIRECTGATE_RTC_RETIRING_MAX_MS) return;
+
+    xlogw("Retired WebRTC peer let go before the other side closed it: pc(%d), dc(%d), buffered(%d), ageMs(%llu)",
+        pRTC->nRetiringPeerConnectionID, pRTC->nRetiringDataChannelID, nBuffered,
+        (unsigned long long)(nNowMs - pRTC->nRetiringSinceMs));
+
+    DirectGate_WebRTC_DestroyRetiring(pRTC);
 }
 
 /* The background peer becomes the current one. bKeepOld keeps the old peer and its data channel open as the retiring
@@ -1126,7 +1154,9 @@ static void DirectGate_WebRTC_SwapPending(directgate_webrtc_t *pRTC, xbool_t bKe
     {
         pRTC->nRetiringPeerConnectionID = nOldPC;
         pRTC->nRetiringDataChannelID = nOldDC;
+        pRTC->nRetiringBuffered = INT_MAX;
         pRTC->nRetiringSinceMs = XTime_GetMonoMs();
+        pRTC->nRetiringMovedMs = pRTC->nRetiringSinceMs;
         nOldPC = -1;
         nOldDC = -1;
     }
@@ -1494,10 +1524,11 @@ static void DirectGate_WebRTC_OnStateChange(int nPC, rtcState state, void *pPtr)
 {
     directgate_webrtc_t *pRTC = (directgate_webrtc_t*)pPtr;
 
-    /* A retired peer that failed has nothing left to drain: its channel's close lets it go */
+    /* A retired peer that failed has nothing left to drain: its channel's close lets it go. A disconnect may pass,
+       as ICE consent comes back; one that does not ends in a failure, or stops the queue (CheckRetiring). */
     if (pRTC != NULL && nPC >= 0 && nPC == pRTC->nRetiringPeerConnectionID)
     {
-        if (state == RTC_DISCONNECTED || state == RTC_FAILED || state == RTC_CLOSED)
+        if (state == RTC_FAILED || state == RTC_CLOSED)
             DirectGate_WebRTC_Enqueue(pRTC, DIRECTGATE_WEBRTC_CLOSED, pRTC->nRetiringDataChannelID, NULL, 0);
 
         return;
@@ -2560,27 +2591,32 @@ xbool_t DirectGate_WebRTC_IsRetiring(const directgate_webrtc_t *pRTC)
 
 /* The offering side's swap: the background peer takes over, the old one goes, and what the new channel brought
    meanwhile is dispatched before anything that comes after it. Its owner takes note with TakeSwapped. */
-XSTATUS DirectGate_WebRTC_PromoteOffered(directgate_webrtc_t *pRTC)
+XSTATUS DirectGate_WebRTC_PromoteOffered(directgate_webrtc_t *pRTC, xbool_t bRelease)
 {
     XCHECK((pRTC != NULL), XSTDERR);
     XCHECK_NL((pRTC->bOfferer && pRTC->nPendingPeerConnectionID >= 0 && pRTC->bPendingDataOpen), XSTDERR);
 
-    directgate_webrtc_event_t **pTail = &pRTC->pReleaseHead;
-    while (*pTail != NULL) pTail = &(*pTail)->pNext;
-    *pTail = pRTC->pHeldHead;
+    if (bRelease)
+    {
+        directgate_webrtc_event_t **pTail = &pRTC->pReleaseHead;
+        while (*pTail != NULL) pTail = &(*pTail)->pNext;
+        *pTail = pRTC->pHeldHead;
+    }
+    else DirectGate_WebRTC_DiscardList(pRTC->pHeldHead);
 
     size_t nHeld = pRTC->nHeldBytes;
     pRTC->pHeldHead = NULL;
     pRTC->pHeldTail = NULL;
     pRTC->nHeldBytes = 0;
     pRTC->bSwapCommitted = XFALSE;
+    pRTC->bOldClosed = XFALSE;
 
     int nOldPC = pRTC->nPeerConnectionID;
     DirectGate_WebRTC_SwapPending(pRTC, XFALSE);
     pRTC->bSwapped = XTRUE;
 
-    xlogn("Moved to the direct peer: pc(%d), dc(%d), oldPc(%d), generation(%u), heldBytes(%zu)",
-        pRTC->nPeerConnectionID, pRTC->nDataChannelID, nOldPC, pRTC->nSignalGeneration, nHeld);
+    xlogn("Moved to the direct peer: pc(%d), dc(%d), oldPc(%d), generation(%u), heldBytes(%zu), released(%d)",
+        pRTC->nPeerConnectionID, pRTC->nDataChannelID, nOldPC, pRTC->nSignalGeneration, nHeld, bRelease);
 
     /* Called off the queue's dispatch, the held messages still go out on the next pass */
     if (pRTC->pReleaseHead != NULL) DirectGate_WebRTC_NotifyPipe(pRTC);
@@ -2648,7 +2684,17 @@ int DirectGate_WebRTC_GetBufferedAmount(const directgate_webrtc_t *pRTC)
 {
     XCHECK((pRTC != NULL), XSTDERR);
     XCHECK_NL((pRTC->nDataChannelID >= 0), XSTDERR);
-    return rtcGetBufferedAmount(pRTC->nDataChannelID);
+    int nBuffered = rtcGetBufferedAmount(pRTC->nDataChannelID);
+
+    /* What a retired channel still drains was sent and has not gone yet: what is paced by this waits for it too,
+       so the other side, which holds the new channel's messages until the old one's end, holds little */
+    if (nBuffered >= 0 && pRTC->nRetiringDataChannelID >= 0)
+    {
+        int nRetiring = rtcGetBufferedAmount(pRTC->nRetiringDataChannelID);
+        if (nRetiring > 0) nBuffered = nRetiring > INT_MAX - nBuffered ? INT_MAX : nBuffered + nRetiring;
+    }
+
+    return nBuffered;
 }
 
 void DirectGate_WebRTC_SetVideoEnabled(directgate_webrtc_t *pRTC, xbool_t bEnabled)
@@ -3064,9 +3110,8 @@ void DirectGate_WebRTC_ProcessQueue(directgate_webrtc_t *pRTC)
         return;
     }
 
-    /* A retired channel whose other side never closed it has had its time to drain */
-    if (pRTC->nRetiringPeerConnectionID >= 0 && XTime_GetMonoMs() - pRTC->nRetiringSinceMs >= DIRECTGATE_RTC_RETIRING_MS)
-        DirectGate_WebRTC_DestroyRetiring(pRTC);
+    if (pRTC->nRetiringPeerConnectionID >= 0)
+        DirectGate_WebRTC_CheckRetiring(pRTC, XTime_GetMonoMs());
 
     directgate_webrtc_event_t *pHead;
     pHead = XSell_WebRTC_DetachQueue(pRTC);
@@ -3194,11 +3239,14 @@ void DirectGate_WebRTC_ProcessQueue(directgate_webrtc_t *pRTC)
                     break;
                 }
 
-                /* An answering side that does not drain closes the old channel once it moved:
-                   what it sent there came before everything on the new one, and the swap is now */
-                if (pRTC->bOfferer && pRTC->bSwapCommitted && pRTC->bPendingDataOpen)
+                /* The old channel went before its end mark: what it still carried may be lost with it. The
+                   session stays up for the move its owner makes next, a lossy one (DirectGate_Channel_Service). */
+                if (pRTC->bOfferer && pRTC->bSwapCommitted)
                 {
-                    DirectGate_WebRTC_PromoteOffered(pRTC);
+                    xlogw("WebRTC data channel closed before its end mark: pc(%d), dc(%d)",
+                        DirectGate_WebRTC_GetPC(pRTC), pEvt->nSourceID);
+
+                    pRTC->bOldClosed = XTRUE;
                     break;
                 }
 

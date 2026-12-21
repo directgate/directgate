@@ -681,6 +681,33 @@ static int check_resume_refused(void)
     g_cfg.sSecret[0] = XSTR_NUL;
     DirectGate_E2E_Clear(&host);
     client_clear(&cli, &ws);
+
+    /* Its channel went while the answer was on its way: the session is given up, and the link is closed at the next
+       pass. An answer that comes in between - refused, or resumed - answers no sign-in: a key's is not refused by it. */
+    for (int nCase = 0; nCase < 2; nCase++)
+    {
+        client_init(&cli, &ws);
+        CHECK(signed_in(&cli, &host), "a session's keys");
+        cli.pRemote = &fwd;
+        cli.bUseKeyAuth = XTRUE;
+        relinking(&cli, DIRECTGATE_RELINK_RESUME);
+        channel_up(&cli, XFALSE);
+        DirectGate_Client_ServiceRelink(&cli, XTime_GetMonoMs());
+        CHECK(cli.bRelinkFresh && !cli.bAuthDone && cli.bDropLink && cli.eRelink == DIRECTGATE_RELINK_RESUME && !g_bFinish,
+            "the channel went while the resume was asked: the session is given up, its link to be closed");
+
+        answer_t late = g_resumed;
+        if (nCase == 0) late.pStatus = "failed";
+        if (nCase == 0) late.bResumed = XFALSE;
+        CHECK(feed(&cli, host_answer(&late), "WebSocket") == XAPI_CONTINUE && !g_bFinish && !cli.bAuthRefused &&
+              !cli.bKeyAuthFailed && !cli.bAuthDone && !ws.txBuffer.nUsed && cli.bDropLink,
+            "an answer that comes after is dropped");
+        CHECK(DirectGate_Forward_IsListening(&fwd), "and the forward goes on to sign in afresh on a new link");
+
+        DirectGate_E2E_Clear(&host);
+        client_clear(&cli, &ws);
+    }
+
     DirectGate_Remote_Clear(&fwd);
     return 0;
 }
@@ -938,8 +965,271 @@ static int check_hold(void)
     XByteBuffer_Add(&cli.held, (const uint8_t*)"{oops", 5);
     CHECK(DirectGate_Client_FlushHeld(&cli) == XAPI_DISCONNECT && !cli.held.nUsed, "a held message gone bad");
 
+    /* An operation that started on the channel and lost it ends: what it held is dropped, never sent on the relay
+       behind a gap - the bad message shows nothing was read back */
+    directgate_remote_t remote;
+    memset(&remote, 0, sizeof(remote));
+    cli.pRemote = &remote;
+    cli.bChannelUsed = XTRUE;
+    XByteBuffer_Clear(&ws.txBuffer);
+    XByteBuffer_Add(&cli.held, (const uint8_t*)nLengths, sizeof(nLengths));
+    XByteBuffer_Add(&cli.held, (const uint8_t*)"{oops", 5);
+    CHECK(DirectGate_Client_FlushHeld(&cli) == XAPI_CONTINUE && !cli.held.nUsed && !ws.txBuffer.nUsed,
+        "an operation's held messages go with its channel");
+
+    /* With its channel still there they are read back, to go on over it */
+    channel_up(&cli, XTRUE);
+    XByteBuffer_Add(&cli.held, (const uint8_t*)nLengths, sizeof(nLengths));
+    XByteBuffer_Add(&cli.held, (const uint8_t*)"{oops", 5);
+    CHECK(DirectGate_Client_FlushHeld(&cli) == XAPI_DISCONNECT && !cli.held.nUsed, "an operation's channel kept");
+    channel_up(&cli, XFALSE);
+
+    /* A terminal goes on over the relay without its channel: what it held is read back and sent there */
+    cli.pRemote = NULL;
+    XByteBuffer_Add(&cli.held, (const uint8_t*)nLengths, sizeof(nLengths));
+    XByteBuffer_Add(&cli.held, (const uint8_t*)"{oops", 5);
+    CHECK(DirectGate_Client_FlushHeld(&cli) == XAPI_DISCONNECT && !cli.held.nUsed, "a terminal's held messages are kept");
+    cli.bChannelUsed = XFALSE;
+
     XByteBuffer_Clear(&inner);
     XByteBuffer_Clear(&payload);
+    DirectGate_E2E_Clear(&host);
+    client_clear(&cli, &ws);
+    return 0;
+}
+
+/* The next sealed message on the relay link, as the agent reads it: of this type, with this action; its seq, if any */
+static xbool_t next_sealed(xapi_session_t *pWs, size_t *pOffset, directgate_e2e_t *pHost, directgate_pkg_type_t eType,
+                           const char *pAction, uint32_t *pSeq)
+{
+    xbyte_buffer_t payload, inner;
+    XByteBuffer_Init(&payload, XSTDNON, XFALSE);
+    XByteBuffer_Init(&inner, XSTDNON, XFALSE);
+
+    directgate_pkg_t pkg, msg;
+    memset(&pkg, 0, sizeof(pkg));
+    memset(&msg, 0, sizeof(msg));
+
+    xbool_t bFound = (next_package(pWs, pOffset, &payload, &pkg) && host_open(pHost, &pkg, &inner, &msg) &&
+                      msg.header.eType == eType && msg.pPackage != NULL) ? XTRUE : XFALSE;
+
+    if (bFound && eType == DIRECTGATE_PKG_WEBRTC)
+        bFound = xstrcmp(((const directgate_pkg_webrtc_t*)msg.pPackage)->pAction, pAction);
+    else if (bFound && eType == DIRECTGATE_PKG_KEEPALIVE)
+        bFound = xstrcmp(((const directgate_pkg_keepalive_t*)msg.pPackage)->pAction, pAction);
+
+    if (pSeq != NULL) *pSeq = msg.jsonHeader.pRootObj != NULL ?
+        XJSON_GetU32(XJSON_GetObject(msg.jsonHeader.pRootObj, "seq")) : 0;
+
+    DirectGate_Package_Clear(&msg);
+    DirectGate_Package_Clear(&pkg);
+    XByteBuffer_Clear(&inner);
+    XByteBuffer_Clear(&payload);
+    return bFound;
+}
+
+/* The agent's pong, with the seq it echoes - 0 for none - on the given route */
+static int pong(directgate_ctx_t *pCli, uint32_t nSeq, const char *pTransport)
+{
+    directgate_pkg_keepalive_t ka;
+    memset(&ka, 0, sizeof(ka));
+    ka.pAction = "pong";
+
+    directgate_pkg_t pkg;
+    memset(&pkg, 0, sizeof(pkg));
+    pkg.header.eType = DIRECTGATE_PKG_KEEPALIVE;
+    pkg.pPackage = &ka;
+    pkg.jsonHeader.pRootObj = XJSON_NewObject(NULL, NULL, XFALSE);
+    if (nSeq && pkg.jsonHeader.pRootObj != NULL) XJSON_AddU32(pkg.jsonHeader.pRootObj, "seq", nSeq);
+
+    int nStatus = DirectGate_Client_HandleKeepaliveMsg(pCli, &pkg, pTransport);
+    XJSON_FreeObject(pkg.jsonHeader.pRootObj);
+    return nStatus;
+}
+
+/* A worker that took the relay: everything it sent there was taken - nothing let in since the offer, or since the
+   answered mark - and it is idle */
+static void relay_worker(directgate_ctx_t *pCli, directgate_worker_t *pWorker)
+{
+    pCli->bRelayOnly = XTRUE;
+    pCli->bChannelUsed = XFALSE;
+    pCli->nOfferLetIn = pWorker->nLetIn;
+    pCli->bOfferLetIn = XTRUE;
+    DirectGate_Client_ClearMark(pCli);
+    pWorker->pLink = NULL;
+    pWorker->pWaiting = NULL;
+}
+
+/* A worker that took the relay moves to a channel that came up only with nothing attached, and only once the agent has
+   taken all it sent on the relay; a channel lost under an attached operation ends the worker, as one started there */
+static int check_relay_worker(void)
+{
+    directgate_ctx_t cli;
+    directgate_e2e_t host;
+    xapi_session_t ws, link;
+    client_init(&cli, &ws);
+    CHECK(signed_in(&cli, &host), "a session's keys");
+    channel_up(&cli, XFALSE);
+
+    /* An operation's end of the worker's socket: what the worker writes to it is only queued */
+    memset(&link, 0, sizeof(link));
+    link.sock.nFD = XSOCK_INVALID;
+    link.nEvents = XPOLLOUT;
+    XByteBuffer_Init(&link.txBuffer, XSTDNON, XFALSE);
+
+    directgate_remote_t remote;
+    memset(&remote, 0, sizeof(remote));
+    directgate_worker_t worker;
+    memset(&worker, 0, sizeof(worker));
+    worker.clockFn = XTime_GetMonoMs;
+    worker.bOpen = XTRUE;
+    cli.pRemote = &remote;
+    cli.pWorker = &worker;
+    cli.channel.bOffered = XTRUE;
+    cli.channel.nGeneration = 1;
+    cli.bRelayOnly = XTRUE;
+
+    /* Only an open worker that took the relay, with an agent that can set WebRTC up */
+    CHECK(DirectGate_Client_IsRelayWorker(&cli), "a worker on the relay");
+    worker.bOpen = XFALSE;
+    CHECK(!DirectGate_Client_IsRelayWorker(&cli), "not before it is open");
+    worker.bOpen = XTRUE;
+    worker.bOver = XTRUE;
+    CHECK(!DirectGate_Client_IsRelayWorker(&cli), "nor once it is over");
+    worker.bOver = XFALSE;
+    cli.channel.bUnavailable = XTRUE;
+    CHECK(!DirectGate_Client_IsRelayWorker(&cli), "nor with an agent that cannot set WebRTC up");
+    cli.channel.bUnavailable = XFALSE;
+    cli.bRelayOnly = XFALSE;
+    CHECK(!DirectGate_Client_IsRelayWorker(&cli), "nor one on the channel");
+    cli.bRelayOnly = XTRUE;
+
+    /* A new offer: the operations let in so far are counted, and the agent keeps its bulk data on the relay */
+    uint64_t nNowMs = XTime_GetMonoMs();
+    directgate_channel_policy_t policy;
+    memset(&policy, 0, sizeof(policy));
+    worker.nLetIn = 3;
+    cli.nMarkSeq = 9;
+    size_t nOffset = 0;
+    CHECK(DirectGate_Client_ServiceRelayWorker(&cli, &policy, DIRECTGATE_CHANNEL_NONE, 0, nNowMs) == XAPI_CONTINUE &&
+          cli.bOfferLetIn && cli.nOfferLetIn == 3 && !cli.nMarkSeq, "an offer is the mark of all sent before it");
+    CHECK(next_sealed(&ws, &nOffset, &host, DIRECTGATE_PKG_WEBRTC, "unavailable", NULL) && nOffset == ws.txBuffer.nUsed,
+        "and the agent is told no channel carries the session yet");
+
+    /* Up, with nothing let in since the offer: the worker moves at once */
+    channel_up(&cli, XTRUE);
+    CHECK(DirectGate_Client_ServiceChannel(&cli, nNowMs) == XAPI_CONTINUE && !cli.bRelayOnly && cli.bChannelUsed &&
+          !cli.bOfferLetIn && nOffset == ws.txBuffer.nUsed, "a clean channel is moved to");
+    CHECK(!DirectGate_Client_IsRelayWorker(&cli), "and the worker is on it");
+
+    /* An operation was let in after the offer: not while one is attached, or waiting to be */
+    relay_worker(&cli, &worker);
+    worker.nLetIn = 4;
+    worker.pLink = &link;
+    CHECK(DirectGate_Client_ServiceChannel(&cli, nNowMs) == XAPI_CONTINUE && cli.bRelayOnly && !cli.nMarkSeq &&
+          nOffset == ws.txBuffer.nUsed, "not with an operation attached");
+    worker.pLink = NULL;
+    worker.pWaiting = &link;
+    CHECK(DirectGate_Client_ServiceChannel(&cli, nNowMs) == XAPI_CONTINUE && cli.bRelayOnly && !cli.nMarkSeq,
+        "nor with one waiting");
+    worker.pWaiting = NULL;
+
+    /* Idle: a ping goes behind it all, with a seq, and one is out at a time */
+    uint32_t nSeq = 0;
+    CHECK(DirectGate_Client_ServiceChannel(&cli, nNowMs) == XAPI_CONTINUE && cli.bRelayOnly && cli.nMarkSeq &&
+          cli.nMarkLetIn == 4, "idle, the worker marks what it sent");
+    CHECK(next_sealed(&ws, &nOffset, &host, DIRECTGATE_PKG_KEEPALIVE, "ping", &nSeq) && nSeq == cli.nMarkSeq,
+        "with a ping that carries the seq");
+    CHECK(DirectGate_Client_ServiceChannel(&cli, nNowMs) == XAPI_CONTINUE && nOffset == ws.txBuffer.nUsed && cli.bRelayOnly,
+        "one at a time");
+
+    /* Another seq answers nothing, nor does a pong with none; the mark's own does, on either route */
+    CHECK(pong(&cli, nSeq + 1, "WebSocket") == XAPI_CONTINUE && pong(&cli, 0, "WebSocket") == XAPI_CONTINUE &&
+          !cli.bMarkAnswered, "a pong for another ping");
+    CHECK(DirectGate_Client_ServiceChannel(&cli, nNowMs) == XAPI_CONTINUE && cli.bRelayOnly, "moves nothing");
+
+    /* One let in after the mark went spoils it: a new one goes, and its own answer moves the worker */
+    worker.nLetIn = 5;
+    CHECK(pong(&cli, nSeq, "WebSocket") == XAPI_CONTINUE && cli.bMarkAnswered, "the mark answered");
+    CHECK(DirectGate_Client_ServiceChannel(&cli, nNowMs) == XAPI_CONTINUE && cli.bRelayOnly && cli.nMarkSeq != nSeq &&
+          cli.nMarkLetIn == 5 && !cli.bMarkAnswered, "but not for what was let in after it");
+    CHECK(next_sealed(&ws, &nOffset, &host, DIRECTGATE_PKG_KEEPALIVE, "ping", &nSeq) && nSeq == cli.nMarkSeq,
+        "a new mark");
+    CHECK(pong(&cli, nSeq, "WebRTC") == XAPI_CONTINUE && cli.bMarkAnswered, "answered on the channel");
+    CHECK(DirectGate_Client_ServiceChannel(&cli, nNowMs) == XAPI_CONTINUE && !cli.bRelayOnly && cli.bChannelUsed &&
+          !cli.nMarkSeq && nOffset == ws.txBuffer.nUsed, "moves the worker");
+
+    /* An agent that never answers: past the wait, the channel is taken as lost and offered afresh */
+    relay_worker(&cli, &worker);
+    worker.nLetIn = 6;
+    CHECK(DirectGate_Client_ServiceChannel(&cli, nNowMs) == XAPI_CONTINUE && cli.nMarkSeq, "marked");
+    CHECK(next_sealed(&ws, &nOffset, &host, DIRECTGATE_PKG_KEEPALIVE, "ping", NULL), "the mark");
+    CHECK(DirectGate_Client_ServiceChannel(&cli, nNowMs + DIRECTGATE_CLIENT_MARK_MS - 1) == XAPI_CONTINUE &&
+          cli.nMarkSeq && cli.channel.bUp && nOffset == ws.txBuffer.nUsed, "has its time");
+    CHECK(DirectGate_Client_ServiceChannel(&cli, nNowMs + DIRECTGATE_CLIENT_MARK_MS) == XAPI_CONTINUE && cli.bRelayOnly &&
+          !cli.nMarkSeq && !cli.channel.bUp && cli.channel.nRecoveryMs == nNowMs + DIRECTGATE_CLIENT_MARK_MS &&
+          !DirectGate_WebRTC_IsConnected(&cli.webrtc) && !worker.bOver, "then the channel goes, and is offered again");
+    CHECK(next_sealed(&ws, &nOffset, &host, DIRECTGATE_PKG_WEBRTC, "unavailable", NULL), "the agent told so");
+    cli.channel.nRecoveryMs = 0;
+
+    /* Lost with nothing attached: the agent is told, and the worker goes on */
+    channel_up(&cli, XTRUE);
+    relay_worker(&cli, &worker);
+    cli.channel.bUp = XTRUE;
+    channel_up(&cli, XFALSE);
+    CHECK(DirectGate_Client_ServiceChannel(&cli, nNowMs) == XAPI_CONTINUE && !worker.bOver && !link.txBuffer.nUsed,
+        "a channel lost while idle");
+    CHECK(next_sealed(&ws, &nOffset, &host, DIRECTGATE_PKG_WEBRTC, "unavailable", NULL), "is said");
+    cli.channel.nRecoveryMs = 0;
+
+    /* Lost under an operation: the agent may have answered it there, and the worker ends with it */
+    channel_up(&cli, XTRUE);
+    relay_worker(&cli, &worker);
+    cli.channel.bUp = XTRUE;
+    worker.pLink = &link;
+    channel_up(&cli, XFALSE);
+    CHECK(DirectGate_Client_ServiceChannel(&cli, nNowMs) == XAPI_CONTINUE && worker.bOver && link.txBuffer.nUsed &&
+          link.txBuffer.pData[0] == DIRECTGATE_WORKER_LOST, "a channel lost under an operation ends the worker");
+    CHECK(next_sealed(&ws, &nOffset, &host, DIRECTGATE_PKG_WEBRTC, "unavailable", NULL), "and the agent is told");
+    CHECK(!DirectGate_Client_IsRelayWorker(&cli) &&
+          DirectGate_Client_ServiceChannel(&cli, nNowMs) == XAPI_CONTINUE && nOffset == ws.txBuffer.nUsed,
+          "a worker that is over offers nothing");
+
+    /* The agent cannot set up the peer a later offer asked for: the worker stays on the relay, and drops that peer */
+    worker.bOver = XFALSE;
+    worker.pLink = NULL;
+    relay_worker(&cli, &worker);
+    cli.webrtc.bConnected = XTRUE;
+    directgate_pkg_webrtc_t rtc;
+    memset(&rtc, 0, sizeof(rtc));
+    rtc.pAction = "unavailable";
+    directgate_pkg_t pkg;
+    memset(&pkg, 0, sizeof(pkg));
+    pkg.header.eType = DIRECTGATE_PKG_WEBRTC;
+    pkg.pPackage = &rtc;
+    CHECK(DirectGate_Client_HandleWebRTCMsg(&cli, &pkg) == XAPI_CONTINUE && cli.channel.bUnavailable &&
+          !cli.webrtc.bConnected && !DirectGate_Client_IsRelayWorker(&cli), "a refused offer leaves no peer behind");
+    CHECK(DirectGate_Client_ServiceChannel(&cli, nNowMs) == XAPI_CONTINUE && nOffset == ws.txBuffer.nUsed,
+        "and nothing is offered again");
+    cli.channel.bUnavailable = XFALSE;
+
+    /* The relay cannot take what the worker says: the session is over */
+    cli.pWsSession = NULL;
+    CHECK(DirectGate_Client_ServiceRelayWorker(&cli, &policy, DIRECTGATE_CHANNEL_LOST, cli.channel.nGeneration, nNowMs) ==
+          XAPI_DISCONNECT, "a loss it cannot tell the agent of");
+    CHECK(DirectGate_Client_ServiceRelayWorker(&cli, &policy, DIRECTGATE_CHANNEL_NONE, 0, nNowMs) == XAPI_DISCONNECT,
+        "an offer it cannot");
+    channel_up(&cli, XTRUE);
+    cli.channel.bUp = XTRUE;
+    worker.nLetIn = 7;
+    CHECK(DirectGate_Client_ServiceRelayWorker(&cli, &policy, DIRECTGATE_CHANNEL_NONE, cli.channel.nGeneration, nNowMs) ==
+          XAPI_DISCONNECT && !cli.nMarkSeq, "a mark it cannot");
+    channel_up(&cli, XFALSE);
+    cli.pWsSession = &ws;
+
+    cli.pWorker = NULL;
+    cli.pRemote = NULL;
+    XByteBuffer_Clear(&link.txBuffer);
     DirectGate_E2E_Clear(&host);
     client_clear(&cli, &ws);
     return 0;
@@ -1043,7 +1333,8 @@ int main(void)
     if (g_nNull < 0 || XAPI_Init(&g_api, on_event, NULL) != XSTDOK) return 1;
 
     int nFailed = check_schedule() || check_lose_link() || check_link_closed() || check_resume() ||
-                  check_resume_refused() || check_service_relink() || check_probe() || check_hold() || check_parts();
+                  check_resume_refused() || check_service_relink() || check_probe() || check_hold() || check_relay_worker() ||
+                  check_parts();
 
     XAPI_Destroy(&g_api);
     close(g_nNull);

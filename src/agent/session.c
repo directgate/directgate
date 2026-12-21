@@ -814,12 +814,13 @@ int DirectGate_Session_SendDrained(directgate_session_t *pSession, uint32_t nGen
     return XAPI_CONTINUE;
 }
 
-int DirectGate_Session_SendKeepalive(directgate_session_t *pSession, const char *pAction)
+int DirectGate_Session_SendKeepalive(directgate_session_t *pSession, const char *pAction, uint32_t nSeq)
 {
     XCHECK((pSession != NULL), XAPI_DISCONNECT);
 
     xjson_obj_t *pHeader = DirectGate_Proto_BuildKeepalive(pAction, pSession->nSessionId);
     XCHECK((pHeader != NULL), xthrowr(XAPI_DISCONNECT, "Proto: Failed to build keepalive header"));
+    if (nSeq) XJSON_AddU32(pHeader, "seq", nSeq);
 
     int nStatus = DirectGate_Session_Send(pSession, pHeader, NULL, XSTDNON);
     XJSON_FreeObject(pHeader);

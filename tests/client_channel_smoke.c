@@ -89,9 +89,13 @@ void DirectGate_WebRTC_DropPending(directgate_webrtc_t *pRTC)
     pRTC->bSwapCommitted = XFALSE;
 }
 
-XSTATUS DirectGate_WebRTC_PromoteOffered(directgate_webrtc_t *pRTC)
+static int g_nReleased = -1;
+
+XSTATUS DirectGate_WebRTC_PromoteOffered(directgate_webrtc_t *pRTC, xbool_t bRelease)
 {
     if (!pRTC->bOfferer || pRTC->nPendingPeerConnectionID < 0 || !pRTC->bPendingDataOpen) return XSTDERR;
+    g_nReleased = bRelease ? 1 : 0;
+    pRTC->bOldClosed = XFALSE;
     pRTC->nSignalGeneration = pRTC->nPendingSignalGeneration;
     pRTC->nPendingPeerConnectionID = -1;
     pRTC->nPendingSignalGeneration = 0;
@@ -158,17 +162,18 @@ static void reset(void)
     g_bOfferFails = XFALSE;
     g_bPendingFails = XFALSE;
     g_bRelay = XFALSE;
+    g_nReleased = -1;
     g_sAction[0] = '\0';
 }
 
 /* A terminal's channel: kept, probed, moved to a direct route when there is one, and idle */
-static const directgate_channel_policy_t g_terminal = { XTRUE, XTRUE, XTRUE, XTRUE };
+static const directgate_channel_policy_t g_terminal = { XTRUE, XTRUE, XTRUE, XTRUE, XFALSE };
 
 /* A remote operation's: its first channel only, and moved only when the case says it may be */
-static const directgate_channel_policy_t g_remote = { XFALSE, XTRUE, XFALSE, XFALSE };
+static const directgate_channel_policy_t g_remote = { XFALSE, XTRUE, XFALSE, XFALSE, XFALSE };
 
 /* A terminal's, never probed: the moves are checked on a channel that is not pinged in its silences, check_probe's */
-static const directgate_channel_policy_t g_moving = { XTRUE, XTRUE, XTRUE, XFALSE };
+static const directgate_channel_policy_t g_moving = { XTRUE, XTRUE, XTRUE, XFALSE, XFALSE };
 
 static directgate_channel_event_t pass(const directgate_channel_policy_t *pPolicy, uint64_t nNowMs)
 {
@@ -285,6 +290,30 @@ static int check_not_kept(void)
     g_rtc.bConnected = XFALSE;
     CHECK(pass(&g_remote, 100002) == DIRECTGATE_CHANNEL_LOST && pass(&g_remote, 200000) == DIRECTGATE_CHANNEL_NONE &&
         g_nOffers == 1, "and lost, it is not offered again");
+    return 0;
+}
+
+/* A worker on the relay: kept, never probed or moved. At work, an offer that is due waits until it is idle again. */
+static int check_deferred(void)
+{
+    static const directgate_channel_policy_t busy = { XTRUE, XFALSE, XFALSE, XFALSE, XTRUE };
+    static const directgate_channel_policy_t idle = { XTRUE, XFALSE, XTRUE, XFALSE, XFALSE };
+
+    reset();
+    CHECK(DirectGate_Channel_Offer(&g_ch, 1000) == XSTDOK && g_nOffers == 1, "the first offer");
+    CHECK(pass(&busy, 16000) == DIRECTGATE_CHANNEL_NONE && g_nOffers == 1 && g_nDestroys == 1,
+        "its time runs out, and the next one, due at once, waits while the worker is at work");
+    CHECK(pass(&busy, 100000) == DIRECTGATE_CHANNEL_NONE && g_nOffers == 1, "for as long as that lasts");
+    CHECK(pass(&idle, 100001) == DIRECTGATE_CHANNEL_NONE && g_nOffers == 2 && g_ch.nGeneration == 1,
+        "then it goes, with a newer generation");
+
+    /* Up, nothing is sent on it; lost while the worker is at work, it is offered again only once it is idle */
+    g_rtc.bConnected = XTRUE;
+    CHECK(pass(&busy, 100002) == DIRECTGATE_CHANNEL_UP && g_nSent == 0, "a channel up is not probed");
+    g_rtc.bConnected = XFALSE;
+    CHECK(pass(&busy, 100003) == DIRECTGATE_CHANNEL_LOST && pass(&busy, 100004) == DIRECTGATE_CHANNEL_NONE &&
+        g_nOffers == 2, "lost while at work, it is not offered again yet");
+    CHECK(pass(&idle, 100005) == DIRECTGATE_CHANNEL_NONE && g_nOffers == 3, "but at the first pass after");
     return 0;
 }
 
@@ -433,7 +462,7 @@ static int check_drained_move(void)
     DirectGate_Channel_OnDrained(&g_ch, pDone);
     XJSON_FreeObject(pDone);
     CHECK(pass(&g_moving, 12004) == DIRECTGATE_CHANNEL_SWAPPED && !DirectGate_Channel_IsHolding(&g_ch) &&
-        g_rtc.nSignalGeneration == nGeneration, "the old channel's end is the swap, nothing lost");
+        g_rtc.nSignalGeneration == nGeneration && g_nReleased == 1, "the old channel's end is the swap, nothing lost");
 
     g_bRelay = XFALSE;
     CHECK(pass(&g_moving, 12005) == DIRECTGATE_CHANNEL_NONE && !g_ch.nUpgradeDueMs, "on the direct route it stays");
@@ -442,9 +471,9 @@ static int check_drained_move(void)
     g_bRelay = XTRUE;
     if (ready_peer(20000)) return 1;
     CHECK(pass(&g_moving, 30001) == DIRECTGATE_CHANNEL_NONE && DirectGate_Channel_IsHolding(&g_ch), "committed again");
-    CHECK(pass(&g_moving, 35000) == DIRECTGATE_CHANNEL_NONE, "the old channel has 5 s");
-    CHECK(pass(&g_moving, 35001) == DIRECTGATE_CHANNEL_SWAP_LOSSY && !DirectGate_Channel_IsHolding(&g_ch),
-        "and the move is made without its end");
+    CHECK(pass(&g_moving, 35000) == DIRECTGATE_CHANNEL_NONE, "a silent old channel has 5 s");
+    CHECK(pass(&g_moving, 35001) == DIRECTGATE_CHANNEL_SWAP_LOSSY && !DirectGate_Channel_IsHolding(&g_ch) &&
+        g_nReleased == 1, "and the move is made without its end, a terminal taking what the new channel brought");
 
     /* The background peer fails after the commit: neither channel can be trusted, the session offers anew */
     if (ready_peer(40000)) return 1;
@@ -460,6 +489,47 @@ static int check_drained_move(void)
     g_nSendStatus = XAPI_DISCONNECT;
     CHECK(pass(&g_moving, 12002) == DIRECTGATE_CHANNEL_NONE && !DirectGate_Channel_IsHolding(&g_ch) &&
         !DirectGate_WebRTC_HasPending(&g_rtc), "an unsent commit drops the peer, the session staying put");
+    return 0;
+}
+
+/* The old channel's end is waited for while it still brings something - up to its last 5 s of silence, and a minute
+   in all - and not at all once it is gone. Such a move is a lossy one: what the new channel brought meanwhile is
+   handed on to a session with nothing exact in flight, and dropped for one that has bytes on the way. */
+static int check_drain_progress(void)
+{
+    if (up_on_turn(XTRUE) || ready_peer(2000)) return 1;
+    CHECK(pass(&g_moving, 12002) == DIRECTGATE_CHANNEL_NONE && DirectGate_Channel_IsHolding(&g_ch), "committed");
+
+    DirectGate_Channel_OnHeard(&g_ch, 16000);
+    CHECK(pass(&g_moving, 20999) == DIRECTGATE_CHANNEL_NONE && DirectGate_Channel_IsHolding(&g_ch),
+        "an old channel still bringing something is waited for past 5 s");
+    CHECK(pass(&g_moving, 21000) == DIRECTGATE_CHANNEL_SWAP_LOSSY && g_nReleased == 1,
+        "until it has been silent for 5 s");
+
+    if (ready_peer(30000)) return 1;
+    uint64_t nCommitMs = 40001;
+    CHECK(pass(&g_moving, nCommitMs) == DIRECTGATE_CHANNEL_NONE && DirectGate_Channel_IsHolding(&g_ch), "committed again");
+
+    for (uint64_t nAtMs = nCommitMs + 4000; nAtMs < nCommitMs + DIRECTGATE_CHANNEL_DRAIN_MAX_MS; nAtMs += 4000)
+    {
+        DirectGate_Channel_OnHeard(&g_ch, nAtMs);
+        CHECK(pass(&g_moving, nAtMs) == DIRECTGATE_CHANNEL_NONE, "one that keeps bringing something is waited for");
+    }
+
+    DirectGate_Channel_OnHeard(&g_ch, nCommitMs + DIRECTGATE_CHANNEL_DRAIN_MAX_MS - 1);
+    CHECK(pass(&g_moving, nCommitMs + DIRECTGATE_CHANNEL_DRAIN_MAX_MS - 1) == DIRECTGATE_CHANNEL_NONE, "for a minute");
+    CHECK(pass(&g_moving, nCommitMs + DIRECTGATE_CHANNEL_DRAIN_MAX_MS) == DIRECTGATE_CHANNEL_SWAP_LOSSY,
+        "and no longer, however it goes on");
+
+    if (ready_peer(200000)) return 1;
+    directgate_channel_policy_t busy = g_moving;
+    busy.bIdle = XFALSE;
+    CHECK(pass(&busy, 210001) == DIRECTGATE_CHANNEL_NONE && pass(&busy, 210002) == DIRECTGATE_CHANNEL_NONE &&
+        DirectGate_Channel_IsHolding(&g_ch), "committed with bytes in flight");
+
+    g_rtc.bOldClosed = XTRUE;
+    CHECK(pass(&busy, 210003) == DIRECTGATE_CHANNEL_SWAP_LOSSY && g_nReleased == 0 && !g_rtc.bOldClosed &&
+        !DirectGate_Channel_IsHolding(&g_ch), "an old channel gone before its end is a lossy move at once, its bytes dropped");
     return 0;
 }
 
@@ -491,34 +561,61 @@ static int check_probe(void)
     reset();
     DirectGate_Channel_Offer(&g_ch, 1);
     g_rtc.bConnected = XTRUE;
-    CHECK(pass(&g_terminal, 1000) == DIRECTGATE_CHANNEL_UP, "up");
+    CHECK(pass(&g_terminal, 1000) == DIRECTGATE_CHANNEL_UP && g_nSent == 1 && !strcmp(g_sType, "keepalive") &&
+        !strcmp(g_sAction, "ping"), "up, and pinged at once while it is known to be good");
 
-    CHECK(pass(&g_terminal, 5999) == DIRECTGATE_CHANNEL_NONE && g_nSent == 0, "a channel heard within 5 s is not asked");
-    CHECK(pass(&g_terminal, 6000) == DIRECTGATE_CHANNEL_NONE && g_nSent == 1 && !strcmp(g_sType, "keepalive") &&
-        !strcmp(g_sAction, "ping"), "a silent one is pinged");
-    CHECK(pass(&g_terminal, 10999) == DIRECTGATE_CHANNEL_NONE && g_nSent == 1, "and has 5 s to answer");
+    CHECK(pass(&g_terminal, 5999) == DIRECTGATE_CHANNEL_NONE && g_nSent == 1, "a channel heard within 5 s is not asked");
+    CHECK(pass(&g_terminal, 6000) == DIRECTGATE_CHANNEL_NONE && g_nSent == 2 && !strcmp(g_sAction, "ping"),
+        "a silent one is pinged");
+    CHECK(pass(&g_terminal, 10999) == DIRECTGATE_CHANNEL_NONE && g_nSent == 2, "and has 5 s to answer");
 
     /* Never answered one: it may not know them, and its silence proves nothing */
     CHECK(pass(&g_terminal, 11000) == DIRECTGATE_CHANNEL_NONE && g_ch.bProbeOff && g_rtc.bConnected,
         "an agent that never answered keeps its channel");
-    CHECK(pass(&g_terminal, 60000) == DIRECTGATE_CHANNEL_NONE && g_nSent == 1, "and is not pinged again");
+    CHECK(pass(&g_terminal, 60000) == DIRECTGATE_CHANNEL_NONE && g_nSent == 2, "and is not pinged again");
 
-    /* One that answers is pinged on every silence, and a channel that stops answering is replaced */
+    /* Nor is a later channel: the agent is known by now */
+    int nOffered = g_nOffers;
+    g_rtc.bConnected = XFALSE;
+    CHECK(pass(&g_terminal, 61000) == DIRECTGATE_CHANNEL_LOST, "the silent agent's channel is lost");
+    CHECK(pass(&g_terminal, 61000) == DIRECTGATE_CHANNEL_NONE && g_nOffers == nOffered + 1, "and offered again");
+
+    int nBefore = g_nSent;
+    g_rtc.bConnected = XTRUE;
+    CHECK(pass(&g_terminal, 62000) == DIRECTGATE_CHANNEL_UP && g_nSent == nBefore && g_ch.bProbeOff,
+        "the next channel is not pinged when it comes up");
+
+    /* One that answered the first is pinged on every silence, and a channel that stops answering is replaced - however
+       busy it was before, never once needing a probe of its own */
     reset();
     DirectGate_Channel_Offer(&g_ch, 1);
     g_rtc.bConnected = XTRUE;
-    CHECK(pass(&g_terminal, 1000) == DIRECTGATE_CHANNEL_UP, "up again");
-    CHECK(pass(&g_terminal, 6000) == DIRECTGATE_CHANNEL_NONE && g_nSent == 1, "pinged");
-    DirectGate_Channel_OnPong(&g_ch, 6100);
-    CHECK(pass(&g_terminal, 11099) == DIRECTGATE_CHANNEL_NONE && g_nSent == 1 && g_ch.bProbeAnswered,
-        "answered, the channel lives");
-    CHECK(pass(&g_terminal, 11100) == DIRECTGATE_CHANNEL_NONE && g_nSent == 2, "the next silence is pinged too");
+    CHECK(pass(&g_terminal, 1000) == DIRECTGATE_CHANNEL_UP && g_nSent == 1, "up again, pinged at once");
+    DirectGate_Channel_OnPong(&g_ch, 1050);
+    CHECK(g_ch.bProbeAnswered, "the agent answers");
+
+    for (uint64_t nAtMs = 2000; nAtMs <= 30000; nAtMs += 1000)
+    {
+        DirectGate_Channel_OnHeard(&g_ch, nAtMs);
+        CHECK(pass(&g_terminal, nAtMs) == DIRECTGATE_CHANNEL_NONE && g_nSent == 1, "a busy channel is never asked");
+    }
+
+    CHECK(pass(&g_terminal, 35000) == DIRECTGATE_CHANNEL_NONE && g_nSent == 2, "the first silence is pinged");
+    DirectGate_Channel_OnPong(&g_ch, 35100);
+    CHECK(pass(&g_terminal, 40099) == DIRECTGATE_CHANNEL_NONE && g_nSent == 2, "answered, the channel lives");
+    CHECK(pass(&g_terminal, 40100) == DIRECTGATE_CHANNEL_NONE && g_nSent == 3, "the next silence is pinged too");
 
     int nOffers = g_nOffers;
-    CHECK(pass(&g_terminal, 16099) == DIRECTGATE_CHANNEL_NONE, "it has its time");
-    CHECK(pass(&g_terminal, 16100) == DIRECTGATE_CHANNEL_LOST && !g_rtc.bConnected && g_nDestroys == 1,
+    CHECK(pass(&g_terminal, 45099) == DIRECTGATE_CHANNEL_NONE, "it has its time");
+    CHECK(pass(&g_terminal, 45100) == DIRECTGATE_CHANNEL_LOST && !g_rtc.bConnected && g_nDestroys == 1,
         "unanswered, the channel is given up");
-    CHECK(pass(&g_terminal, 16100) == DIRECTGATE_CHANNEL_NONE && g_nOffers == nOffers + 1, "and offered again at once");
+    CHECK(pass(&g_terminal, 45100) == DIRECTGATE_CHANNEL_NONE && g_nOffers == nOffers + 1, "and offered again at once");
+
+    /* The agent answered already: the next channel has nothing to learn when it comes up, and waits for a silence */
+    nBefore = g_nSent;
+    g_rtc.bConnected = XTRUE;
+    CHECK(pass(&g_terminal, 46000) == DIRECTGATE_CHANNEL_UP && g_nSent == nBefore, "the next channel is not pinged at once");
+    CHECK(pass(&g_terminal, 51000) == DIRECTGATE_CHANNEL_NONE && g_nSent == nBefore + 1, "only once it is silent");
 
     /* Not probed: a remote operation's channel */
     reset();
@@ -532,8 +629,8 @@ static int check_probe(void)
 int main(void)
 {
     xlog_init("client_channel_smoke", XLOG_NONE, XFALSE);
-    int nFailed = check_guards() || check_tries() || check_not_kept() || check_upgrade_schedule() ||
-        check_transport_hint() || check_drained_move() || check_quiet_move() || check_probe();
+    int nFailed = check_guards() || check_tries() || check_not_kept() || check_deferred() || check_upgrade_schedule() ||
+        check_transport_hint() || check_drained_move() || check_drain_progress() || check_quiet_move() || check_probe();
     xlog_destroy();
     if (nFailed) return 1;
 

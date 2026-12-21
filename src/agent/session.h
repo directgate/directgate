@@ -300,7 +300,8 @@ uint32_t DirectGate_Session_GetRelayWaitMs(const directgate_session_t *pSession,
 int64_t DirectGate_Session_TestRelayLevel(const directgate_session_t *pSession, uint64_t nNowMs);
 #endif
 
-int DirectGate_Session_SendKeepalive(directgate_session_t *pSession, const char *pAction);
+/* nSeq, when not 0, goes with it: a pong carries the seq of the ping it answers */
+int DirectGate_Session_SendKeepalive(directgate_session_t *pSession, const char *pAction, uint32_t nSeq);
 int DirectGate_Session_SendErrorMsg(directgate_session_t *pSession, const char *pReason);
 
 directgate_session_mode_t DirectGate_SessionMode_FromString(const char *pMode);

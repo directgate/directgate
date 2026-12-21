@@ -407,7 +407,7 @@ static int offerer_swap(void)
     rtc.nPendingSignalGeneration = 2;
     CHECK(rtc.nPeerConnectionID >= 0 && nOldDC >= 0 && rtc.nPendingPeerConnectionID >= 0 && nNewDC >= 0, "two peers");
 
-    CHECK(DirectGate_WebRTC_PromoteOffered(&rtc) == XSTDERR, "a background channel not yet open is no swap");
+    CHECK(DirectGate_WebRTC_PromoteOffered(&rtc, XTRUE) == XSTDERR, "a background channel not yet open is no swap");
     rtc.bPendingDataOpen = XTRUE;
     CHECK(DirectGate_WebRTC_HasPending(&rtc) && !DirectGate_WebRTC_IsPendingReady(&rtc),
         "open, but not direct: not ready");
@@ -422,7 +422,7 @@ static int offerer_swap(void)
     CHECK(!strcmp(g_sData, "old-1|") && rtc.nHeldBytes == 10, "the background channel's messages are held");
     CHECK(!DirectGate_WebRTC_TakeSwapped(&rtc), "and nothing has moved");
 
-    CHECK(DirectGate_WebRTC_PromoteOffered(&rtc) == XSTDOK, "the swap");
+    CHECK(DirectGate_WebRTC_PromoteOffered(&rtc, XTRUE) == XSTDOK, "the swap");
     CHECK(rtc.nDataChannelID == nNewDC && rtc.nSignalGeneration == 2 && !DirectGate_WebRTC_HasPending(&rtc) &&
         rtc.nHeldBytes == 0 && !DirectGate_WebRTC_IsRetiring(&rtc), "the background peer is the session's, the old one gone");
     CHECK(DirectGate_WebRTC_TakeSwapped(&rtc) && !DirectGate_WebRTC_TakeSwapped(&rtc), "the swap is taken note of once");
@@ -431,7 +431,9 @@ static int offerer_swap(void)
     DirectGate_WebRTC_ProcessQueue(&rtc);
     CHECK(!strcmp(g_sData, "old-1|new-1|new-2|new-3|"), "what was held goes first, in order, then what came after");
 
-    /* The other side, not draining, closes the old channel once it moved: that close is the swap */
+    /* The old channel closes before its end mark: what it still carried may be lost, so nothing moves here. The
+       session stays up, what the new channel brings stays held, and the owner makes the move - a lossy one, which
+       drops what was held where bytes were in flight. */
     int nNextDC = -1;
     rtc.nPendingPeerConnectionID = make_peer(&nNextDC);
     rtc.nPendingDataChannelID = nNextDC;
@@ -443,9 +445,14 @@ static int offerer_swap(void)
     data_from(&rtc, nNextDC, "next-2");
     g_sData[0] = '\0';
     DirectGate_WebRTC_ProcessQueue(&rtc);
-    CHECK(rtc.nDataChannelID == nNextDC && DirectGate_WebRTC_TakeSwapped(&rtc) && !rtc.bSwapCommitted,
-        "a committed move swaps when the old channel closes");
-    CHECK(!strcmp(g_sData, "next-1|next-2|") && rtc.bConnected, "and hands over what the new channel brought, in order");
+    CHECK(rtc.bOldClosed && rtc.nDataChannelID == nNewDC && !DirectGate_WebRTC_TakeSwapped(&rtc) && rtc.bConnected &&
+        g_sData[0] == '\0' && rtc.nHeldBytes == 12, "an old channel gone before its end mark moves nothing by itself");
+
+    CHECK(DirectGate_WebRTC_PromoteOffered(&rtc, XFALSE) == XSTDOK && rtc.nDataChannelID == nNextDC && !rtc.bOldClosed &&
+        !rtc.bSwapCommitted && rtc.nHeldBytes == 0 && DirectGate_WebRTC_TakeSwapped(&rtc), "the lossy move");
+    data_from(&rtc, nNextDC, "next-3");
+    DirectGate_WebRTC_ProcessQueue(&rtc);
+    CHECK(!strcmp(g_sData, "next-3|") && rtc.bConnected, "drops what was held, and takes what comes after it");
 
     /* More than may be held: the background peer is given up, the session stays where it is */
     int nBigDC = -1;
@@ -471,7 +478,7 @@ static int offerer_swap(void)
     DirectGate_WebRTC_Clear(&rtc);
     CHECK(!DirectGate_WebRTC_HasPending(NULL) && !DirectGate_WebRTC_IsPendingReady(NULL) &&
         !DirectGate_WebRTC_TakeSwapped(NULL) && !DirectGate_WebRTC_IsRetiring(NULL) &&
-        DirectGate_WebRTC_PromoteOffered(NULL) == XSTDERR && DirectGate_WebRTC_CommitDrained(NULL, 0) == XSTDERR &&
+        DirectGate_WebRTC_PromoteOffered(NULL, XTRUE) == XSTDERR && DirectGate_WebRTC_CommitDrained(NULL, 0) == XSTDERR &&
         DirectGate_WebRTC_SendRetiring(NULL, (const uint8_t*)"x", 1) == XSTDERR, "nothing is done without a peer");
     DirectGate_WebRTC_DropPending(NULL);
     webrtc_cleanup_settled();
@@ -524,9 +531,30 @@ static int drained_commit(void)
         "a commit naming no generation moves to the background peer there is");
     DirectGate_WebRTC_ProcessQueue(&rtc);
     CHECK(DirectGate_WebRTC_IsRetiring(&rtc), "a retired channel is kept while it has time");
-    rtc.nRetiringSinceMs = XTime_GetMonoMs() - DIRECTGATE_RTC_RETIRING_MS;
+    CHECK(DirectGate_WebRTC_GetBufferedAmount(&rtc) == rtcGetBufferedAmount(nNextDC),
+        "what is paced counts the retired channel's queue too, empty here");
+
+    /* Its queue going down is its drain going on: it is kept for as long as that lasts, up to the longest drain */
+    uint64_t nNowMs = XTime_GetMonoMs();
+    rtc.nRetiringMovedMs = nNowMs - DIRECTGATE_RTC_RETIRING_MS;
+    rtc.nRetiringBuffered = INT_MAX;
     DirectGate_WebRTC_ProcessQueue(&rtc);
-    CHECK(!DirectGate_WebRTC_IsRetiring(&rtc) && rtc.nDataChannelID == nNextDC, "and closed once that is up");
+    CHECK(DirectGate_WebRTC_IsRetiring(&rtc) && rtc.nRetiringBuffered < INT_MAX && rtc.nRetiringMovedMs >= nNowMs,
+        "a retired channel whose queue went down drains on");
+
+    rtc.nRetiringSinceMs = XTime_GetMonoMs() - DIRECTGATE_RTC_RETIRING_MAX_MS;
+    rtc.nRetiringBuffered = INT_MAX;
+    DirectGate_WebRTC_ProcessQueue(&rtc);
+    CHECK(!DirectGate_WebRTC_IsRetiring(&rtc) && rtc.nDataChannelID == nNextDC, "and goes once the longest drain is up");
+
+    /* One whose queue stopped going down is let go after a while */
+    rtc.nRetiringPeerConnectionID = make_peer(&rtc.nRetiringDataChannelID);
+    rtc.nRetiringSinceMs = XTime_GetMonoMs();
+    rtc.nRetiringMovedMs = rtc.nRetiringSinceMs - DIRECTGATE_RTC_RETIRING_MS;
+    rtc.nRetiringBuffered = 0;
+    DirectGate_WebRTC_ProcessQueue(&rtc);
+    CHECK(!DirectGate_WebRTC_IsRetiring(&rtc) && rtc.nDataChannelID == nNextDC && rtc.bConnected,
+        "one whose queue stopped going down is let go");
 
     /* A move while one still drains: the earlier retired peer goes, the newer takes its place */
     int nLastDC = -1;
@@ -537,6 +565,7 @@ static int drained_commit(void)
     rtc.bPendingDirect = XTRUE;
     rtc.nRetiringPeerConnectionID = make_peer(&rtc.nRetiringDataChannelID);
     rtc.nRetiringSinceMs = XTime_GetMonoMs();
+    rtc.nRetiringMovedMs = rtc.nRetiringSinceMs;
     CHECK(DirectGate_WebRTC_CommitDrained(&rtc, 4) == XSTDOK && rtc.nRetiringDataChannelID == nNextDC,
         "one retiring peer at a time");
 
@@ -544,6 +573,9 @@ static int drained_commit(void)
     DirectGate_WebRTC_OnStateChange(rtc.nRetiringPeerConnectionID, RTC_CONNECTED, &rtc);
     DirectGate_WebRTC_ProcessQueue(&rtc);
     CHECK(DirectGate_WebRTC_IsRetiring(&rtc), "a retired peer still connected drains on");
+    DirectGate_WebRTC_OnStateChange(rtc.nRetiringPeerConnectionID, RTC_DISCONNECTED, &rtc);
+    DirectGate_WebRTC_ProcessQueue(&rtc);
+    CHECK(DirectGate_WebRTC_IsRetiring(&rtc), "and so does one whose ICE stopped for a moment");
     DirectGate_WebRTC_OnStateChange(rtc.nRetiringPeerConnectionID, RTC_FAILED, &rtc);
     DirectGate_WebRTC_ProcessQueue(&rtc);
     CHECK(!DirectGate_WebRTC_IsRetiring(&rtc) && rtc.nDataChannelID == nLastDC && rtc.bConnected,

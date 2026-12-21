@@ -65,6 +65,10 @@
 /* An attempt that has not brought the session back on a new link in this long is given up for the next one */
 #define DIRECTGATE_CLIENT_RELINK_ATTEMPT_MS     15000ULL
 
+/* A worker on the relay moves to a channel once the agent answers the ping sent behind all it put there. One left
+   unanswered this long - an agent that does not echo its seq - has the channel offered afresh while it is idle. */
+#define DIRECTGATE_CLIENT_MARK_MS               10000ULL
+
 /* Whether the relay connect returns before its TCP connect and TLS handshake are done, as on the agent: only where
    both halves are known to hold. Elsewhere a new link holds the loop for its connect. */
 #ifdef __linux__
@@ -232,6 +236,16 @@ typedef struct directgate_client_ctx_ {
 
     /* This process is the worker: the connection is kept for operations that other dg runs attach. Owned by main. */
     directgate_worker_t *pWorker;
+
+    /* A worker that took the relay offers a channel again while it is idle, and moves to one that came up once the
+       device has taken all it sent on the relay: the offer, or a marked ping, went out behind it (ServiceRelayWorker) */
+    uint32_t nOfferLetIn;           /* The worker's operations let in when the channel was last offered */
+    xbool_t bOfferLetIn;            /* ... counted: an offer went out since it took the relay */
+    uint32_t nPingSeq;              /* The last marked ping's seq */
+    uint32_t nMarkSeq;              /* The marked ping out, 0 when none is */
+    uint32_t nMarkLetIn;            /* The worker's operations let in when it went */
+    uint64_t nMarkMs;
+    xbool_t bMarkAnswered;          /* The agent's pong for it came, on either route */
     const uint8_t *pMessage;        /* The message being dispatched, whole: what goes on to the operation attached */
     size_t nMessage;
     xbool_t bNoSessions;            /* The device's agent takes one operation per connection */
@@ -644,6 +658,15 @@ static int DirectGate_Client_FlushHeld(directgate_ctx_t *pCli)
     xbyte_buffer_t held = pCli->held;
     XByteBuffer_Init(&pCli->held, XSTDNON, XFALSE);
 
+    /* An operation that started on the channel goes on over it or not at all: with the channel gone, what it held
+       would reach the device by the relay, behind a gap - it ends instead (ServiceRemote), and this goes with it */
+    if (pCli->bChannelUsed && pCli->pRemote != NULL && !DirectGate_WebRTC_IsConnected(&pCli->webrtc))
+    {
+        xlogd("RTC: Dropped what waited for a move that lost the channel: bytes(%zu)", held.nUsed);
+        XByteBuffer_Clear(&held);
+        return XAPI_CONTINUE;
+    }
+
     size_t nOffset = 0;
     size_t nCount = 0;
     int nStatus = XAPI_CONTINUE;
@@ -1039,6 +1062,15 @@ static int DirectGate_Client_BeginRemote(directgate_ctx_t *pCli)
     return XAPI_CONTINUE;
 }
 
+/* The agent is told that no data channel carries the session: its bulk data takes the relay at once, not after a wait */
+static int DirectGate_Client_SendUnavailable(directgate_ctx_t *pCli)
+{
+    xjson_obj_t *pHeader = DirectGate_Proto_BuildWebRTC("unavailable", pCli->nSessionId);
+    int nStatus = pHeader != NULL ? DirectGate_Client_SendMsg(pCli, pHeader, NULL, 0) : XAPI_DISCONNECT;
+    XJSON_FreeObject(pHeader);
+    return nStatus;
+}
+
 /* WebRTC proved impossible: the agent is told so - its own wait ends there - and the operation takes the relay. The
    peer connection goes, so that a channel opening late cannot split the operation across two transports. */
 static int DirectGate_Client_UseRelay(directgate_ctx_t *pCli, const char *pReason)
@@ -1048,11 +1080,7 @@ static int DirectGate_Client_UseRelay(directgate_ctx_t *pCli, const char *pReaso
     pCli->bRelayOnly = XTRUE;
     DirectGate_WebRTC_Destroy(&pCli->webrtc);
 
-    xjson_obj_t *pHeader = DirectGate_Proto_BuildWebRTC("unavailable", pCli->nSessionId);
-    int nStatus = pHeader != NULL ? DirectGate_Client_SendMsg(pCli, pHeader, NULL, 0) : XAPI_DISCONNECT;
-    XJSON_FreeObject(pHeader);
-
-    if (nStatus < 0)
+    if (DirectGate_Client_SendUnavailable(pCli) < 0)
     {
         g_bFinish = XTRUE;
         return XAPI_DISCONNECT;
@@ -1231,9 +1259,14 @@ static int DirectGate_Client_HandleAuthMsg(directgate_ctx_t *pCli, directgate_pk
         return XAPI_DISCONNECT;
     }
 
-    /* The answer to a resume, and nothing a sign-in would take */
-    if (pCli->eRelink == DIRECTGATE_RELINK_RESUME && !pCli->bRelinkFresh)
-        return DirectGate_Client_HandleResumed(pCli, pMsg);
+    /* The answer to a resume, and nothing a sign-in would take. Its session may be given up already - the channel went
+       while the answer was on its way, and the link it comes on is closed at the next pass: then it answers nothing. */
+    if (pCli->eRelink == DIRECTGATE_RELINK_RESUME)
+    {
+        if (!pCli->bRelinkFresh) return DirectGate_Client_HandleResumed(pCli, pMsg);
+        xlogn("The answer to a resume given up is dropped: sid(%u)", pMsg->header.nSessionId);
+        return XAPI_CONTINUE;
+    }
 
     /* What the agent said of the session: whether it may be resumed on a new relay link once its own is lost */
     if (xstrused(pAuth->pAction) && xstrcmp(pAuth->pAction, "result"))
@@ -1404,9 +1437,11 @@ static int DirectGate_Client_HandleWebRTCMsg(directgate_ctx_t *pCli, directgate_
     }
     else if (xstrcmp(pRtc->pAction, "unavailable"))
     {
-        /* The agent cannot set WebRTC up for this session: an operation waiting for a channel takes the relay */
+        /* The agent cannot set WebRTC up for this session: an operation waiting for a channel takes the relay, and a
+           worker on it drops the peer it offered, with what that peer holds of STUN and TURN */
         DirectGate_Channel_SetUnavailable(&pCli->channel);
         if (pCli->bChannelWait) return DirectGate_Client_UseRelay(pCli, "the agent cannot set it up");
+        if (pCli->bRelayOnly) DirectGate_WebRTC_Destroy(&pCli->webrtc);
     }
     else if (xstrcmp(pRtc->pAction, "transport"))
     {
@@ -1507,6 +1542,10 @@ static int DirectGate_Client_HandleDataMsg(directgate_ctx_t *pCli, directgate_pk
 static int DirectGate_Client_HandleKeepaliveMsg(directgate_ctx_t *pCli, directgate_pkg_t *pMsg, const char *pTransport)
 {
     directgate_pkg_keepalive_t *pKA = (directgate_pkg_keepalive_t*)pMsg->pPackage;
+
+    /* The answer to a worker's marked ping: the agent took everything sent on the relay before it */
+    if (pCli != NULL && pKA != NULL && pCli->nMarkSeq && xstrcmp(pKA->pAction, "pong") &&
+        XJSON_GetU32(XJSON_GetObject(pMsg->jsonHeader.pRootObj, "seq")) == pCli->nMarkSeq) pCli->bMarkAnswered = XTRUE;
 
     /* The answer to a channel probe */
     if (pCli != NULL && pKA != NULL && xstrused(pKA->pAction) && xstrcmp(pKA->pAction, "pong") && xstrcmp(pTransport, "WebRTC"))
@@ -3029,22 +3068,126 @@ static xbool_t DirectGate_Client_IsIdle(const directgate_ctx_t *pCli)
     return DirectGate_Forward_IsIdle(pCli->pRemote);
 }
 
+/* A worker that took the relay: it serves operations there, and offers a data channel again while it is idle */
+static xbool_t DirectGate_Client_IsRelayWorker(const directgate_ctx_t *pCli)
+{
+    const directgate_worker_t *pWorker = pCli->pWorker;
+    return (pWorker != NULL && pWorker->bOpen && !pWorker->bOver && pCli->bRelayOnly && !pCli->channel.bUnavailable) ?
+        XTRUE : XFALSE;
+}
+
+static void DirectGate_Client_ClearMark(directgate_ctx_t *pCli)
+{
+    pCli->nMarkSeq = 0;
+    pCli->nMarkLetIn = 0;
+    pCli->nMarkMs = 0;
+    pCli->bMarkAnswered = XFALSE;
+}
+
+/* A ping on the relay behind all the worker sent there: an agent that has taken it all answers it with its seq */
+static int DirectGate_Client_SendMark(directgate_ctx_t *pCli, uint64_t nNowMs)
+{
+    xjson_obj_t *pHeader = DirectGate_Proto_BuildKeepalive("ping", pCli->nSessionId);
+    XCHECK((pHeader != NULL), XAPI_DISCONNECT);
+
+    if (++pCli->nPingSeq == 0) pCli->nPingSeq = 1;
+    XJSON_AddU32(pHeader, "seq", pCli->nPingSeq);
+
+    int nStatus = DirectGate_Client_SendMsg(pCli, pHeader, NULL, 0);
+    XJSON_FreeObject(pHeader);
+    if (nStatus < 0) return XAPI_DISCONNECT;
+
+    xlogd("RTC: Asking the agent whether it has taken all sent on the relay: seq(%u)", pCli->nPingSeq);
+    pCli->nMarkSeq = pCli->nPingSeq;
+    pCli->nMarkLetIn = pCli->pWorker->nLetIn;
+    pCli->nMarkMs = nNowMs;
+    pCli->bMarkAnswered = XFALSE;
+    return XAPI_CONTINUE;
+}
+
+/*
+    A worker that took the relay offers a channel again while nothing is attached, and moves to one that came up once
+    the agent has taken all it sent on the relay: a message on the channel could overtake that tail. The offer marks
+    it when no operation was let in after it; else a ping does, whose seq the agent's pong carries back. Until then the
+    worker sends on the relay, and the agent may answer on the channel - an operation attached when it goes, goes too.
+*/
+static int DirectGate_Client_ServiceRelayWorker(directgate_ctx_t *pCli, const directgate_channel_policy_t *pPolicy,
+                                                directgate_channel_event_t eEvent, uint32_t nGeneration, uint64_t nNowMs)
+{
+    directgate_worker_t *pWorker = pCli->pWorker;
+    directgate_channel_t *pChannel = &pCli->channel;
+
+    /* An offer went out behind all sent so far. Until its channel is up, the agent's bulk data takes the relay at once. */
+    if (pChannel->nGeneration != nGeneration)
+    {
+        pCli->nOfferLetIn = pWorker->nLetIn;
+        pCli->bOfferLetIn = XTRUE;
+        DirectGate_Client_ClearMark(pCli);
+        return DirectGate_Client_SendUnavailable(pCli) < 0 ? XAPI_DISCONNECT : XAPI_CONTINUE;
+    }
+
+    if (eEvent == DIRECTGATE_CHANNEL_LOST)
+    {
+        if (pWorker->pLink != NULL) DirectGate_Worker_End(pWorker, "the peer-to-peer connection was lost");
+        DirectGate_Client_ClearMark(pCli);
+        DirectGate_Client_ProbeRelay(pCli, nNowMs, XTRUE);
+        return DirectGate_Client_SendUnavailable(pCli) < 0 ? XAPI_DISCONNECT : XAPI_CONTINUE;
+    }
+
+    if (!pChannel->bUp || pWorker->pLink != NULL || pWorker->pWaiting != NULL) return XAPI_CONTINUE;
+    xbool_t bClean = (pCli->bOfferLetIn && pCli->nOfferLetIn == pWorker->nLetIn) ? XTRUE : XFALSE;
+
+    if (!bClean)
+    {
+        if (!pCli->nMarkSeq || pCli->nMarkLetIn != pWorker->nLetIn) return DirectGate_Client_SendMark(pCli, nNowMs);
+        if (!pCli->bMarkAnswered && nNowMs - pCli->nMarkMs < DIRECTGATE_CLIENT_MARK_MS) return XAPI_CONTINUE;
+
+        /* An agent that does not echo the seq: the channel is taken as lost in this pass, while nothing is attached,
+           and offered afresh - the new offer is the mark then */
+        if (!pCli->bMarkAnswered)
+        {
+            xlogn("RTC: The agent left the mark unanswered, the channel is offered afresh: seq(%u)", pCli->nMarkSeq);
+            DirectGate_Client_ClearMark(pCli);
+            DirectGate_WebRTC_Destroy(&pCli->webrtc);
+            DirectGate_Channel_Service(pChannel, pPolicy, nNowMs);
+            return DirectGate_Client_SendUnavailable(pCli) < 0 ? XAPI_DISCONNECT : XAPI_CONTINUE;
+        }
+    }
+
+    /* From here what the worker sends takes the channel, and losing it ends the worker as it would one started there */
+    xlogn("RTC: The kept connection moves to the data channel: generation(%u), turn(%d), marked(%d)",
+        pChannel->nGeneration, (DirectGate_WebRTC_IsRelay(&pCli->webrtc) || pChannel->bAgentTurn) ? 1 : 0, !bClean);
+
+    pCli->bRelayOnly = XFALSE;
+    pCli->bChannelUsed = XTRUE;
+    pCli->bOfferLetIn = XFALSE;
+    DirectGate_Client_ClearMark(pCli);
+    return XAPI_CONTINUE;
+}
+
 /* Every pass of a signed-in session: the data channel kept, offered again, and moved to a direct route */
 static int DirectGate_Client_ServiceChannel(directgate_ctx_t *pCli, uint64_t nNowMs)
 {
-    XCHECK_NL((pCli->bAuthDone && pCli->channel.bOffered && !pCli->bRelayOnly), XAPI_CONTINUE);
+    xbool_t bRelayWorker = DirectGate_Client_IsRelayWorker(pCli);
+    XCHECK_NL((pCli->bAuthDone && pCli->channel.bOffered && (!pCli->bRelayOnly || bRelayWorker)), XAPI_CONTINUE);
     directgate_remote_t *pRemote = pCli->pRemote;
 
-    /* A terminal keeps its channel; an operation started on the relay stays on it, and so does a link being made again */
+    /* A terminal keeps its channel; an operation started on the relay stays on it, and so does a link being made again.
+       A worker on the relay keeps offering one, but only while nothing is attached to it or waiting to be. */
     directgate_channel_policy_t policy;
     memset(&policy, 0, sizeof(policy));
-    policy.bKeep = (pRemote == NULL && !pCli->bAddKeyMode) ? XTRUE : XFALSE;
-    policy.bProbe = policy.bKeep;
+    policy.bProbe = (pRemote == NULL && !pCli->bAddKeyMode) ? XTRUE : XFALSE;
+    policy.bKeep = (policy.bProbe || bRelayWorker) ? XTRUE : XFALSE;
+    policy.bDefer = (bRelayWorker && (pCli->pWorker->pLink != NULL || pCli->pWorker->pWaiting != NULL)) ? XTRUE : XFALSE;
     policy.bIdle = DirectGate_Client_IsIdle(pCli);
     policy.bUpgrade = (pCli->eRelink == DIRECTGATE_RELINK_NONE && DirectGate_Client_RelayUsable(pCli) &&
                        !pCli->bChannelWait && (pRemote == NULL || pCli->bChannelUsed)) ? XTRUE : XFALSE;
 
-    switch (DirectGate_Channel_Service(&pCli->channel, &policy, nNowMs))
+    uint32_t nGeneration = pCli->channel.nGeneration;
+    directgate_channel_event_t eEvent = DirectGate_Channel_Service(&pCli->channel, &policy, nNowMs);
+    if (bRelayWorker) return DirectGate_Client_ServiceRelayWorker(pCli, &policy, eEvent, nGeneration, nNowMs);
+
+    switch (eEvent)
     {
         case DIRECTGATE_CHANNEL_SWAP_LOSSY:
         {

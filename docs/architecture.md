@@ -82,7 +82,7 @@ The target sockets live on the agent's event loop like every other socket, so a 
 
 `dg` keeps one session the way the workspace does: the data channel preferred, the relay a fallback that does not end the session when it drops. Two modules carry that, both driven from the event loop's every pass, neither blocking it:
 
-- `src/client/channel.c` - the data channel on the offering side: the tries and the rounds after a failed one, the move from TURN to a direct route through a background peer (lossless with an agent that drains the old channel), and the probe of a silent channel.
+- `src/client/channel.c` - the data channel on the offering side: the tries and the rounds after a failed one, the move from TURN to a direct route through a background peer (lossless with an agent that drains the old channel), and the probe of a silent channel. A worker that took the relay defers its offers while an operation is attached; `client.c` moves it to a channel once the agent has taken all it sent on the relay.
 - `src/client/relink.c` - what a new relay link needs before it is made: the access token renewed when it is near its end, the relay's connect envelope, and the relay host's address - on a thread of its own, so the session goes on over its channel meanwhile. The link itself is made, resumed and probed in `client.c`.
 
 See [the protocol](../../docs/protocol.md#dg-keeps-its-session) for the rules and [WebRTC](webrtc.md#fallback) for the channel's numbers.

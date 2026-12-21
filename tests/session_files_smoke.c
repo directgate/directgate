@@ -570,7 +570,7 @@ int main(void)
     /* Before E2E is derived the session sends in the clear; that is the state
        the auth handshake itself runs in. */
     {
-        CHECK(DirectGate_Session_SendKeepalive(fix.pSession, "ping") >= 0,
+        CHECK(DirectGate_Session_SendKeepalive(fix.pSession, "ping", 0) >= 0,
             "send a keepalive ping");
 
         directgate_pkg_t pkg;
@@ -654,7 +654,7 @@ int main(void)
 
     /* A sealed answer round-trips through the peer context. */
     {
-        CHECK(DirectGate_Session_SendKeepalive(fix.pSession, "ping") >= 0,
+        CHECK(DirectGate_Session_SendKeepalive(fix.pSession, "ping", 0) >= 0,
             "send an encrypted keepalive");
 
         directgate_pkg_t pkg;

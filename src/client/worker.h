@@ -237,6 +237,7 @@ typedef struct directgate_worker_ {
     xapi_session_t *pLink;                  /* The operation attached */
     xapi_session_t *pWaiting;               /* One to be attached once the device has answered */
     uint32_t nPeers;
+    uint32_t nLetIn;                        /* Operations let in so far: one that came and went unseen still counts */
 
     xbool_t bBound;                         /* The socket's name is this worker's to remove */
     xbool_t bOpen;                          /* The connection is up: operations are taken */

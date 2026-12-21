@@ -182,16 +182,20 @@ typedef struct directgate_webrtc_ {
     char sPendingAudioMid[DIRECTGATE_RTC_VIDEO_MID_SIZE];
 
     /* The peer a drained swap retired (answering side): its data channel still carries what was queued in it, then
-       the end mark, and goes once the other side closes it, its peer fails, or DIRECTGATE_RTC_RETIRING_MS passed */
+       the end mark. It goes once the other side closes it or its peer fails, once its queue has not gone down for
+       DIRECTGATE_RTC_RETIRING_MS, and DIRECTGATE_RTC_RETIRING_MAX_MS after the swap whatever it still holds. */
     int nRetiringPeerConnectionID;
     int nRetiringDataChannelID;
-    uint64_t nRetiringSinceMs;
+    int nRetiringBuffered;          /* Its queue when it last went down */
+    uint64_t nRetiringSinceMs;      /* The swap */
+    uint64_t nRetiringMovedMs;      /* The last time its queue went down */
 
     /* The offering side (dg): it makes the offers and the background peer is its own. What that peer's channel
        brings before the swap is held, and handed on only once the old channel's last message has been: nothing
        sent after the swap overtakes what was sent before it. */
     xbool_t bOfferer;
-    xbool_t bSwapCommitted;     /* The commit went out: the old channel's end (its mark, or its close) is the swap */
+    xbool_t bSwapCommitted;     /* The commit went out: the old channel's end mark is the swap */
+    xbool_t bOldClosed;         /* The old channel closed before its end mark: the swap can only be a lossy one */
     xbool_t bSwapped;           /* The swap happened and its owner has not taken note yet (TakeSwapped) */
     size_t nHeldBytes;
     directgate_webrtc_event_t *pHeldHead;
@@ -218,9 +222,10 @@ XSTATUS DirectGate_WebRTC_CreateOffer(directgate_webrtc_t *pRTC);
 XSTATUS DirectGate_WebRTC_HandleAnswer(directgate_webrtc_t *pRTC, const char *pSdp);
 XSTATUS DirectGate_WebRTC_ApplyAnswer(directgate_webrtc_t *pRTC, const char *pSdp, uint32_t nGeneration);
 
-/* The offering side's background peer: STUN only, its channel's messages held until PromoteOffered */
+/* The offering side's background peer: STUN only, its channel's messages held until PromoteOffered,
+   which hands them on (bRelease) or drops them - after a lossy move they would be bytes out of place */
 XSTATUS DirectGate_WebRTC_CreatePendingOffer(directgate_webrtc_t *pRTC, uint32_t nGeneration);
-XSTATUS DirectGate_WebRTC_PromoteOffered(directgate_webrtc_t *pRTC);
+XSTATUS DirectGate_WebRTC_PromoteOffered(directgate_webrtc_t *pRTC, xbool_t bRelease);
 xbool_t DirectGate_WebRTC_HasPending(const directgate_webrtc_t *pRTC);
 xbool_t DirectGate_WebRTC_IsPendingReady(const directgate_webrtc_t *pRTC);
 xbool_t DirectGate_WebRTC_TakeSwapped(directgate_webrtc_t *pRTC);

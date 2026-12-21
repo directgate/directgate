@@ -116,7 +116,7 @@ void DirectGate_Channel_OnDrained(directgate_channel_t *pChannel, xjson_obj_t *p
     XCHECK_VOID((pChannel != NULL && pChannel->pRTC != NULL));
     uint32_t nGeneration = DirectGate_Channel_Generation(pHeader);
     XCHECK_VOID_NL((pChannel->nCommitGeneration && nGeneration == pChannel->nCommitGeneration));
-    DirectGate_WebRTC_PromoteOffered(pChannel->pRTC);
+    DirectGate_WebRTC_PromoteOffered(pChannel->pRTC, XTRUE);
 }
 
 void DirectGate_Channel_SetUnavailable(directgate_channel_t *pChannel)
@@ -211,7 +211,7 @@ static directgate_channel_event_t DirectGate_Channel_Commit(directgate_channel_t
         return DIRECTGATE_CHANNEL_NONE;
     }
 
-    XCHECK_NL((DirectGate_WebRTC_PromoteOffered(pRTC) == XSTDOK), DIRECTGATE_CHANNEL_NONE);
+    XCHECK_NL((DirectGate_WebRTC_PromoteOffered(pRTC, XTRUE) == XSTDOK), DIRECTGATE_CHANNEL_NONE);
     DirectGate_WebRTC_TakeSwapped(pRTC);
     return DIRECTGATE_CHANNEL_SWAPPED;
 }
@@ -337,7 +337,7 @@ static void DirectGate_Channel_Retry(directgate_channel_t *pChannel, const direc
         }
     }
 
-    if (!pPolicy->bKeep || !pChannel->nRecoveryMs || nNowMs < pChannel->nRecoveryMs) return;
+    if (!pPolicy->bKeep || pPolicy->bDefer || !pChannel->nRecoveryMs || nNowMs < pChannel->nRecoveryMs) return;
     if (DirectGate_Channel_Offer(pChannel, nNowMs) != XSTDOK)
         pChannel->nRecoveryMs = nNowMs + DirectGate_Channel_RecoveryDelay(pChannel->nRecoveryRound++);
     else xlogn("RTC: P2P offer sent again: generation(%u)", pChannel->nGeneration);
@@ -374,11 +374,19 @@ directgate_channel_event_t DirectGate_Channel_Service(directgate_channel_t *pCha
             return DIRECTGATE_CHANNEL_LOST;
         }
 
-        if (nNowMs - pChannel->nCommitMs < DIRECTGATE_CHANNEL_DRAIN_MS) return DIRECTGATE_CHANNEL_NONE;
-        xlogw("RTC: The old channel's end never came, moving without it: generation(%u)", pChannel->nCommitGeneration);
+        /* The old channel drains for as long as it brings something: what it brings is dispatched, so a channel
+           heard from lately is one still at it. One silent for long, one gone, or one past the cap is not waited for. */
+        uint64_t nLastMs = pChannel->nHeardMs > pChannel->nCommitMs ? pChannel->nHeardMs : pChannel->nCommitMs;
+        if (!pRTC->bOldClosed && nNowMs - nLastMs < DIRECTGATE_CHANNEL_DRAIN_MS &&
+            nNowMs - pChannel->nCommitMs < DIRECTGATE_CHANNEL_DRAIN_MAX_MS) return DIRECTGATE_CHANNEL_NONE;
 
+        xlogw("RTC: The old channel's end never came, moving without it: generation(%u), closed(%d), drainMs(%llu)",
+            pChannel->nCommitGeneration, pRTC->bOldClosed, (unsigned long long)(nNowMs - pChannel->nCommitMs));
+
+        /* What the new channel brought meanwhile is handed on only where nothing exact is in flight: past a gap, it
+           would be bytes out of place, and the operation that had them ends instead (DIRECTGATE_CHANNEL_SWAP_LOSSY) */
         pChannel->nCommitGeneration = 0;
-        DirectGate_WebRTC_PromoteOffered(pRTC);
+        DirectGate_WebRTC_PromoteOffered(pRTC, pPolicy->bIdle);
         DirectGate_WebRTC_TakeSwapped(pRTC);
         pChannel->bAgentTurn = XFALSE;
         pChannel->nHeardMs = nNowMs;
@@ -396,6 +404,15 @@ directgate_channel_event_t DirectGate_Channel_Service(directgate_channel_t *pCha
             pChannel->nRecoveryRound = 0;
             pChannel->nHeardMs = nNowMs;
             pChannel->nProbeMs = 0;
+
+            /* The first probe goes at once, while the channel is known to be good: the agent's answer is what makes
+               its later silence on the channel mean a dead channel (DirectGate_Channel_Probe) */
+            if (pPolicy->bProbe && !pChannel->bProbeAnswered && !pChannel->bProbeOff)
+            {
+                pChannel->nProbeMs = nNowMs;
+                DirectGate_Channel_Signal(pChannel, DirectGate_Proto_BuildKeepalive("ping", 0));
+            }
+
             return DIRECTGATE_CHANNEL_UP;
         }
 
