@@ -874,11 +874,12 @@ static int check_forwarding(int nTarget, uint16_t nTargetPort)
 /* --- dg's log ------------------------------------------------------------------------------------------------- */
 
 static xbyte_buffer_t g_log;                /* What dg logged, each line as the log has it */
+static uint32_t g_nLogFlags;                /* The levels it logged them at */
 
 static int capture_log(const char *pLog, size_t nLength, xlog_flag_t eFlag, void *pCtx)
 {
-    (void)eFlag;
     (void)pCtx;
+    g_nLogFlags |= (uint32_t)eFlag;
     XByteBuffer_Add(&g_log, (const uint8_t*)pLog, nLength);
     return 0; /* Nothing of it on the test's own screen */
 }
@@ -892,6 +893,7 @@ static void log_on(uint16_t nFlags)
     xlog_stderr(XTRUE);
     XLog_CallbackSet(capture_log, NULL);
     XByteBuffer_Init(&g_log, XSTDNON, XFALSE);
+    g_nLogFlags = 0;
 }
 
 static void log_off(void)
@@ -926,6 +928,7 @@ static int check_log_words(void)
     DirectGate_Remote_Say(&rem, XTRUE, "dg: one\n\ndg: two", 16);
     CHECK(count_of(&g_log, "\n") == 2 && has(&g_log, "dg: one\n") && has(&g_log, "dg: two\n"),
         "each line of dg's words is a line of the log, an empty one none, the last one without its line end too");
+    CHECK(g_nLogFlags == XLOG_NOTE, "a note of it, tagged as the steps around it are");
 
     /* stdout here is not the terminal the log is on: a program may read it */
     char sText[64];

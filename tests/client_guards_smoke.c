@@ -400,8 +400,8 @@ static int check_forward_route(void)
     CHECK(pData != NULL, "a forward data header");
 
     cli.bChannelUsed = XTRUE;
-    CHECK(DirectGate_Client_Transfer_SendCb(pData, (const uint8_t*)"x", 1, &cli) == XSTDERR && ws.txBuffer.nUsed == 0,
-        "a forward that started on the channel fails once it is gone, with nothing given to the relay");
+    CHECK(DirectGate_Client_Transfer_SendCb(pData, (const uint8_t*)"x", 1, &cli) == XSTDOK && ws.txBuffer.nUsed == 0,
+        "a forward that started on the channel gives nothing to the relay once it is gone: it is lost with the channel");
 
     cli.bChannelUsed = XFALSE;
     DirectGate_Client_Transfer_SendCb(pData, (const uint8_t*)"x", 1, &cli);

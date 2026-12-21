@@ -799,12 +799,20 @@ static int DirectGate_Client_Transfer_SendCb(xjson_obj_t *pHeader, const uint8_t
 
     /* Forwarded streams that started on the data channel go over it or not at all: carried by the relay once the
        channel went, a message could reach the device ahead of bytes lost with the channel - a hole in a stream,
-       or an end of file that cuts it short unnoticed. The agent holds its side to the same rule. */
-    if (pCli->bChannelUsed && pCli->pRemote != NULL && pCli->pRemote->pForward != NULL &&
-        !DirectGate_WebRTC_IsConnected(&pCli->webrtc)) return XSTDERR;
+       or an end of file that cuts it short unnoticed. The agent holds its side to the same rule. What is sent
+       once the channel went is lost with it, and fails nothing: the next pass resets the streams it was for,
+       and the forward goes on with a new session (DirectGate_Client_ServiceRemote). */
+    xbool_t bPinned = (pCli->bChannelUsed && pCli->pRemote != NULL && pCli->pRemote->pForward != NULL) ? XTRUE : XFALSE;
+    if (bPinned && !DirectGate_WebRTC_IsConnected(&pCli->webrtc)) return XSTDOK;
 
     int nStatus = DirectGate_Client_SendMsg(pCli, pHeader, pPayload, nLen);
-    return (nStatus >= 0) ? XSTDOK : XSTDERR;
+    if (nStatus >= 0) return XSTDOK;
+    if (!bPinned) return XSTDERR;
+
+    /* The channel closed under the send, ahead of its word that it did: the same loss.
+       A send that failed on a channel still open fails the forward. */
+    DirectGate_WebRTC_NoteSendFailure(&pCli->webrtc);
+    return DirectGate_WebRTC_IsConnected(&pCli->webrtc) ? XSTDERR : XSTDOK;
 }
 
 /* WebRTC signaling callback: parse enqueued JSON string and relay via unified send */

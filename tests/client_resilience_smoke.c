@@ -1235,6 +1235,55 @@ static int check_relay_worker(void)
     return 0;
 }
 
+/* A forward on its data channel sends as the channel goes - the send fails, or the channel is gone already: what it
+   sent is lost with the channel and fails nothing. The next pass resets the streams and signs in afresh. */
+static int check_forward_send_lost(void)
+{
+    directgate_ctx_t cli;
+    directgate_e2e_t host;
+    directgate_remote_req_t req;
+    directgate_remote_t fwd;
+    xapi_session_t ws;
+
+    CHECK(forward_listen(&fwd, &req), "a forward that listens");
+    client_init(&cli, &ws);
+    CHECK(signed_in(&cli, &host), "a session's keys");
+    cli.pRemote = &fwd;
+    cli.bChannelUsed = XTRUE;
+
+    xjson_obj_t *pHeader = DirectGate_Proto_BuildForward("data", 1, OLD_SID);
+    CHECK(pHeader != NULL, "a stream's bytes to send");
+
+    /* The channel's own word that it closed has not come yet: the send meets the close */
+    CHECK(DirectGate_Client_Transfer_SendCb(pHeader, (const uint8_t*)"x", 1, &cli) == XSTDOK &&
+          !DirectGate_WebRTC_IsConnected(&cli.webrtc), "a send the closed channel failed is the channel's loss, not an error");
+    CHECK(DirectGate_Client_Transfer_SendCb(pHeader, (const uint8_t*)"y", 1, &cli) == XSTDOK && !ws.txBuffer.nUsed,
+        "and what is sent after it goes nowhere: none of it to the relay");
+    CHECK(!g_bFinish && !DirectGate_Remote_IsDone(&fwd) && DirectGate_Forward_IsListening(&fwd), "the forward goes on");
+
+    CHECK(DirectGate_Client_ServiceRemote(&cli) == XAPI_CONTINUE && !g_bFinish && !cli.bAuthDone && cli.bDropLink &&
+          cli.eRelink == DIRECTGATE_RELINK_WAIT && DirectGate_Forward_IsListening(&fwd),
+        "the next pass takes the loss: the session is dropped, a new one is on its way, the listener kept");
+    DirectGate_E2E_Clear(&host);
+    client_clear(&cli, &ws);
+
+    /* On the relay, a send that fails is the forward's failure, as it was */
+    client_init(&cli, &ws);
+    CHECK(signed_in(&cli, &host), "a session's keys");
+    cli.pRemote = &fwd;
+    cli.pWsSession = NULL;
+    channel_up(&cli, XFALSE);
+    CHECK(DirectGate_Client_Transfer_SendCb(pHeader, (const uint8_t*)"z", 1, &cli) == XSTDERR,
+        "a forward on the relay, with no route left, fails its send");
+
+    XJSON_FreeObject(pHeader);
+    DirectGate_E2E_Clear(&host);
+    cli.pWsSession = &ws;
+    client_clear(&cli, &ws);
+    DirectGate_Remote_Clear(&fwd);
+    return 0;
+}
+
 /* The pieces the schedule leans on: what is idle, how a session that cannot go on ends, the channel's pong */
 static int check_parts(void)
 {
@@ -1334,7 +1383,7 @@ int main(void)
 
     int nFailed = check_schedule() || check_lose_link() || check_link_closed() || check_resume() ||
                   check_resume_refused() || check_service_relink() || check_probe() || check_hold() || check_relay_worker() ||
-                  check_parts();
+                  check_forward_send_lost() || check_parts();
 
     XAPI_Destroy(&g_api);
     close(g_nNull);

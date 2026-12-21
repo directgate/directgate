@@ -3816,8 +3816,8 @@ static int wait_stderr(xexec_t *pExec, const char *pNeedle, char *pText, size_t 
     return strstr(pText, pNeedle) != NULL;
 }
 
-/* The line of pText that holds pNeedle, as dg's log frames it: a time, the alignment, then words that begin with
-   pWords. Those words, or NULL. */
+/* The line of pText that holds pNeedle, as dg's log frames it: a time, the note tag,
+   then words that begin with pWords. Those words, or NULL. */
 static const char* framed_words(const char *pText, const char *pNeedle, const char *pWords)
 {
     const char *pAt = strstr(pText, pNeedle);
@@ -3828,8 +3828,9 @@ static const char* framed_words(const char *pText, const char *pNeedle, const ch
 
     unsigned int nHour, nMinute, nSecond, nMs;
     if (sscanf(pLine, "%2u:%2u:%2u.%3u", &nHour, &nMinute, &nSecond, &nMs) != 4 || pLine[12] != ' ') return NULL;
+    if (strncmp(pLine + 13, "<note>", 6) != 0) return NULL;
 
-    const char *pWord = pLine + 12;
+    const char *pWord = pLine + 19;
     while (*pWord == ' ') pWord++;
     return (pWord <= pAt && !strncmp(pWord, pWords, strlen(pWords))) ? pWord : NULL;
 }
