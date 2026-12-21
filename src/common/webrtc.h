@@ -83,6 +83,8 @@ typedef struct directgate_webrtc_ {
     xbool_t bVideoTrackOpen;    /* Outbound media track is open */
     xbool_t bVideoKeyframeRequested; /* new track or RTCP PLI/FIR needs an IDR */
     xbool_t bActiveRelay;       /* selected active ICE pair uses TURN (main thread) */
+    int nRouteLogPC;            /* The peer connection whose route was logged last, and the route: */
+    char sRouteLog[XSTR_MICRO]; /* logged again only when it changes (queueLock) */
     uint32_t nSignalGeneration; /* Browser negotiation generation; rejects stale SDP/ICE */
 
     /* Background P2P candidate. The active TURN peer remains untouched until
@@ -178,6 +180,27 @@ typedef struct directgate_webrtc_ {
     uint64_t nPendingAudioLastPtsUs;
     xbool_t bPendingAudioHasTimestamp;
     char sPendingAudioMid[DIRECTGATE_RTC_VIDEO_MID_SIZE];
+
+    /* The peer a drained swap retired (answering side): its data channel still carries what was queued in it, then
+       the end mark. It goes once the other side closes it or its peer fails, once its queue has not gone down for
+       DIRECTGATE_RTC_RETIRING_MS, and DIRECTGATE_RTC_RETIRING_MAX_MS after the swap whatever it still holds. */
+    int nRetiringPeerConnectionID;
+    int nRetiringDataChannelID;
+    int nRetiringBuffered;          /* Its queue when it last went down */
+    uint64_t nRetiringSinceMs;      /* The swap */
+    uint64_t nRetiringMovedMs;      /* The last time its queue went down */
+
+    /* The offering side (dg): it makes the offers and the background peer is its own. What that peer's channel
+       brings before the swap is held, and handed on only once the old channel's last message has been: nothing
+       sent after the swap overtakes what was sent before it. */
+    xbool_t bOfferer;
+    xbool_t bSwapCommitted;     /* The commit went out: the old channel's end mark is the swap */
+    xbool_t bOldClosed;         /* The old channel closed before its end mark: the swap can only be a lossy one */
+    xbool_t bSwapped;           /* The swap happened and its owner has not taken note yet (TakeSwapped) */
+    size_t nHeldBytes;
+    directgate_webrtc_event_t *pHeldHead;
+    directgate_webrtc_event_t *pHeldTail;
+    directgate_webrtc_event_t *pReleaseHead;    /* Held messages given back by the swap, dispatched first */
 } directgate_webrtc_t;
 
 void DirectGate_WebRTC_Init(directgate_webrtc_t *pRTC);
@@ -197,6 +220,16 @@ XSTATUS DirectGate_WebRTC_CreateOffer(directgate_webrtc_t *pRTC);
 
 /* Handle incoming SDP answer from agent - completes the offer/answer exchange */
 XSTATUS DirectGate_WebRTC_HandleAnswer(directgate_webrtc_t *pRTC, const char *pSdp);
+XSTATUS DirectGate_WebRTC_ApplyAnswer(directgate_webrtc_t *pRTC, const char *pSdp, uint32_t nGeneration);
+
+/* The offering side's background peer: STUN only, its channel's messages held until PromoteOffered,
+   which hands them on (bRelease) or drops them - after a lossy move they would be bytes out of place */
+XSTATUS DirectGate_WebRTC_CreatePendingOffer(directgate_webrtc_t *pRTC, uint32_t nGeneration);
+XSTATUS DirectGate_WebRTC_PromoteOffered(directgate_webrtc_t *pRTC, xbool_t bRelease);
+xbool_t DirectGate_WebRTC_HasPending(const directgate_webrtc_t *pRTC);
+xbool_t DirectGate_WebRTC_IsPendingReady(const directgate_webrtc_t *pRTC);
+xbool_t DirectGate_WebRTC_TakeSwapped(directgate_webrtc_t *pRTC);
+void DirectGate_WebRTC_DropPending(directgate_webrtc_t *pRTC);
 
 /* Handle incoming SDP offer from client - creates peer connection and answer */
 XSTATUS DirectGate_WebRTC_HandleOffer(directgate_webrtc_t *pRTC, const char *pSdp,
@@ -210,6 +243,11 @@ XSTATUS DirectGate_WebRTC_HandleIceCandidate(directgate_webrtc_t *pRTC,
 
 /* Atomically promote a fully ready background P2P peer. */
 XSTATUS DirectGate_WebRTC_CommitPending(directgate_webrtc_t *pRTC, uint32_t nGeneration);
+
+/* A commit that asked for the old channel to be drained: it stays open as the retiring one, for its end mark */
+XSTATUS DirectGate_WebRTC_CommitDrained(directgate_webrtc_t *pRTC, uint32_t nGeneration);
+XSTATUS DirectGate_WebRTC_SendRetiring(directgate_webrtc_t *pRTC, const uint8_t *pData, size_t nLen);
+xbool_t DirectGate_WebRTC_IsRetiring(const directgate_webrtc_t *pRTC);
 
 /* Send binary data over the data channel. Returns 0 on success, -1 on failure */
 XSTATUS DirectGate_WebRTC_Send(directgate_webrtc_t *pRTC, const uint8_t *pData, size_t nLen);

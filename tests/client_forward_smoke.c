@@ -7,8 +7,9 @@
  * spec and everything wrong in one; listeners that cannot listen; the checks before anything is taken, and the
  * lines on stdout once they passed; connections both ways over TCP and over a local socket; refusals said once;
  * a transport that backs up and drains; the stream limit; a device that breaks the protocol in each way it can;
- * a transport that fails; deadlines for the device's answers; a listener out of descriptors; and the socket file
- * removed at the end only when it is still dg's.
+ * a transport that fails; deadlines for the device's answers; a listener out of descriptors; the socket file
+ * removed at the end only when it is still dg's; and what dg's log says: its own words, from -v 2 lines of the log,
+ * and each connection with who made it.
  */
 
 #ifndef _GNU_SOURCE
@@ -515,6 +516,22 @@ static int app_tcp(uint16_t nPort)
     return -1;
 }
 
+static int app_tcp6(uint16_t nPort)
+{
+    int nFd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (nFd < 0) return -1;
+
+    struct sockaddr_in6 addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin6_family = AF_INET6;
+    addr.sin6_port = htons(nPort);
+    addr.sin6_addr = in6addr_loopback;
+
+    if (connect(nFd, (struct sockaddr*)&addr, sizeof(addr)) == 0) return nFd;
+    close(nFd);
+    return -1;
+}
+
 static int app_unix(const char *pPath)
 {
     int nFd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -851,6 +868,163 @@ static int check_forwarding(int nTarget, uint16_t nTargetPort)
 
     fwd_end();
     CHECK(lstat(sPath, &st) != 0 && errno == ENOENT, "the socket file dg made is gone at the end");
+    return 0;
+}
+
+/* --- dg's log ------------------------------------------------------------------------------------------------- */
+
+static xbyte_buffer_t g_log;                /* What dg logged, each line as the log has it */
+static uint32_t g_nLogFlags;                /* The levels it logged them at */
+
+static int capture_log(const char *pLog, size_t nLength, xlog_flag_t eFlag, void *pCtx)
+{
+    (void)pCtx;
+    g_nLogFlags |= (uint32_t)eFlag;
+    XByteBuffer_Add(&g_log, (const uint8_t*)pLog, nLength);
+    return 0; /* Nothing of it on the test's own screen */
+}
+
+/* The log on, as -v sets it, into g_log alone */
+static void log_on(uint16_t nFlags)
+{
+    xlog_defaults();
+    xlog_setfl(nFlags);
+    xlog_screen(XTRUE);
+    xlog_stderr(XTRUE);
+    XLog_CallbackSet(capture_log, NULL);
+    XByteBuffer_Init(&g_log, XSTDNON, XFALSE);
+    g_nLogFlags = 0;
+}
+
+static void log_off(void)
+{
+    XLog_CallbackSet(NULL, NULL);
+    XLog_Destroy();
+    XByteBuffer_Clear(&g_log);
+}
+
+static size_t read_all(int nFd, char *pText, size_t nSize)
+{
+    ssize_t nRead = read(nFd, pText, nSize - 1);
+    pText[nRead > 0 ? nRead : 0] = '\0';
+    return nRead > 0 ? (size_t)nRead : 0;
+}
+
+/* From -v 2, stderr is dg's log and dg's own words are lines of it; elsewhere, and below that, they go as they are */
+static int check_log_words(void)
+{
+    int pipeFds[2];
+    CHECK(pipe(pipeFds) == 0, "a pipe to stand in for a stream that is not the terminal");
+
+    directgate_remote_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.eOp = DIRECTGATE_REMOTE_FORWARD;
+
+    directgate_remote_t rem;
+    DirectGate_Remote_Init(&rem, &req, dg_send, NULL);
+
+    log_on(XLOG_DEFAULT | XLOG_NOTE);
+    CHECK(DirectGate_Remote_LogsOnScreen(), "-v 2 puts dg's log on the screen");
+    DirectGate_Remote_Say(&rem, XTRUE, "dg: one\n\ndg: two", 16);
+    CHECK(count_of(&g_log, "\n") == 2 && has(&g_log, "dg: one\n") && has(&g_log, "dg: two\n"),
+        "each line of dg's words is a line of the log, an empty one none, the last one without its line end too");
+    CHECK(g_nLogFlags == XLOG_NOTE, "a note of it, tagged as the steps around it are");
+
+    /* A forward's words go under its name there, as the log's own lines go under theirs; another operation's as they are */
+    DirectGate_Remote_Tell(&rem, "dg: forward: %s\n", "the connection to the device was lost");
+    DirectGate_Remote_Tell(&rem, "dg: exec: %s\n", "the command timed out");
+    CHECK(count_of(&g_log, "\n") == 4 && has(&g_log, "Forward: the connection to the device was lost\n") &&
+          !has(&g_log, "dg: forward:") && has(&g_log, "dg: exec: the command timed out\n"),
+        "a forward's words are a line of the log under Forward:");
+
+    /* stdout here is not the terminal the log is on: a program may read it */
+    char sText[64];
+    rem.nOutFd = pipeFds[1];
+    CHECK(!DirectGate_Remote_LogTakes(&rem, XFALSE) && DirectGate_Remote_LogTakes(&rem, XTRUE),
+        "the log takes dg's stderr, not a stdout that is not its terminal");
+    DirectGate_Remote_Say(&rem, XFALSE, "127.0.0.1:1 -> localhost:2\n", 27);
+    CHECK(read_all(pipeFds[0], sText, sizeof(sText)) == 27 && !strcmp(sText, "127.0.0.1:1 -> localhost:2\n") &&
+        count_of(&g_log, "\n") == 4, "what goes elsewhere than stderr and the terminal goes as it is");
+    rem.nOutFd = 1;
+
+    xbyte_buffer_t capture;
+    XByteBuffer_Init(&capture, XSTDNON, XFALSE);
+    rem.pErrCapture = &capture;
+    rem.nCaptureMax = 1024;
+    DirectGate_Remote_Tell(&rem, "dg: forward: %s\n", "captured");
+    CHECK(capture.nUsed == 22 && count_of(&g_log, "\n") == 4, "and so does what a session captures");
+    rem.pErrCapture = NULL;
+    XByteBuffer_Clear(&capture);
+
+    rem.nErrFd = pipeFds[1];
+    DirectGate_Remote_Tell(&rem, "dg: forward: %s\n", "elsewhere");
+    CHECK(read_all(pipeFds[0], sText, sizeof(sText)) == 23 && !strcmp(sText, "dg: forward: elsewhere\n") &&
+        count_of(&g_log, "\n") == 4, "and what goes to a stream that is not dg's stderr, in its own words");
+    log_off();
+
+    log_on(XLOG_DEFAULT);
+    CHECK(!DirectGate_Remote_LogsOnScreen(), "-v 1 is what dg shows anyway: errors and warnings, its words as they are");
+    DirectGate_Remote_Tell(&rem, "dg: forward: %s\n", "plain");
+    CHECK(read_all(pipeFds[0], sText, sizeof(sText)) == 19 && !strcmp(sText, "dg: forward: plain\n") && !g_log.nUsed,
+        "so they go to stderr as they are");
+    log_off();
+
+    DirectGate_Remote_Clear(&rem);
+    close(pipeFds[0]);
+    close(pipeFds[1]);
+    return 0;
+}
+
+/* Each connection is logged with who made it - an address and port, in brackets for IPv6, or a local socket - and
+   once the device made its own, with how long that took */
+static int check_log_connections(int nTarget, uint16_t nTargetPort)
+{
+    char sTcp[64], sTcp6[64], sUnixSpec[160], sPath[128];
+    snprintf(sTcp, sizeof(sTcp), "0:localhost:%u", (unsigned)nTargetPort);
+    snprintf(sTcp6, sizeof(sTcp6), "[::1]:0:localhost:%u", (unsigned)nTargetPort);
+    snprintf(sPath, sizeof(sPath), "%s/log.sock", g_sDir);
+    snprintf(sUnixSpec, sizeof(sUnixSpec), "%s:%u", sPath, (unsigned)nTargetPort);
+    const char *specs[] = { sTcp, sTcp6, sUnixSpec };
+
+    log_on(XLOG_DEFAULT | XLOG_NOTE | XLOG_INFO | XLOG_DEBUG);
+    CHECK(fwd_begin(specs, 3, XFALSE) == XSTDOK, "three listeners bind, one of them on the IPv6 loopback");
+    g_host.nAllowed = nTargetPort;
+    fwd_start(XTRUE);
+    RUN_UNTIL(lines_of(&g_out) == 3 || g_rem.bDone);
+    CHECK(!g_rem.bDone && lines_of(&g_out) == 3, "all three listen");
+
+    /* The IPv6 listener is said in brackets: its port follows them */
+    const char *pBracket = g_out.pData != NULL ? strstr((const char*)g_out.pData, "[::1]:") : NULL;
+    uint16_t nPort6 = pBracket != NULL ? (uint16_t)atoi(pBracket + 6) : 0;
+    CHECK(nPort6 > 0, "the IPv6 listener says its port");
+
+    int nApps[3] = { app_tcp(said_port(0)), app_tcp6(nPort6), app_unix(sPath) };
+    for (int i = 0; i < 3; i++)
+    {
+        CHECK(nApps[i] >= 0, "an application connects to each");
+        int nConn = target_accept(nTarget);
+        CHECK(nConn >= 0, "and the device connects to the target for it");
+
+        /* Closed only once dg has the device's answer: before it, the stream is reset, not established */
+        RUN_UNTIL(count_of(&g_log, "Forwarded connection established: stream(") > i);
+        CHECK(count_of(&g_log, "Forwarded connection established: stream(") > i, "the device's answer comes first");
+        close(nConn);
+        close(nApps[i]);
+    }
+
+    RUN_UNTIL(count_of(&g_log, "Forwarded connection closed: stream(") == 3 && g_host.tunnel.nCount == 0);
+    CHECK(has(&g_log, "Forwarded connection accepted: stream(1), from(127.0.0.1:") &&
+          has(&g_log, "Forwarded connection accepted: stream(3), from([::1]:") &&
+          has(&g_log, "Forwarded connection accepted: stream(5), from(local), listener("),
+        "each connection is logged with who made it");
+    CHECK(count_of(&g_log, "Forwarded connection established: stream(") == 3 &&
+          count_of(&g_log, "Forwarded connection closed: stream(") == 3,
+        "and with the device's connect, and its end");
+
+    CHECK(DirectGate_Remote_Interrupt(&g_rem, XFALSE) == XAPI_DISCONNECT && DirectGate_Remote_ExitCode(&g_rem) == 0,
+        "Ctrl-C ends it");
+    fwd_end();
+    log_off();
     return 0;
 }
 
@@ -1348,6 +1522,89 @@ static int check_clock(uint16_t nTargetPort)
 }
 #endif
 
+/* The session under the forward is lost and a new one comes: the connections it carried are reset, the listeners
+   stay and take nothing meanwhile, and the new session's checks let them take connections again - said once each */
+static int check_restart(int nTarget, uint16_t nTargetPort)
+{
+    char sSpec[64];
+    snprintf(sSpec, sizeof(sSpec), "0:localhost:%u", (unsigned)nTargetPort);
+    const char *specs[] = { sSpec };
+
+    CHECK(!DirectGate_Forward_IsListening(NULL) && !DirectGate_Forward_IsIdle(NULL), "no forward listens or idles");
+    DirectGate_Forward_Reset(NULL);
+
+    CHECK(fwd_begin(specs, 1, XFALSE) == XSTDOK, "the restarted forward's listener binds");
+    g_host.nAllowed = nTargetPort;
+    CHECK(!DirectGate_Forward_IsListening(&g_rem), "a forward that never listened is not one to start over");
+
+    fwd_start(XTRUE);
+    RUN_UNTIL(lines_of(&g_out) == 1 || g_rem.bDone);
+    uint16_t nPort = said_port(0);
+    CHECK(nPort && DirectGate_Forward_IsListening(&g_rem) && DirectGate_Forward_IsIdle(&g_rem),
+        "listening, with nothing open through it");
+
+    int nApp = app_tcp(nPort);
+    CHECK(nApp >= 0, "an application connects");
+    int nConn = target_accept(nTarget);
+    CHECK(nConn >= 0 && send(nApp, "one", 3, MSG_NOSIGNAL) == 3 && expect(nConn, "one", XFALSE),
+        "and its bytes reach the target");
+    CHECK(!DirectGate_Forward_IsIdle(&g_rem), "an open connection is something in flight");
+
+    /* The session goes, and with it the device's side - its tunnel and whatever was on the way from either end. On
+       dg's side the connection is reset, and that is said once */
+    int nChecks = g_host.nChecks;
+    DirectGate_Tunnel_Clear(&g_host.tunnel);
+    XByteBuffer_Clear(&g_toDg);
+    XByteBuffer_Clear(&g_host.inbox);
+    DirectGate_Forward_Reset(&g_rem);
+    CHECK(expect_end(nApp, XTRUE), "the application's connection is reset");
+    close(nApp);
+    close(nConn);
+    CHECK(has(&g_err, "dg: forward: the connection to the device was lost; open connections were reset, "
+        "new connections wait for the reconnect\n"), "dg says the connection was lost, and what became of the open ones");
+    CHECK(DirectGate_Forward_IsListening(&g_rem) && DirectGate_Forward_IsIdle(&g_rem) && !g_rem.bDone,
+        "the forward goes on, listening, with nothing open");
+
+    DirectGate_Forward_Reset(&g_rem);
+    CHECK(count_of(&g_err, "was lost") == 1, "a session lost again before the next was up is not said again");
+
+    /* Meanwhile a connection waits in the backlog: nothing takes it */
+    int nWaiting = app_tcp(nPort);
+    CHECK(nWaiting >= 0, "an application connects meanwhile");
+    for (int i = 0; i < 20; i++) turn();
+    CHECK(DirectGate_Forward_IsIdle(&g_rem) && g_host.tunnel.nCount == 0 && nothing_waiting(nWaiting),
+        "and is not taken while there is no session");
+
+    /* The new session: the device's tunnel is a new one, its checks pass, the listener takes what waited */
+    DirectGate_Tunnel_Clear(&g_host.tunnel);
+    DirectGate_Tunnel_Init(&g_host.tunnel);
+    g_host.tunnel.pApi = &g_api;
+    g_host.tunnel.pEndpointData = &g_host;
+    g_host.tunnel.pCtx = &g_host;
+    g_host.tunnel.nSessionId = SESSION_ID;
+    g_host.tunnel.sendFn = host_send;
+    g_host.tunnel.connectFn = host_connected;
+
+    fwd_start(XTRUE);
+    RUN_UNTIL(has(&g_err, "reconnected to the device") || g_rem.bDone);
+    CHECK(g_host.nChecks == nChecks + 1 && has(&g_err, "dg: forward: reconnected to the device\n"),
+        "the new session checks the target again, and dg says it is back");
+    CHECK(lines_of(&g_out) == 1, "where dg listens is not said again: it is where it was");
+
+    nConn = target_accept(nTarget);
+    CHECK(nConn >= 0, "the connection that waited reaches the target now");
+    CHECK(send(nWaiting, "two", 3, MSG_NOSIGNAL) == 3 && expect(nConn, "two", XFALSE) &&
+        send(nConn, "back", 4, MSG_NOSIGNAL) == 4 && expect(nWaiting, "back", XFALSE), "and carries bytes both ways");
+    close(nWaiting);
+    close(nConn);
+
+    CHECK(DirectGate_Remote_Interrupt(&g_rem, XFALSE) == XAPI_DISCONNECT && DirectGate_Remote_ExitCode(&g_rem) == 0,
+        "Ctrl-C ends it with 0, as any forward");
+    CHECK(!DirectGate_Forward_IsListening(&g_rem), "and one that ended is not started over");
+    fwd_end();
+    return 0;
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -1361,7 +1618,8 @@ int main(void)
 
     int nFailed = check_specs() || check_listen_failures() || check_forwarding(nTarget, nTargetPort) ||
         check_refusals(nTarget, nTargetPort) || check_limit(nTargetPort) || check_checks() ||
-        check_breaks(nTarget, nTargetPort) || check_transport(nTarget, nTargetPort) || check_mode() || check_socket_file();
+        check_breaks(nTarget, nTargetPort) || check_transport(nTarget, nTargetPort) || check_mode() || check_socket_file() ||
+        check_log_words() || check_log_connections(nTarget, nTargetPort) || check_restart(nTarget, nTargetPort);
 #ifdef FWD_SMOKE_CLOCK
     if (!nFailed) nFailed = check_clock(nTargetPort);
 #endif

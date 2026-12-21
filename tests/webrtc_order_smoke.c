@@ -176,6 +176,30 @@ int main(void)
         ok = 0;
     }
 
+    /* What a retired channel still has to send counts in what is paced. The session's own channel stands in for one
+       here: right after a burst, what is queued is counted twice - and since a queue only goes down while nothing is
+       sent, never less than twice what is left of it a moment later */
+    nDeadlineMs = XTime_GetMonoMs() + ORDER_WAIT_MS;
+    for (uint32_t i = 0; ok && i < ORDER_MESSAGES; i++)
+    {
+        fill_message(message, ORDER_MESSAGES + i);
+        ok = DirectGate_WebRTC_Send(&a.rtc, message, sizeof(message)) == XSTDOK || fail("a message of the burst was not sent");
+    }
+
+    a.rtc.nRetiringDataChannelID = a.rtc.nDataChannelID;
+    int nBoth = DirectGate_WebRTC_GetBufferedAmount(&a.rtc);
+    int nLeft = rtcGetBufferedAmount(a.rtc.nDataChannelID);
+    a.rtc.nRetiringDataChannelID = -1;
+    ok = ok && ((nLeft >= 0 && nBoth >= 2 * nLeft) || fail("a retired channel's queue was not counted"));
+
+    while (ok && b.received < 2 * ORDER_MESSAGES && XTime_GetMonoMs() < nDeadlineMs)
+    {
+        DirectGate_WebRTC_ProcessQueue(&a.rtc);
+        DirectGate_WebRTC_ProcessQueue(&b.rtc);
+        xusleep(1000);
+    }
+
+    ok = ok && (b.received == 2 * ORDER_MESSAGES || fail("the answerer did not get the burst"));
     ok = ok && ((!a.errors && !b.errors && !a.received) || fail("signaling failed or the offerer got data"));
     DirectGate_WebRTC_Clear(&a.rtc);
     DirectGate_WebRTC_Clear(&b.rtc);

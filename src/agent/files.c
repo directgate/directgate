@@ -424,7 +424,7 @@ static char* DirectGate_Files_ResolveLink(const char *pPath)
     char *pResolved = realpath(pPath, NULL);
     if (pResolved == NULL)
     {
-        xlogw("Failed to resolve symlink: path(%s), errno(%d)", pPath, errno);
+        xlogd("Failed to resolve symlink: path(%s), errno(%d)", pPath, errno);
         return NULL;
     }
 
@@ -738,7 +738,7 @@ xjson_obj_t* DirectGate_Files_ListDir(const char *pPath)
     xdir_t dir;
     if (XDir_Open(&dir, pPath) < 0)
     {
-        xloge("Failed to open directory listing target: path(%s), error(%d)",
+        xlogi("Failed to open directory listing target: path(%s), error(%d)",
             pPath, DirectGate_Files_DirError());
 
         return NULL;
@@ -799,7 +799,7 @@ XSTATUS DirectGate_Files_Delete(const char *pPath, xbool_t bForce)
     xstat_t st;
     if (xstat(pPath, &st) < 0)
     {
-        xloge("Delete target does not exist: path(%s)", pPath);
+        xlogi("Delete target does not exist: path(%s)", pPath);
         return XSTDERR;
     }
 
@@ -825,7 +825,7 @@ XSTATUS DirectGate_Files_Delete(const char *pPath, xbool_t bForce)
             return XSTDOK;
         }
 
-        xloge("Failed to delete file manager target: path(%s), errno(%d)", pPath, errno);
+        xlogi("Failed to delete file manager target: path(%s), errno(%d)", pPath, errno);
         return XSTDERR;
     }
 
@@ -840,13 +840,13 @@ XSTATUS DirectGate_Files_CreateDir(const char *pPath)
     if (DirectGate_Files_EntryExists(pPath))
     {
         errno = EEXIST;
-        xloge("Directory create target already exists: path(%s)", pPath);
+        xlogi("Directory create target already exists: path(%s)", pPath);
         return XSTDERR;
     }
 
     if (XDir_Create(pPath, 0755) <= 0)
     {
-        xloge("Failed to create directory: path(%s), errno(%d)", pPath, errno);
+        xlogi("Failed to create directory: path(%s), errno(%d)", pPath, errno);
         return XSTDERR;
     }
 
@@ -1070,7 +1070,7 @@ static XSTATUS DirectGate_Files_CopyEntry(const char *pPath, const char *pTarget
             if (!nTruncated && (xstat(sSrcChild, &childSt) != XSTDOK ||
                 !DirectGate_Files_IsCopyableEntry(sSrcChild, &childSt)))
             {
-                xlogw("Skipping entry with no copyable content: path(%s)", sSrcChild);
+                xlogi("Skipping entry with no copyable content: path(%s)", sSrcChild);
                 continue;
             }
 
@@ -1110,13 +1110,13 @@ XSTATUS DirectGate_Files_CreateSymlink(const char *pPath, const char *pTargetPat
     if (DirectGate_Files_EntryExists(pPath))
     {
         errno = EEXIST;
-        xloge("Symlink target already exists: path(%s)", pPath);
+        xlogi("Symlink target already exists: path(%s)", pPath);
         return XSTDERR;
     }
 
     if (symlink(pTargetPath, pPath) != 0)
     {
-        xloge("Failed to create symlink: path(%s), target(%s), errno(%d)",
+        xlogi("Failed to create symlink: path(%s), target(%s), errno(%d)",
             pPath, pTargetPath, errno);
 
         return XSTDERR;
@@ -1126,7 +1126,7 @@ XSTATUS DirectGate_Files_CreateSymlink(const char *pPath, const char *pTargetPat
     return XSTDOK;
 #else
     errno = ENOSYS;
-    xloge("Symlink creation is not supported on this platform: path(%s)", pPath);
+    xlogi("Symlink creation is not supported on this platform: path(%s)", pPath);
     return XSTDERR;
 #endif
 }
@@ -1161,11 +1161,11 @@ XSTATUS DirectGate_Files_Rename(const char *pPath, const char *pTargetPath)
     {
         if (errno == EEXIST)
         {
-            xloge("Rename target already exists: path(%s)", pTargetPath);
+            xlogi("Rename target already exists: path(%s)", pTargetPath);
         }
         else
         {
-            xloge("Failed to rename file manager target: src(%s), dst(%s), errno(%d)", pPath, pTargetPath, errno);
+            xlogi("Failed to rename file manager target: src(%s), dst(%s), errno(%d)", pPath, pTargetPath, errno);
         }
 
         return XSTDERR;
@@ -1268,7 +1268,7 @@ int DirectGate_Files_TransferSendCb(xjson_obj_t *pHeader, const uint8_t *pPayloa
     if (!pSession->bAuthenticated)
     {
         int nWsFd = pSession->pWsSession != NULL ? (int)pSession->pWsSession->sock.nFD : (int)XSOCK_INVALID;
-        xloge("File transfer rejected, session is not authenticated: sid(%u), wsfd(%d)", pSession->nSessionId, nWsFd);
+        xlogw("File transfer rejected, session is not authenticated: sid(%u), wsfd(%d)", pSession->nSessionId, nWsFd);
 
         DirectGate_Session_Close(pSession, "session not authenticated for files action");
         return XSTDERR;
@@ -1770,7 +1770,7 @@ int DirectGate_Files_HandleManager(xapi_session_t *pApiSession, directgate_pkg_t
             }
             else
             {
-                xloge("Failed to apply source permissions to directory: path(%s), perm(%s), errno(%d)",
+                xlogw("Failed to apply source permissions to directory: path(%s), perm(%s), errno(%d)",
                     pMgrPkg->pPath, pMgrPkg->pPermissions, errno);
             }
         }
@@ -2007,7 +2007,8 @@ int DirectGate_Files_HandleFile(xapi_session_t *pApiSession, directgate_pkg_t *p
             {
                 errno = EEXIST;
                 int nWsFd = pSession->pWsSession != NULL ? (int)pSession->pWsSession->sock.nFD : (int)XSOCK_INVALID;
-                xloge("Save target appeared during upload: sid(%u), wsfd(%d), path(%s)", pSession->nSessionId, nWsFd, sCommitPath);
+                xlogi("Save target appeared during upload: sid(%u), wsfd(%d), path(%s)",
+                    pSession->nSessionId, nWsFd, sCommitPath);
 
                 DirectGate_Files_SendTransferCancel(pSession, pFilePkg->transfer.pTransferId, DirectGate_Files_LastError());
                 remove(pSession->sSaveTempPath);
@@ -2047,7 +2048,7 @@ int DirectGate_Files_HandleFile(xapi_session_t *pApiSession, directgate_pkg_t *p
                 }
                 else
                 {
-                    xloge("Failed to restore original file permissions: path(%s), perm(%s), errno(%d)",
+                    xlogw("Failed to restore original file permissions: path(%s), perm(%s), errno(%d)",
                         sCommitPath, sPerm, errno);
                 }
             }
@@ -2060,7 +2061,7 @@ int DirectGate_Files_HandleFile(xapi_session_t *pApiSession, directgate_pkg_t *p
                 }
                 else
                 {
-                    xloge("Failed to apply source permissions to uploaded file: path(%s), perm(%s), errno(%d)",
+                    xlogw("Failed to apply source permissions to uploaded file: path(%s), perm(%s), errno(%d)",
                         sCommitPath, pSession->sSavePermissions, errno);
                 }
             }
@@ -2078,7 +2079,7 @@ int DirectGate_Files_HandleFile(xapi_session_t *pApiSession, directgate_pkg_t *p
     else if (xstrcmp(pFilePkg->pAction, "ack"))
     {
         int nWsFd = pSession->pWsSession != NULL ? (int)pSession->pWsSession->sock.nFD : (int)XSOCK_INVALID;
-        xlogd("Received file transfer ack: sid(%u), wsfd(%d), transferId(%s), chunk(%u)",
+        xlogt("Received file transfer ack: sid(%u), wsfd(%d), transferId(%s), chunk(%u)",
             pSession->nSessionId, nWsFd, pFilePkg->transfer.pTransferId, pFilePkg->transfer.nChunkIndex);
     }
     else if (xstrcmp(pFilePkg->pAction, "cancel"))

@@ -1072,7 +1072,7 @@ directgate_enroll_status_t DirectGate_Enroll_FinishRefresh(directgate_cfg_t *pCf
     }
     else
     {
-        xlogw("Dropping a token refresh answer, the enrollment changed while it was in flight: dev(%s)",
+        xlogi("Dropping a token refresh answer, the enrollment changed while it was in flight: dev(%s)",
             pCfg != NULL ? DirectGate_Enroll_GetDeviceId(pCfg) : "N/A");
 
         DirectGate_Enroll_SetReason(pReason, nReasonSize, "enrollment-changed");

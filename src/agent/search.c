@@ -859,7 +859,7 @@ int DirectGate_Search_Process(directgate_session_t *pSession)
             default:
             {
                 const char *pReason = xstrused(pEvent->sReason) ? pEvent->sReason : "search failed";
-                xlogw("Search failed: sid(%u), wsfd(%d), path(%s), reason(%s)",
+                xlogi("Search failed: sid(%u), wsfd(%d), path(%s), reason(%s)",
                     pSession->nSessionId, DirectGate_Search_GetWsFd(pSession), sPath, pReason);
 
                 nStatus = DirectGate_Session_SendManagerResp(pSession, "search", "failed", pReason, sPath);

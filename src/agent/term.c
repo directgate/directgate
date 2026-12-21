@@ -701,7 +701,7 @@ static XSTATUS DirectGate_Term_Spawn(directgate_term_t *pTerm)
     const char *pHome = xstrused(pTerm->sShellHome) ? pTerm->sShellHome : NULL;
     if (pHome != NULL && GetFileAttributesA(pHome) == INVALID_FILE_ATTRIBUTES)
     {
-        xlogw("PTY working directory does not exist, using default: home(%s)", pHome);
+        xlogi("PTY working directory does not exist, using default: home(%s)", pHome);
         pHome = NULL;
     }
 

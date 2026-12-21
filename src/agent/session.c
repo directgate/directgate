@@ -230,7 +230,7 @@ directgate_session_t* DirectGate_SessionMgr_Create(directgate_session_mgr_t *pMg
     if (nSlot < 0)
     {
         const char *pDeviceId = (xstrused(pCfg->sDeviceId)) ? pCfg->sDeviceId : "N/A";
-        xloge("Session limit reached: dev(%s), max(%d)", pDeviceId, DIRECTGATE_MAX_SESSIONS);
+        xlogw("Session limit reached: dev(%s), max(%d)", pDeviceId, DIRECTGATE_MAX_SESSIONS);
         return NULL;
     }
 
@@ -572,6 +572,35 @@ void DirectGate_SessionMgr_SetRelayLimit(directgate_session_mgr_t *pMgr, uint32_
     pMgr->nRelayBurstBytes = nBurstBytes;
 }
 
+/* The message as it goes on the wire: counted, built and sealed under the session's keys once they exist */
+static XSTATUS DirectGate_Session_Seal(directgate_session_t *pSession, xjson_obj_t *pHeader,
+                                       const uint8_t *pPayload, size_t nPayloadLength, xbyte_buffer_t *pMsg)
+{
+    directgate_e2e_t *pE2E = &pSession->e2e;
+    XByteBuffer_Init(pMsg, XSTDNON, XFALSE);
+
+    /* Add packet counter for authenticated sessions */
+    if (DirectGate_E2E_IsInitialized(pE2E))
+        DirectGate_Proto_AddCC(pHeader, pE2E, pSession->webrtc.nSignalGeneration);
+
+    if (!DirectGate_Proto_Build(pMsg, pHeader, pPayload, nPayloadLength, XFALSE))
+    {
+        XByteBuffer_Clear(pMsg);
+        return XSTDERR;
+    }
+
+    if (DirectGate_E2E_IsInitialized(pE2E) && !DirectGate_Proto_EncryptPackage(pMsg, pE2E, pSession->nSessionId))
+    {
+        xloge("Failed to encrypt session message: sid(%u), wsfd(%d)",
+            pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
+
+        XByteBuffer_Clear(pMsg);
+        return XSTDERR;
+    }
+
+    return XSTDOK;
+}
+
 static int DirectGate_Session_SendVia(directgate_session_t *pSession, xjson_obj_t *pHeader,
                                       const uint8_t *pPayload, size_t nPayloadLength,
                                       xbool_t bRelayOnly, xbool_t bChannelOnly)
@@ -581,32 +610,9 @@ static int DirectGate_Session_SendVia(directgate_session_t *pSession, xjson_obj_
 
     xapi_session_t *pApiSession = pSession->pWsSession;
     directgate_webrtc_t *pRTC = &pSession->webrtc;
-    directgate_e2e_t *pE2E = &pSession->e2e;
-
-    /* Add packet counter for authenticated sessions */
-    if (DirectGate_E2E_IsInitialized(&pSession->e2e))
-        DirectGate_Proto_AddCC(pHeader, pE2E, pRTC->nSignalGeneration);
 
     xbyte_buffer_t msg;
-    XByteBuffer_Init(&msg, XSTDNON, XFALSE);
-
-    if (!DirectGate_Proto_Build(&msg, pHeader, pPayload, nPayloadLength, XFALSE))
-    {
-        XByteBuffer_Clear(&msg);
-        return XAPI_DISCONNECT;
-    }
-
-    if (DirectGate_E2E_IsInitialized(pE2E))
-    {
-        if (!DirectGate_Proto_EncryptPackage(&msg, pE2E, pSession->nSessionId))
-        {
-            xloge("Failed to encrypt session message: sid(%u), wsfd(%d)",
-                pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
-
-            XByteBuffer_Clear(&msg);
-            return XAPI_DISCONNECT;
-        }
-    }
+    XCHECK_NL((DirectGate_Session_Seal(pSession, pHeader, pPayload, nPayloadLength, &msg) == XSTDOK), XAPI_DISCONNECT);
 
     int nStatus;
     if (!bRelayOnly && DirectGate_WebRTC_IsConnected(pRTC))
@@ -677,7 +683,7 @@ directgate_bulk_route_t DirectGate_Session_GetBulkRoute(directgate_session_t *pS
     if (!pSession->nBulkWaitMs) pSession->nBulkWaitMs = nNowMs;
     if (nNowMs - pSession->nBulkWaitMs < DIRECTGATE_BULK_CHANNEL_WAIT_MS) return DIRECTGATE_BULK_WAIT;
 
-    xlogw("No data channel came up, bulk data takes the relay: sid(%u), wsfd(%d), waitedMs(%llu)",
+    xlogn("No data channel came up, bulk data takes the relay: sid(%u), wsfd(%d), waitedMs(%llu)",
         pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), (unsigned long long)(nNowMs - pSession->nBulkWaitMs));
 
     pSession->bBulkRelay = XTRUE;
@@ -780,12 +786,41 @@ void DirectGate_Session_SetBulkRelay(directgate_session_t *pSession)
     pSession->bBulkRelay = XTRUE;
 }
 
-int DirectGate_Session_SendKeepalive(directgate_session_t *pSession, const char *pAction)
+/* The last message on the channel a drained swap retired, behind everything queued in it: from here the client takes
+   the new channel's messages, which it held until now. Only on that channel: anywhere else it would mark nothing. */
+int DirectGate_Session_SendDrained(directgate_session_t *pSession, uint32_t nGeneration)
+{
+    XCHECK((pSession != NULL), XAPI_DISCONNECT);
+
+    xjson_obj_t *pHeader = DirectGate_Proto_BuildWebRTC("migration-done", pSession->nSessionId);
+    XCHECK((pHeader != NULL), xthrowr(XAPI_DISCONNECT, "Proto: Failed to build migration end header"));
+    if (nGeneration) XJSON_AddU32(pHeader, "generation", nGeneration);
+
+    xbyte_buffer_t msg;
+    XSTATUS nStatus = DirectGate_Session_Seal(pSession, pHeader, NULL, XSTDNON, &msg);
+    XJSON_FreeObject(pHeader);
+    XCHECK_NL((nStatus == XSTDOK), XAPI_DISCONNECT);
+
+    nStatus = DirectGate_WebRTC_SendRetiring(&pSession->webrtc, msg.pData, msg.nUsed);
+    XByteBuffer_Clear(&msg);
+
+    if (nStatus != XSTDOK)
+    {
+        xlogw("The retired data channel did not take its end mark: sid(%u), generation(%u)", pSession->nSessionId, nGeneration);
+        return XAPI_CONTINUE;
+    }
+
+    xlogd("Marked the end of the retired data channel: sid(%u), generation(%u)", pSession->nSessionId, nGeneration);
+    return XAPI_CONTINUE;
+}
+
+int DirectGate_Session_SendKeepalive(directgate_session_t *pSession, const char *pAction, uint32_t nSeq)
 {
     XCHECK((pSession != NULL), XAPI_DISCONNECT);
 
     xjson_obj_t *pHeader = DirectGate_Proto_BuildKeepalive(pAction, pSession->nSessionId);
     XCHECK((pHeader != NULL), xthrowr(XAPI_DISCONNECT, "Proto: Failed to build keepalive header"));
+    if (nSeq) XJSON_AddU32(pHeader, "seq", nSeq);
 
     int nStatus = DirectGate_Session_Send(pSession, pHeader, NULL, XSTDNON);
     XJSON_FreeObject(pHeader);
@@ -847,7 +882,7 @@ int DirectGate_Session_EnsureMode(directgate_session_t *pSession, directgate_ses
        "!= XSTDOK" guard read it as a pass - running the handler on a session this call had just freed. */
     if (!pSession->bAuthenticated)
     {
-        xloge("Session is not authenticated for requested mode: sid(%u), wsfd(%d), required(%s)",
+        xlogw("Session is not authenticated for requested mode: sid(%u), wsfd(%d), required(%s)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), DirectGate_SessionMode_ToString(eMode));
 
         DirectGate_Session_Close(pSession, "session not authenticated");
@@ -934,7 +969,7 @@ int DirectGate_Session_SendManagerResp(directgate_session_t *pSession,
 
     if (!pSession->bAuthenticated)
     {
-        xloge("Manager action rejected, session is not authenticated: sid(%u), wsfd(%d), action(%s)",
+        xlogw("Manager action rejected, session is not authenticated: sid(%u), wsfd(%d), action(%s)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), pAction);
 
         DirectGate_Session_Close(pSession, "session not authenticated for manager action");
@@ -960,7 +995,7 @@ int DirectGate_Session_SendManagerData(directgate_session_t *pSession, const cha
 
     if (!pSession->bAuthenticated)
     {
-        xloge("Manager payload rejected, session is not authenticated: sid(%u), wsfd(%d), action(%s)",
+        xlogw("Manager payload rejected, session is not authenticated: sid(%u), wsfd(%d), action(%s)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession), pAction);
 
         DirectGate_Session_Close(pSession, "session not authenticated for manager action");
@@ -1219,7 +1254,7 @@ int DirectGate_Session_StartMode(directgate_session_t *pSession, directgate_sess
         if (DirectGate_Session_AddSearchPipeEndpoint(pSession) < 0) return XAPI_DISCONNECT;
         pSession->eActiveMode = DIRECTGATE_SESSION_MODE_FILE_MANAGER;
 
-        xlogi("File manager mode activated: sid(%u), wsfd(%d)",
+        xlogn("File manager mode activated: sid(%u), wsfd(%d)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
         return XAPI_CONTINUE;
@@ -1231,7 +1266,7 @@ int DirectGate_Session_StartMode(directgate_session_t *pSession, directgate_sess
         if (DirectGate_Session_AddSearchPipeEndpoint(pSession) < 0) return XAPI_DISCONNECT;
         pSession->eActiveMode = DIRECTGATE_SESSION_MODE_REMOTE;
 
-        xlogi("Remote mode activated: sid(%u), wsfd(%d)",
+        xlogn("Remote mode activated: sid(%u), wsfd(%d)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
         return XAPI_CONTINUE;
@@ -1242,7 +1277,7 @@ int DirectGate_Session_StartMode(directgate_session_t *pSession, directgate_sess
         if (DirectGate_Session_AddRTCPipeEndpoint(pSession) < 0) return XAPI_DISCONNECT;
         pSession->eActiveMode = DIRECTGATE_SESSION_MODE_EXEC;
 
-        xlogi("Exec mode activated: sid(%u), wsfd(%d)",
+        xlogn("Exec mode activated: sid(%u), wsfd(%d)",
             pSession->nSessionId, DirectGate_Session_GetWsFd(pSession));
 
         return XAPI_CONTINUE;
@@ -1296,20 +1331,28 @@ int DirectGate_Session_DeriveE2EFromKey(directgate_session_t *pSession, const ch
         pDeviceId, XTRUE);
 }
 
-/* Only a desktop with a working data channel outlives its relay route: that is the picture
-   a viewer sees freeze, and its client reconnects in the background while it keeps drawing.
-   A temporary share's guest does not, and neither does a session already on its way out. */
+/* A session with a working data channel outlives its relay route when its client reconnects in the background
+   while it keeps working: a desktop - the picture a viewer sees freeze - and the shell, command, forward or file
+   operations of a client that said in its hello that it resumes them (dg). A browser pane that does not say so
+   closes as it always did. A temporary share's guest does not, and neither does a session already on its way out. */
 xbool_t DirectGate_Session_CanDetach(const directgate_session_t *pSession)
 {
     XCHECK_NL((pSession != NULL), XFALSE);
-    return (pSession->bAuthenticated && !pSession->bClosing && !pSession->bDesktopShare &&
-            pSession->eActiveMode == DIRECTGATE_SESSION_MODE_DESKTOP &&
-            DirectGate_WebRTC_IsConnected(&pSession->webrtc)) ? XTRUE : XFALSE;
+    XCHECK_NL((pSession->bAuthenticated && !pSession->bClosing && !pSession->bDesktopShare), XFALSE);
+    XCHECK_NL((DirectGate_WebRTC_IsConnected(&pSession->webrtc)), XFALSE);
+    if (pSession->eActiveMode == DIRECTGATE_SESSION_MODE_DESKTOP) return XTRUE;
+
+    return (pSession->bClientResumes &&
+            (pSession->eActiveMode == DIRECTGATE_SESSION_MODE_TERMINAL ||
+             pSession->eActiveMode == DIRECTGATE_SESSION_MODE_FILE_MANAGER ||
+             pSession->eActiveMode == DIRECTGATE_SESSION_MODE_EXEC ||
+             pSession->eActiveMode == DIRECTGATE_SESSION_MODE_REMOTE ||
+             pSession->eActiveMode == DIRECTGATE_SESSION_MODE_FORWARD)) ? XTRUE : XFALSE;
 }
 
-/* The proof a client resumes with: an auth "resume" sealed under the session's own keys, for this device and the id
-   of the socket it now speaks on, at a counter the session's replay window has not seen. Opening it is the check that
-   the client holds the keys, and moves that window on, so one proof is good once. NULL when it holds. */
+/* The proof a client resumes with: an auth "resume" sealed under the session's own keys, for this device and the
+   id of the socket it now speaks on, at a counter the session's replay window has not seen. Opening it is the
+   check that the client holds the keys, and moves that window on, so one proof is good once. NULL when it holds. */
 static const char* DirectGate_Session_CheckResumeProof(directgate_session_t *pSession, const char *pDeviceId,
                                                        uint32_t nPrevId, uint32_t nNewId, const char *pProof)
 {
@@ -1458,7 +1501,7 @@ int DirectGate_Session_HandleResume(directgate_session_mgr_t *pMgr, xapi_session
     }
 
     uint64_t nNowMs = XTime_GetMonoMs();
-    xlogi("Session resumed on a new relay socket: sid(%u), prevSid(%u), detached(%d), detachedMs(%llu)",
+    xlogn("Session resumed on a new relay socket: sid(%u), prevSid(%u), detached(%d), detachedMs(%llu)",
         nNewId, nPrevId, pSession->bDetached, pSession->bDetached ? (unsigned long long)(nNowMs - pSession->nDetachedMs) : 0ULL);
 
     /* Under the same id nothing is in flight under another one, and no alias is kept */

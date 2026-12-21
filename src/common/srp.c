@@ -757,6 +757,45 @@ xbool_t DirectGate_SRP_ClientGenerateA(directgate_srp_client_t *pClient,
     return XTRUE;
 }
 
+void DirectGate_SRP_CredCleanse(directgate_srp_cred_t *pCred)
+{
+    XCHECK_VOID_NL((pCred != NULL));
+    OPENSSL_cleanse(pCred, sizeof(*pCred));
+}
+
+/* x for this salt: from the password, which fills pCred for the next time when given one, or from pCred alone - which
+   then holds a credential, as the caller checked. The salt and x are of the sizes a credential keeps. */
+static xbool_t DirectGate_SRP_ClientDeriveX(const char *pPassword, directgate_srp_cred_t *pCred,
+                                            const uint8_t pSalt[DIRECTGATE_SRP_SALT_SIZE],
+                                            uint8_t pX[DIRECTGATE_SRP_KEY_SIZE])
+{
+    if (!xstrused(pPassword))
+    {
+        /* The device's password was set again since: the credential is for a salt it no longer has */
+        if (CRYPTO_memcmp(pCred->salt, pSalt, DIRECTGATE_SRP_SALT_SIZE))
+        {
+            xloge("SRP: The device's password changed since this session signed in");
+            return XFALSE;
+        }
+
+        memcpy(pX, pCred->x, DIRECTGATE_SRP_KEY_SIZE);
+        return XTRUE;
+    }
+
+    if (EVP_PBE_scrypt(pPassword, strlen(pPassword), pSalt, DIRECTGATE_SRP_SALT_SIZE,
+                       DIRECTGATE_SRP_SCRYPT_N, DIRECTGATE_SRP_SCRYPT_R,
+                       DIRECTGATE_SRP_SCRYPT_P, 0, pX, DIRECTGATE_SRP_KEY_SIZE) != 1) return XFALSE;
+
+    if (pCred != NULL)
+    {
+        memcpy(pCred->salt, pSalt, DIRECTGATE_SRP_SALT_SIZE);
+        memcpy(pCred->x, pX, DIRECTGATE_SRP_KEY_SIZE);
+        pCred->bSet = XTRUE;
+    }
+
+    return XTRUE;
+}
+
 xbool_t DirectGate_SRP_ClientComputeKey(directgate_srp_client_t *pClient,
                                         const char *pDeviceId,
                                         const char *pPassword,
@@ -766,12 +805,37 @@ xbool_t DirectGate_SRP_ClientComputeKey(directgate_srp_client_t *pClient,
                                         char *pM1Hex,
                                         size_t nM1Size)
 {
+    XCHECK((xstrused(pPassword)), XFALSE);
+    return DirectGate_SRP_ClientComputeKeyCred(
+        pClient,
+        pDeviceId,
+        pPassword,
+        NULL,
+        pSaltHex,
+        pBHex,
+        nSuite,
+        pM1Hex,
+        nM1Size
+    );
+}
+
+xbool_t DirectGate_SRP_ClientComputeKeyCred(directgate_srp_client_t *pClient,
+                                            const char *pDeviceId,
+                                            const char *pPassword,
+                                            directgate_srp_cred_t *pCred,
+                                            const char *pSaltHex,
+                                            const char *pBHex,
+                                            uint32_t nSuite,
+                                            char *pM1Hex,
+                                            size_t nM1Size)
+{
     XCHECK((pClient != NULL), XFALSE);
     XCHECK((pClient->N != NULL), XFALSE);
     XCHECK((pClient->a != NULL), XFALSE);
     XCHECK((pClient->A != NULL), XFALSE);
+
+    XCHECK((xstrused(pPassword) || (pCred != NULL && pCred->bSet)), XFALSE);
     XCHECK((xstrused(pDeviceId)), XFALSE);
-    XCHECK((xstrused(pPassword)), XFALSE);
     XCHECK((xstrused(pSaltHex)), XFALSE);
     XCHECK((xstrused(pBHex)), XFALSE);
     XCHECK((pM1Hex != NULL), XFALSE);
@@ -845,11 +909,10 @@ xbool_t DirectGate_SRP_ClientComputeKey(directgate_srp_client_t *pClient,
             break;
         }
 
-        uint8_t xRaw[32];
-        if (EVP_PBE_scrypt(pPassword, strlen(pPassword), salt, nSaltLen,
-                           DIRECTGATE_SRP_SCRYPT_N, DIRECTGATE_SRP_SCRYPT_R,
-                           DIRECTGATE_SRP_SCRYPT_P, 0, xRaw, sizeof(xRaw)) != 1)
+        uint8_t xRaw[DIRECTGATE_SRP_KEY_SIZE];
+        if (!DirectGate_SRP_ClientDeriveX(pPassword, pCred, salt, xRaw))
         {
+            OPENSSL_cleanse(xRaw, sizeof(xRaw));
             OPENSSL_cleanse(salt, sizeof(salt));
             break;
         }

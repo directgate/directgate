@@ -107,6 +107,7 @@
 #define CLI_API_TOKEN    "api-token-cli"
 #define CLI_SECRET       "cli device password"
 #define CLI_SESSION_ID   5U
+#define CLI_RESUME_ID    105U           /* The id the relay gives the socket a resumed session comes back on */
 #define CLI_GREETING     "HELLO_FROM_HOST"
 #define CLI_TYPED        "typed-by-user"
 #define CLI_EMAIL        "user@example.test"
@@ -238,6 +239,7 @@ typedef struct {
     xatomic_t nTermBytes;
     int nHostPings;                 /* keepalive pings that reached it */
     int bHostMute;                  /* It leaves them unanswered, as a device that is gone */
+    int nHostMarks;                 /* Those of them with a seq: a worker on the relay asking whether all of it was taken */
     int bDropRelay;                 /* It hangs up on the relay connection on the next tick */
     xbool_t bInRtcData;             /* Server thread: the message being handled came over the data channel */
     xbool_t bDropChannel;           /* Server thread: tear the channel down on the next tick, outside its own dispatch */
@@ -251,6 +253,17 @@ typedef struct {
     xatomic_t nFwdViolations;       /* Messages the host's tunnel took for the client breaking the protocol */
     xatomic_t bFwdDropOnData;       /* Tear the data channel down once a stream's first bytes have come over it */
     xbool_t bFwdActive;             /* Server thread: the session is in forward mode */
+
+    /* A host that keeps a session whose relay socket went - on its data channel meanwhile - for its client to resume */
+    xatomic_t bOfferResume;         /* Its auth result says the session may be resumed */
+    xatomic_t bRefuseResume;        /* It refuses the resume all the same */
+    xatomic_t nResumeAsks;          /* Resumes asked of it */
+    xatomic_t nResumes;             /* ... and taken */
+    xatomic_t bRelayDown;           /* The relay takes no socket: a client's new link is closed as it comes */
+    xbool_t bSessionKept;           /* Server thread: there is a session to come back for */
+    xbool_t bResuming;              /* Server thread: a new socket came, for it or for a new one */
+    xbool_t bHostDropped;           /* Server thread: the host hung up on the relay socket itself, not the client */
+    xbool_t bRefusedOpen;           /* Server thread: a refused resume's channel, open until its client signs in again */
 
     host_stage_t eStage;
     xbool_t bKeyMethod;
@@ -356,6 +369,11 @@ static void reset_outputs(void)
     XSYNC_ATOMIC_SET(&g_cli.nFwdRelayMsgs, 0);
     XSYNC_ATOMIC_SET(&g_cli.nFwdViolations, 0);
     XSYNC_ATOMIC_SET(&g_cli.bFwdDropOnData, 0);
+    XSYNC_ATOMIC_SET(&g_cli.bOfferResume, 0);
+    XSYNC_ATOMIC_SET(&g_cli.bRefuseResume, 0);
+    XSYNC_ATOMIC_SET(&g_cli.nResumeAsks, 0);
+    XSYNC_ATOMIC_SET(&g_cli.nResumes, 0);
+    XSYNC_ATOMIC_SET(&g_cli.bRelayDown, 0);
 }
 
 static host_fault_t fault(void)
@@ -489,9 +507,17 @@ static int host_transmit(xapi_session_t *pSession, xjson_obj_t *pHeader, const u
     xbool_t bSealed = DirectGate_E2E_IsInitialized(&g_cli.e2e);
     if (bSealed) DirectGate_Proto_AddCC(pHeader, &g_cli.e2e, 0);
 
-    /* A remote operation is answered the way the agent answers it: over the data channel once it is open */
-    xbool_t bChannel = (g_cli.eStage == HOST_REMOTE && g_cli.bRtcActive && DirectGate_WebRTC_IsConnected(&g_cli.rtc)) ?
-        XTRUE : XFALSE;
+    /* A remote operation is answered the way the agent answers it: over the data channel once it is open; and so is a
+       session whose relay socket is gone, as the agent keeps one for its client to resume */
+    xbool_t bChannel = ((g_cli.eStage == HOST_REMOTE || pSession == NULL) && g_cli.bRtcActive &&
+                        DirectGate_WebRTC_IsConnected(&g_cli.rtc)) ? XTRUE : XFALSE;
+
+    /* Neither: dropped, as the agent drops what a detached session has no channel for */
+    if (!bChannel && pSession == NULL)
+    {
+        XByteBuffer_Clear(&packet);
+        return XAPI_CONTINUE;
+    }
 
     int nStatus = XAPI_DISCONNECT;
     if (DirectGate_Proto_Build(&packet, pHeader, pPayload, nPayload, XFALSE) &&
@@ -582,6 +608,12 @@ static xjson_obj_t* webrtc_header(const char *pAction, const char *pField, const
 /* A successful auth result, offering commands when the scenario says the host runs them. */
 static xjson_obj_t* host_auth_ok(xjson_obj_t *pResult)
 {
+    if (pResult != NULL && XSYNC_ATOMIC_GET(&g_cli.bOfferResume))
+    {
+        XJSON_AddBool(pResult, "resume", XTRUE);
+        g_cli.bSessionKept = XTRUE;
+    }
+
     if (pResult != NULL && XSYNC_ATOMIC_GET(&g_cli.bOfferExec)) XJSON_AddBool(pResult, "exec", XTRUE);
     if (pResult != NULL && XSYNC_ATOMIC_GET(&g_cli.bOfferExec) && !XSYNC_ATOMIC_GET(&g_cli.bNoRemote))
         XJSON_AddBool(pResult, "remote", XTRUE);
@@ -1151,8 +1183,9 @@ static void host_rtc_data(const uint8_t *pData, size_t nLen, void *pCtx)
 {
     (void)pCtx;
     directgate_pkg_t pkg;
-    if (g_cli.pRelay == NULL || !DirectGate_Package_Parse(&pkg, pData, nLen)) return;
+    if (!DirectGate_Package_Parse(&pkg, pData, nLen)) return;
 
+    /* Its relay socket may be gone: a session the host keeps carries on over the channel */
     if (pkg.header.pType != NULL && strcmp(pkg.header.pType, "encrypted") == 0)
     {
         xbool_t bTyped = XSYNC_ATOMIC_GET(&g_cli.bTypedSeen) != 0;
@@ -1244,18 +1277,14 @@ static void host_rtc_stop(void)
 static int host_fwd_send(void *pCtx, xjson_obj_t *pHeader, const uint8_t *pData, size_t nLength)
 {
     (void)pCtx;
-    return g_cli.pRelay != NULL ? host_transmit(g_cli.pRelay, pHeader, pData, nLength) : XAPI_DISCONNECT;
+    return host_transmit(g_cli.pRelay, pHeader, pData, nLength);
 }
 
 static int host_fwd_answer(const char *pAction, uint32_t nStream, uint32_t nRef, const char *pStatus, const char *pReason,
                            uint32_t nWindow)
 {
     xjson_obj_t *pHeader = DirectGate_Proto_BuildForward(pAction, nStream, CLI_SESSION_ID);
-    if (pHeader == NULL || g_cli.pRelay == NULL)
-    {
-        XJSON_FreeObject(pHeader);
-        return XAPI_DISCONNECT;
-    }
+    if (pHeader == NULL) return XAPI_DISCONNECT;
 
     if (nRef) XJSON_AddU32(pHeader, "ref", nRef);
     XJSON_AddString(pHeader, "status", pStatus);
@@ -1380,11 +1409,12 @@ static int host_on_sealed(xapi_session_t *pSession, directgate_pkg_t *pPkg)
     const char *pType = msg.header.pType != NULL ? msg.header.pType : "";
     xjson_obj_t *pRoot = msg.jsonHeader.pRootObj;
 
-    /* Which way an operation's own traffic came: the data channel, or the relay */
+    /* Which way an operation's own traffic came: the data channel, or the relay - the socket of the client served now,
+       not the tail of one that went before it, which this thread may read after the next one has come */
     if (g_cli.eStage == HOST_REMOTE && (!strcmp(pType, "exec") || !strcmp(pType, "manager") || !strcmp(pType, "file")))
     {
         if (g_cli.bInRtcData) XSYNC_ATOMIC_ADD(&g_cli.nRemoteRtcMsgs, 1);
-        else XSYNC_ATOMIC_ADD(&g_cli.nRemoteRelayMsgs, 1);
+        else if (pSession == g_cli.pRelay) XSYNC_ATOMIC_ADD(&g_cli.nRemoteRelayMsgs, 1);
     }
 
     if (strcmp(pType, "admin") == 0)
@@ -1475,9 +1505,15 @@ static int host_on_sealed(xapi_session_t *pSession, directgate_pkg_t *pPkg)
         const char *pAction = XJSON_GetString(XJSON_GetObject(pRoot, "action"));
         if (pAction != NULL && strcmp(pAction, "ping") == 0)
         {
+            /* As the agent: a ping's seq comes back with its pong */
+            uint32_t nSeq = XJSON_GetU32(XJSON_GetObject(pRoot, "seq"));
             XSYNC_ATOMIC_ADD(&g_cli.nHostPings, 1);
-            if (!XSYNC_ATOMIC_GET(&g_cli.bHostMute))
-                nStatus = host_send(pSession, DirectGate_Proto_BuildKeepalive("pong", CLI_SESSION_ID), NULL, 0);
+            if (nSeq) XSYNC_ATOMIC_ADD(&g_cli.nHostMarks, 1);
+
+            xjson_obj_t *pPong = NULL;
+            if (!XSYNC_ATOMIC_GET(&g_cli.bHostMute)) pPong = DirectGate_Proto_BuildKeepalive("pong", CLI_SESSION_ID);
+            if (pPong != NULL && nSeq) XJSON_AddU32(pPong, "seq", nSeq);
+            if (pPong != NULL) nStatus = host_send(pSession, pPong, NULL, 0);
         }
     }
     else if (strcmp(pType, "cmd") == 0)
@@ -1591,10 +1627,105 @@ static int host_on_sealed(xapi_session_t *pSession, directgate_pkg_t *pPkg)
     return nStatus;
 }
 
+/* The kept session given up: its client signs in afresh, as on a host that kept nothing. bKeepChannel leaves its data
+   channel open, as the agent leaves a session it refused to resume: the client closes it once it reads the refusal, and
+   its next sign-in - a session of its own to the agent - gets a new one (bRefusedOpen). */
+static void host_forget_session(int bKeepChannel)
+{
+    if (!bKeepChannel) host_rtc_stop();
+    g_cli.bRefusedOpen = bKeepChannel && g_cli.bRtcActive;
+    host_fwd_stop();
+    DirectGate_E2E_Clear(&g_cli.e2e);
+    DirectGate_E2E_Init(&g_cli.e2e);
+    XByteBuffer_Clear(&g_cli.typed);
+    g_cli.bSessionKept = XFALSE;
+    g_cli.bResuming = XFALSE;
+    g_cli.bKeyMethod = XFALSE;
+}
+
+/* A client back on a new relay socket for the session it had, as the agent takes it: its proof opened with the
+   session's keys - an auth "resume" under the old id, naming this device and the new one - and answered with the
+   session's own word, sealed for the new id, inside a plain ok the relay can read */
+static int host_resume(xapi_session_t *pSession, const directgate_pkg_t *pPkg)
+{
+    XSYNC_ATOMIC_ADD(&g_cli.nResumeAsks, 1);
+    xjson_obj_t *pRoot = pPkg->jsonHeader.pRootObj;
+    uint32_t nNewId = pPkg->header.nSessionId;
+    uint32_t nPrevId = XJSON_GetU32(XJSON_GetObject(pRoot, "resumeSid"));
+    const char *pProof = XJSON_GetString(XJSON_GetObject(pRoot, "proof"));
+
+    uint8_t sDecoded[2048];
+    size_t nDecoded = 0;
+    xbyte_buffer_t opened;
+    XByteBuffer_Init(&opened, XSTDNON, XFALSE);
+    directgate_pkg_t sealed;
+    xbool_t bProven = XFALSE;
+
+    if (g_cli.bResuming && !XSYNC_ATOMIC_GET(&g_cli.bRefuseResume) && pProof != NULL && nNewId == CLI_RESUME_ID &&
+        nPrevId == CLI_SESSION_ID && DirectGate_KeyAuth_Base64Decode(pProof, sDecoded, sizeof(sDecoded), &nDecoded) &&
+        DirectGate_Package_Parse(&sealed, sDecoded, nDecoded))
+    {
+        directgate_pkg_t inner;
+        if (sealed.header.eType == DIRECTGATE_PKG_ENCRYPTED && sealed.header.nSessionId == nPrevId &&
+            DirectGate_Proto_DecryptPackage(&opened, &sealed, &g_cli.e2e) &&
+            DirectGate_Package_Parse(&inner, opened.pData, opened.nUsed))
+        {
+            const directgate_pkg_auth_t *pAuth = (const directgate_pkg_auth_t*)inner.pPackage;
+            bProven = inner.header.eType == DIRECTGATE_PKG_AUTH && pAuth != NULL && pAuth->pAction != NULL &&
+                !strcmp(pAuth->pAction, "resume") && pAuth->pDeviceId != NULL && !strcmp(pAuth->pDeviceId, CLI_DEVICE_ID) &&
+                XJSON_GetU32(XJSON_GetObject(inner.jsonHeader.pRootObj, "newSessionId")) == nNewId;
+            DirectGate_Package_Clear(&inner);
+        }
+
+        DirectGate_Package_Clear(&sealed);
+    }
+
+    XByteBuffer_Clear(&opened);
+    if (!bProven)
+    {
+        /* The refusal is all that goes: a channel closed ahead of it could reach the client first */
+        host_forget_session(1);
+        g_cli.eStage = HOST_WAIT_HELLO;
+        return host_send_plain(pSession, DirectGate_Proto_BuildAuthResult("failed", NULL, "resume refused", nNewId, XFALSE),
+            NULL, 0);
+    }
+
+    char sAnswer[2048];
+    xbyte_buffer_t word;
+    xjson_obj_t *pWord = DirectGate_Proto_NewHeader("auth", nNewId);
+    xbool_t bSealed = pWord != NULL && XJSON_AddString(pWord, "action", "resumed") == XJSON_ERR_NONE &&
+        XJSON_AddU32(pWord, "prevSessionId", nPrevId) == XJSON_ERR_NONE &&
+        XJSON_AddString(pWord, "deviceId", CLI_DEVICE_ID) == XJSON_ERR_NONE &&
+        host_packet(&word, pWord, NULL, 0, &g_cli.e2e, nNewId) &&
+        DirectGate_KeyAuth_Base64Encode(word.pData, word.nUsed, sAnswer, sizeof(sAnswer));
+
+    XJSON_FreeObject(pWord);
+    XByteBuffer_Clear(&word);
+    if (!bSealed) return XAPI_DISCONNECT;
+
+    xjson_obj_t *pResult = DirectGate_Proto_BuildAuthResult("ok", NULL, NULL, nNewId, XFALSE);
+    if (pResult == NULL) return XAPI_DISCONNECT;
+    XJSON_AddBool(pResult, "resumed", XTRUE);
+    XJSON_AddBool(pResult, "resume", XTRUE);
+    XJSON_AddString(pResult, "proof", sAnswer);
+
+    g_cli.bResuming = XFALSE;
+    XSYNC_ATOMIC_ADD(&g_cli.nResumes, 1);
+    return host_send_plain(pSession, pResult, NULL, 0);
+}
+
 static int host_frame(xapi_session_t *pSession)
 {
     xws_frame_t *pFrame = (xws_frame_t*)pSession->pPacket;
     if (pFrame == NULL) return XAPI_DISCONNECT;
+
+    /* Answered as the relay answers every ping */
+    if (pFrame->eType == XWS_PING)
+    {
+        if (XWS_WriteFrame(&pSession->txBuffer, XWebFrame_GetPayload(pFrame), XWebFrame_GetPayloadLength(pFrame), XWS_PONG,
+                XFALSE, XTRUE) != XWS_ERR_NONE) return XAPI_DISCONNECT;
+        return XAPI_EnableEvent(pSession, XPOLLOUT);
+    }
 
     if (pFrame->eType == XWS_PONG)
     {
@@ -1616,7 +1747,7 @@ static int host_frame(xapi_session_t *pSession)
     int nStatus = XAPI_CONTINUE;
     const char *pType = pkg.header.pType != NULL ? pkg.header.pType : "";
 
-    if (strcmp(pType, "role") == 0 && g_cli.eStage == HOST_WAIT_ROLE)
+    if (strcmp(pType, "role") == 0 && (g_cli.eStage == HOST_WAIT_ROLE || g_cli.bResuming))
     {
         xjson_obj_t *pRoot = pkg.jsonHeader.pRootObj;
         const char *pRole = XJSON_GetString(XJSON_GetObject(pRoot, "role"));
@@ -1627,16 +1758,31 @@ static int host_frame(xapi_session_t *pSession)
             pToken != NULL && strcmp(pToken, g_cli.sJwt) == 0)
             XSYNC_ATOMIC_SET(&g_cli.bRoleOk, 1);
 
-        /* The relay pairs the client with the host and hands it a session id. */
-        g_cli.eStage = HOST_WAIT_HELLO;
-        nStatus = host_send(pSession, DirectGate_Proto_BuildCmd("start", NULL, NULL, NULL, CLI_SESSION_ID), NULL, 0);
+        /* The relay pairs the client with the host and hands it a session id: a new one for a new socket */
+        if (!g_cli.bResuming) g_cli.eStage = HOST_WAIT_HELLO;
+        nStatus = host_send_plain(pSession, DirectGate_Proto_BuildCmd("start", NULL, NULL, NULL,
+            g_cli.bResuming ? CLI_RESUME_ID : CLI_SESSION_ID), NULL, 0);
     }
     else if (strcmp(pType, "auth") == 0)
     {
         const directgate_pkg_auth_t *pAuth = (const directgate_pkg_auth_t*)pkg.pPackage;
         if (pAuth == NULL || pAuth->pAction == NULL) nStatus = XAPI_DISCONNECT;
+        else if (strcmp(pAuth->pAction, "resume") == 0) nStatus = host_resume(pSession, &pkg);
         else
         {
+            /* A sign-in on the socket a session would have been resumed on: that session is given up */
+            if (g_cli.bResuming && strcmp(pAuth->pAction, "hello") == 0)
+            {
+                host_forget_session(0);
+                g_cli.eStage = HOST_WAIT_HELLO;
+            }
+
+            /* A sign-in after a refused resume: the refused session's channel is the agent's to drop, not to reuse */
+            if (g_cli.bRefusedOpen && strcmp(pAuth->pAction, "hello") == 0)
+            {
+                host_rtc_stop();
+                g_cli.bRefusedOpen = XFALSE;
+            }
             if (g_cli.eStage == HOST_WAIT_HELLO)
                 g_cli.bKeyMethod = pAuth->pMethod != NULL && strcmp(pAuth->pMethod, "key") == 0;
 
@@ -1660,12 +1806,27 @@ static int service_callback(xapi_ctx_t *pCtx, xapi_session_t *pSession)
     switch (pCtx->eCbType)
     {
         case XAPI_CB_ACCEPTED:
-            if (bRelay)
+            if (bRelay && XSYNC_ATOMIC_GET(&g_cli.bRelayDown)) return XAPI_DISCONNECT;
+            if (bRelay && g_cli.bSessionKept && XSYNC_ATOMIC_GET(&g_cli.bOfferResume))
+            {
+                /* A host that keeps its sessions keeps the one it has, where it was: its client may come back for it */
+                g_cli.bResuming = XTRUE;
+                g_cli.pRelay = pSession;
+            }
+            else if (bRelay)
             {
                 /* Every client connection starts the host's script over. */
+                g_cli.bSessionKept = XFALSE;
+                g_cli.bResuming = XFALSE;
                 host_rtc_stop();
+                g_cli.bRefusedOpen = XFALSE;
                 host_fwd_stop();
                 g_cli.pRelay = pSession;
+
+                /* What the operation before sent and this thread handled only now is not this client's: counted from
+                   here, and its channel's queue was dropped with it */
+                XSYNC_ATOMIC_SET(&g_cli.nRemoteRtcMsgs, 0);
+                XSYNC_ATOMIC_SET(&g_cli.nRemoteRelayMsgs, 0);
                 g_cli.eStage = HOST_WAIT_ROLE;
                 g_cli.bKeyMethod = XFALSE;
                 DirectGate_E2E_Clear(&g_cli.e2e);
@@ -1686,8 +1847,12 @@ static int service_callback(xapi_ctx_t *pCtx, xapi_session_t *pSession)
         case XAPI_CB_CLOSED:
             if (pSession == g_cli.pRelay)
             {
+                /* A socket the client closed ends its session; one lost under it leaves a kept session going on over
+                   its channel, forwarded streams and all */
                 g_cli.pRelay = NULL;
-                host_fwd_stop();
+                if (!g_cli.bHostDropped) g_cli.bSessionKept = XFALSE;
+                g_cli.bHostDropped = XFALSE;
+                if (!g_cli.bSessionKept || !XSYNC_ATOMIC_GET(&g_cli.bOfferResume)) host_fwd_stop();
             }
             return XAPI_CONTINUE;
         case XAPI_CB_TICK:
@@ -1700,6 +1865,7 @@ static int service_callback(xapi_ctx_t *pCtx, xapi_session_t *pSession)
             if (g_cli.pRelay != NULL && XSYNC_ATOMIC_GET(&g_cli.bDropRelay))
             {
                 XSYNC_ATOMIC_SET(&g_cli.bDropRelay, 0);
+                g_cli.bHostDropped = XTRUE;
                 XAPI_Disconnect(g_cli.pRelay);
             }
             if (g_cli.pRelay != NULL && XSYNC_ATOMIC_GET(&g_cli.bSendClose))
@@ -3628,20 +3794,107 @@ static void read_stderr(xexec_t *pExec, char *pText, size_t nSize)
     }
 }
 
-/* dg forwards a port, the bytes go both ways and each side's end of file reaches the other; a signal ends it with 0 */
-static int fwd_round_trip(tty_t *pTty, const char *pCfg, const char *pSpec, int nTarget, uint16_t nTargetPort, int nSignal,
-                          char *pErrors, size_t nErrors)
+/* Reads a running client's stderr into pText, which keeps what came before, until pNeedle is in it; bounded by time */
+static int wait_stderr(xexec_t *pExec, const char *pNeedle, char *pText, size_t nSize, uint32_t nTimeoutMs)
+{
+    uint64_t nDeadline = XTime_GetMonoMs() + nTimeoutMs;
+    size_t nUsed = strlen(pText);
+
+    while (strstr(pText, pNeedle) == NULL && nUsed < nSize - 1 && XTime_GetMonoMs() < nDeadline)
+    {
+        struct pollfd pfd = { pExec->nStdErr, POLLIN, 0 };
+        if (poll(&pfd, 1, 50) <= 0) continue;
+
+        ssize_t nRead = read(pExec->nStdErr, pText + nUsed, nSize - 1 - nUsed);
+        if (nRead < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+        if (nRead <= 0) break;
+
+        nUsed += (size_t)nRead;
+        pText[nUsed] = '\0';
+    }
+
+    return strstr(pText, pNeedle) != NULL;
+}
+
+/* The line of pText that holds pNeedle, as dg's log frames it: a time, the note tag,
+   then words that begin with pWords. Those words, or NULL. */
+static const char* framed_words(const char *pText, const char *pNeedle, const char *pWords)
+{
+    const char *pAt = strstr(pText, pNeedle);
+    if (pAt == NULL) return NULL;
+
+    const char *pLine = pAt;
+    while (pLine > pText && pLine[-1] != '\n') pLine--;
+
+    unsigned int nHour, nMinute, nSecond, nMs;
+    if (sscanf(pLine, "%2u:%2u:%2u.%3u", &nHour, &nMinute, &nSecond, &nMs) != 4 || pLine[12] != ' ') return NULL;
+    if (strncmp(pLine + 13, "<note>", 6) != 0) return NULL;
+
+    const char *pWord = pLine + 19;
+    while (*pWord == ' ') pWord++;
+    return (pWord <= pAt && !strncmp(pWord, pWords, strlen(pWords))) ? pWord : NULL;
+}
+
+/* pNeedle begins a line of pText: dg's words as they are, with nothing in front */
+static int plain_line(const char *pText, const char *pNeedle)
+{
+    const char *pAt = strstr(pText, pNeedle);
+    return pAt != NULL && (pAt == pText || pAt[-1] == '\n');
+}
+
+/* The routes dg logged, at note: each named with its candidates' types, none the same as the one before it. ICE
+   reports connected, then completed; the pair it uses can change in between - a peer-reflexive candidate learned
+   first, the signalled one after - and then each is news. On failure, what was logged goes to stderr. */
+static int routes_logged_once(const char *pText)
+{
+    const char *pTag = "<note>  Selected WebRTC transport: ";
+    char sLast[256] = "";
+    int nRoutes = 0, nOk = 1;
+
+    for (const char *pAt = strstr(pText, pTag); pAt != NULL; pAt = strstr(pAt + 1, pTag))
+    {
+        const char *pRoute = pAt + strlen(pTag);
+        size_t nLength = strcspn(pRoute, "\r\n");
+        char sRoute[256];
+        snprintf(sRoute, sizeof(sRoute), "%.*s", (int)nLength, pRoute);
+
+        if (strstr(sRoute, "route(p2p), local(") == NULL || strstr(sRoute, "), remote(") == NULL) nOk = 0;
+        if (!strcmp(sRoute, sLast)) nOk = 0;
+        xstrncpy(sLast, sizeof(sLast), sRoute);
+        nRoutes++;
+    }
+
+    if (nOk && nRoutes > 0) return 1;
+    for (const char *pAt = strstr(pText, pTag); pAt != NULL; pAt = strstr(pAt + 1, pTag))
+        fprintf(stderr, "client_e2e_smoke: logged %.*s\n", (int)strcspn(pAt, "\r\n"), pAt);
+    return 0;
+}
+
+static int count_of(const char *pText, const char *pNeedle)
+{
+    int nCount = 0;
+    for (const char *pAt = strstr(pText, pNeedle); pAt != NULL; pAt = strstr(pAt + 1, pNeedle)) nCount++;
+    return nCount;
+}
+
+/* dg forwards a port, the bytes go both ways and each side's end of file reaches the other; a signal ends it with 0.
+   pVerbose, when given, is dg's -v. */
+static int fwd_round_trip(tty_t *pTty, const char *pCfg, const char *pSpec, const char *pVerbose, int nTarget,
+                          uint16_t nTargetPort, int nSignal, char *pErrors, size_t nErrors)
 {
     xexec_t exec;
     const char *args[] = { "forward", "-c", pCfg, CLI_DEVICE_ID, pSpec, NULL };
-    CHECK(cli_spawn(pTty, args, &exec), "start dg forward");
+    const char *verbose[] = { "forward", "-v", pVerbose, "-c", pCfg, CLI_DEVICE_ID, pSpec, NULL };
+    CHECK(cli_spawn(pTty, pVerbose != NULL ? verbose : args, &exec), "start dg forward");
 
-    char sLine[256], sExpected[64];
+    char sLine[256], sExpected[64], sWhole[96];
     unsigned int nPort = 0;
     snprintf(sExpected, sizeof(sExpected), " -> localhost:%u\n", (unsigned)nTargetPort);
     CHECK(read_stdout_line(&exec, sLine, sizeof(sLine), 30000), "dg prints where it listens, once the device agreed");
     CHECK(sscanf(sLine, "127.0.0.1:%u", &nPort) == 1 && nPort > 0 && nPort < 65536 && strstr(sLine, sExpected) != NULL,
         "the line names the local address, the port the system chose, and the target");
+    snprintf(sWhole, sizeof(sWhole), "127.0.0.1:%u -> localhost:%u\n", nPort, (unsigned)nTargetPort);
+    CHECK(!strcmp(sLine, sWhole), "and is only that: a program reading stdout gets it as it is, with -v too");
 
     int nApp = fwd_connect((uint16_t)nPort);
     CHECK(nApp >= 0, "an application connects to the forwarded port");
@@ -3706,16 +3959,63 @@ static int scenario_forward(tty_t *pTty, const char *pCfg, const char *pRoot)
     nCode = cli_run(pTty, denied, NULL, 0, &res);
     CHECK(nCode == 255 && strstr(out_of(&res.errors), "allow list does not include it") != NULL,
         "a target the device does not allow fails, and says why");
+    CHECK(plain_line(out_of(&res.errors), "dg: forward: localhost:"), "in dg's own words, as they are");
     CHECK(strstr(out_of(&res.output), "->") == NULL, "nothing was listened on for it");
     XExec_ResultClear(&res);
 
-    /* Over the data channel; Ctrl-C ends it */
+    /* -v 1 is what dg shows anyway; from -v 2, stderr is dg's log, and what dg says itself is one of its lines */
     reset_outputs();
-    if (fwd_round_trip(pTty, pCfg, sSpec, nTarget, nTargetPort, SIGINT, sErrors, sizeof(sErrors))) return 1;
+    const char *deniedQuiet[] = { "forward", "-v", "1", "-c", pCfg, CLI_DEVICE_ID, sDenied, NULL };
+    nCode = cli_run(pTty, deniedQuiet, NULL, 0, &res);
+    CHECK(nCode == 255 && plain_line(out_of(&res.errors), "dg: forward: localhost:"), "-v 1 leaves dg's words as they are");
+    XExec_ResultClear(&res);
+
+    reset_outputs();
+    const char *deniedLogged[] = { "forward", "-v", "2", "-c", pCfg, CLI_DEVICE_ID, sDenied, NULL };
+    nCode = cli_run(pTty, deniedLogged, NULL, 0, &res);
+    CHECK(nCode == 255 && framed_words(out_of(&res.errors), "allow list does not include it", "Forward: localhost:"),
+        "with -v the refusal is a line of the log, under Forward: as the log's own lines are under theirs");
+    CHECK(strstr(out_of(&res.errors), "dg: forward:") == NULL, "and not a line of its own among the log's");
+    XExec_ResultClear(&res);
+
+    /* Over the data channel, with dg's log on stderr; Ctrl-C ends it */
+    reset_outputs();
+    if (fwd_round_trip(pTty, pCfg, sSpec, "2", nTarget, nTargetPort, SIGINT, sErrors, sizeof(sErrors))) return 1;
     CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdRtcMsgs) > 0 && XSYNC_ATOMIC_GET(&g_cli.nFwdRelayMsgs) == 0,
         "the streams go over the data channel, and none of them over the relay");
     CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdViolations) == 0, "the client keeps to the protocol");
     CHECK(strstr(sErrors, "through the relay") == NULL, "no word of the relay when the channel carries it");
+    CHECK(routes_logged_once(sErrors),
+        "the route is logged once, with the candidates' types, though ICE reports it connected and then completed");
+    CHECK(strstr(sErrors, " -> localhost:") == NULL && strstr(sErrors, "Forward: listening on") == NULL,
+        "the log leaves the listening line to stdout, which is not the terminal");
+
+    /* With -v on the terminal stdout shares, the listening line is a line of the log there,
+       one that says what it is; so is each connection */
+    reset_outputs();
+    char sGoTo[96];
+    snprintf(sGoTo, sizeof(sGoTo), ", connections go to localhost:%u on the device", (unsigned)nTargetPort);
+    const char *onTerminal[] = { "forward", "-v", "3", "-c", pCfg, CLI_DEVICE_ID, sSpec, NULL };
+    CHECK(tty_start(pTty, onTerminal, XTRUE), "start dg forward -v 3 on a terminal");
+    CHECK(tty_expect(pTty, sGoTo, 30000), "dg says where it listens on the terminal, and where the connections go");
+
+    const char *pListening = framed_words(pTty->sScreen, sGoTo, "Forward: listening on 127.0.0.1:");
+    unsigned int nTermPort = 0;
+    CHECK(pListening != NULL && sscanf(pListening, "Forward: listening on 127.0.0.1:%u", &nTermPort) == 1 &&
+          nTermPort > 0 && nTermPort < 65536, "as a line of the log: timestamped and tagged like the rest, under Forward:");
+    CHECK(count_of(pTty->sScreen, sGoTo) == 1 && strstr(pTty->sScreen, " -> localhost:") == NULL,
+        "and only there, not once more as a bare line of its own");
+
+    int nTermApp = fwd_connect((uint16_t)nTermPort);
+    CHECK(nTermApp >= 0, "an application connects to the port on the terminal's forward");
+    int nTermConn = fwd_accept(nTarget, 30000);
+    CHECK(nTermConn >= 0, "and the device connects to the target");
+    CHECK(tty_expect(pTty, "Forwarded connection accepted: stream(1), from(127.0.0.1:", 30000),
+        "the connection is logged with who made it");
+    close(nTermApp);
+    close(nTermConn);
+    CHECK(tty_expect(pTty, "Forwarded connection closed: stream(1)", 30000), "and its end too");
+    CHECK(kill(pTty->nPid, SIGINT) == 0 && tty_finish(pTty, 20000) == 0, "a signal ends it with 0 on a terminal as well");
     CHECK(XSYNC_ATOMIC_GET(&g_cli.nConnects) > 0 && XSYNC_ATOMIC_GET(&g_cli.nOtherKinds) == 0 &&
         XSYNC_ATOMIC_GET(&g_cli.nForwardKinds) == XSYNC_ATOMIC_GET(&g_cli.nConnects),
         "each connect of a forward tells the API it opens one, for the account's activity feed");
@@ -3723,14 +4023,16 @@ static int scenario_forward(tty_t *pTty, const char *pCfg, const char *pRoot)
     /* On the relay, when the device cannot set WebRTC up: the same, with a word about it; SIGTERM ends it too */
     reset_outputs();
     XSYNC_ATOMIC_SET(&g_cli.eRtcMode, HOST_RTC_REFUSE);
-    if (fwd_round_trip(pTty, pCfg, sSpec, nTarget, nTargetPort, SIGTERM, sErrors, sizeof(sErrors))) return 1;
+    if (fwd_round_trip(pTty, pCfg, sSpec, NULL, nTarget, nTargetPort, SIGTERM, sErrors, sizeof(sErrors))) return 1;
     CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdRelayMsgs) > 0 && XSYNC_ATOMIC_GET(&g_cli.nFwdRtcMsgs) == 0,
         "without a channel the relay carries the streams");
-    CHECK(strstr(sErrors, "through the relay") != NULL, "and dg says the data goes through the relay");
+    CHECK(plain_line(sErrors, "dg: forward: no direct connection to the device") && strstr(sErrors, "through the relay"),
+        "and dg says the data goes through the relay, a line of its own without -v");
     CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdViolations) == 0, "the client keeps to the protocol on the relay too");
 
-    /* The channel goes while bytes flow: dg fails, and nothing of the streams moves over to the relay - where it
-       could reach the device ahead of what was lost with the channel */
+    /* The channel goes while bytes flow: what was open through it is reset - nothing of it moves over to the relay,
+       where it could reach the device ahead of what was lost with the channel - and the forward goes on with a new
+       session, on the port it had */
     reset_outputs();
     XSYNC_ATOMIC_SET(&g_cli.bFwdDropOnData, 1);
     xexec_t exec;
@@ -3746,25 +4048,47 @@ static int scenario_forward(tty_t *pTty, const char *pCfg, const char *pRoot)
     CHECK(nConn >= 0, "the device connects to the target");
 
     /* The application keeps writing as the channel goes, so that dg has bytes to send the moment it is gone */
-    char sChunk[1024];
+    char sChunk[1024], sSaid[8192] = "";
     memset(sChunk, 'f', sizeof(sChunk));
     uint64_t nDeadline = XTime_GetMonoMs() + 30000;
-    int nExited = 0;
-    while (!nExited && XTime_GetMonoMs() < nDeadline)
+    int nReset = 0;
+    while (!nReset && XTime_GetMonoMs() < nDeadline)
     {
         struct pollfd pfd = { nApp, POLLOUT, 0 };
         if (poll(&pfd, 1, 5) > 0 && (pfd.revents & POLLOUT)) send(nApp, sChunk, sizeof(sChunk), MSG_NOSIGNAL | MSG_DONTWAIT);
 
         char sDrain[4096];
         while (recv(nConn, sDrain, sizeof(sDrain), MSG_DONTWAIT) > 0) {}
-        nExited = XExec_Wait(&exec, 0) == XSTDOK;
+        nReset = wait_stderr(&exec, "open connections were reset", sSaid, sizeof(sSaid), 5);
     }
 
-    CHECK(nExited && exec.nExitCode == 255, "forwarding whose data channel is lost fails");
-    CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdRelayMsgs) == 0, "and nothing of its streams moves to the relay");
-    XExec_Close(&exec);
+    CHECK(nReset && plain_line(sSaid, "dg: forward: the connection to the device was lost; open connections were reset"),
+        "forwarding whose data channel is lost resets what was open through it, and says so");
+    CHECK(wait_stderr(&exec, "dg: forward: reconnected to the device", sSaid, sizeof(sSaid), 60000),
+        "and says when it is back, on a new session");
+    CHECK(XExec_Wait(&exec, 0) != XSTDOK, "without having ended");
     close(nApp);
     close(nConn);
+
+    /* The port it had takes the next connection, through the new session */
+    nApp = fwd_connect((uint16_t)nPort);
+    CHECK(nApp >= 0, "an application connects to the same port");
+    nConn = fwd_accept(nTarget, 30000);
+    CHECK(nConn >= 0, "and the device connects to the target for it");
+    CHECK(send(nApp, "again", 5, MSG_NOSIGNAL) == 5 && fwd_expect(nConn, "again", XFALSE, 30000) &&
+          send(nConn, "back", 4, MSG_NOSIGNAL) == 4 && fwd_expect(nApp, "back", XFALSE, 30000), "the bytes go both ways");
+    close(nApp);
+    close(nConn);
+
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nFwdRelayMsgs) == 0, "nothing of the streams moved to the relay, before or after");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nConnects) == 2 && XSYNC_ATOMIC_GET(&g_cli.nForwardKinds) == 2,
+        "the new session was asked of the API as a forward's");
+    CHECK(XExec_Kill(&exec, SIGTERM) == XSTDOK && XExec_Wait(&exec, 20000) == XSTDOK && exec.nExitCode == 0,
+        "a signal ends it with 0");
+    read_stderr(&exec, sSaid + strlen(sSaid), sizeof(sSaid) - strlen(sSaid));
+    CHECK(count_of(sSaid, "dg: forward: reconnected to the device") == 1 &&
+          count_of(sSaid, "dg: forward: the connection to the device was lost") == 1, "each said once");
+    XExec_Close(&exec);
     close(nTarget);
 
     /* The scenarios after this one sign in with the password, to a host that offers neither */
@@ -3772,6 +4096,216 @@ static int scenario_forward(tty_t *pTty, const char *pCfg, const char *pRoot)
     XSYNC_ATOMIC_SET(&g_cli.bOfferForward, 0);
     XSYNC_ATOMIC_SET(&g_cli.nFwdAllowPort, 0);
     XSYNC_ATOMIC_SET(&g_cli.bOfferExec, 0);
+    return 0;
+}
+
+/* The bytes go both ways through a forwarded connection that is open */
+static int fwd_both_ways(int nApp, int nConn, const char *pThere, const char *pBack)
+{
+    size_t nThere = strlen(pThere);
+    size_t nBack = strlen(pBack);
+
+    return send(nApp, pThere, nThere, MSG_NOSIGNAL) == (ssize_t)nThere && fwd_expect(nConn, pThere, XFALSE, 30000) &&
+        send(nConn, pBack, nBack, MSG_NOSIGNAL) == (ssize_t)nBack && fwd_expect(nApp, pBack, XFALSE, 30000);
+}
+
+/* ---- staying connected: the relay link goes, the session does not --------------------------------- */
+
+/* As wait_count, reading the terminal meanwhile */
+static int tty_wait_count(tty_t *pTty, xatomic_t *pCount, xatomic_t nWant, uint32_t nTimeoutMs)
+{
+    uint64_t nDeadline = XTime_GetMonoMs() + nTimeoutMs;
+    while (XSYNC_ATOMIC_GET(pCount) < nWant && XTime_GetMonoMs() < nDeadline) tty_pump(pTty, 20);
+    return XSYNC_ATOMIC_GET(pCount) >= nWant;
+}
+
+/* dg keeps a session whose relay link was lost, as the web client does: it goes on over its data channel while a new
+   link is made, and the agent moves it onto that link once dg proves it holds the session's keys. A forward whose
+   session cannot be kept signs in again - with the password it was given - and listens on the port it had. */
+static int scenario_resilience(tty_t *pTty, const char *pCfg, const char *pRoot)
+{
+    const char *args[] = { "-c", pCfg, CLI_DEVICE_ID, NULL };
+
+    /* The relay drops the link and takes no other for a while: what is typed, and the host's ping, go over the channel.
+       What dg logs meanwhile is not on the terminal, which the session's output has; the host counts what happens. */
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.eFault, FAULT_P2P);
+    XSYNC_ATOMIC_SET(&g_cli.bOfferResume, 1);
+    CHECK(tty_start(pTty, args, XFALSE), "start a session on a host that keeps its sessions");
+    CHECK(tty_expect(pTty, "Password for", 20000) && tty_type(pTty, CLI_SECRET "\n"), "log in");
+    CHECK(wait_flag(&g_cli.bRtcConnected, 30000, pTty), "the session goes direct");
+    CHECK(tty_expect(pTty, CLI_GREETING, 20000), "and the host's greeting arrives over the data channel");
+
+    XSYNC_ATOMIC_SET(&g_cli.bRelayDown, 1);
+    XSYNC_ATOMIC_SET(&g_cli.bDropRelay, 1);
+    CHECK(tty_wait_count(pTty, &g_cli.nConnects, 2, 20000), "the relay link goes, and dg asks for a new one");
+    CHECK(tty_type(pTty, CLI_TYPED "\r") && wait_flag(&g_cli.bRtcTyped, 20000, pTty),
+        "what is typed while the relay is down reaches the host over the data channel");
+    CHECK(wait_flag(&g_cli.bPongSeen, 20000, pTty), "and the host's ping is answered over it");
+
+    XSYNC_ATOMIC_SET(&g_cli.bRelayDown, 0);
+    CHECK(tty_wait_count(pTty, &g_cli.nResumes, 1, 60000), "once the relay is back, the session moves onto it");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nResumeAsks) == 1 && XSYNC_ATOMIC_GET(&g_cli.nResumes) == 1,
+        "asked once, with a proof the host opened under the session's keys");
+    CHECK(strstr(pTty->sScreen, "The connection to the device was lost") == NULL, "and dg never said the session was gone");
+    XSYNC_ATOMIC_SET(&g_cli.bSendClose, 1);
+    CHECK(tty_finish(pTty, 20000) == 0, "the host closes it on the new link, and it ends cleanly");
+
+    /* A host that refuses the resume ends the session, as a failure, with the reason */
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.eFault, FAULT_P2P);
+    XSYNC_ATOMIC_SET(&g_cli.bOfferResume, 1);
+    XSYNC_ATOMIC_SET(&g_cli.bRefuseResume, 1);
+    CHECK(tty_start(pTty, args, XFALSE), "start a session on a host that will refuse its resume");
+    CHECK(tty_expect(pTty, "Password for", 20000) && tty_type(pTty, CLI_SECRET "\n"), "log in");
+    CHECK(wait_flag(&g_cli.bRtcConnected, 30000, pTty) && tty_expect(pTty, CLI_GREETING, 20000), "the session goes direct");
+    XSYNC_ATOMIC_SET(&g_cli.bDropRelay, 1);
+    CHECK(tty_expect(pTty, "The connection to the device was lost: the device did not resume the session (resume refused)",
+        60000), "dg says on the terminal it gave back that the device refused");
+    CHECK(tty_finish(pTty, 20000) == 255, "and the session ends as dg's failure");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nResumeAsks) == 1 && XSYNC_ATOMIC_GET(&g_cli.nResumes) == 0, "after one ask");
+
+    /* An agent that keeps no sessions is not asked to: the session ends with its link, as it always did */
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.eFault, FAULT_P2P);
+    CHECK(tty_start(pTty, args, XFALSE), "start a session on a host that keeps none");
+    CHECK(tty_expect(pTty, "Password for", 20000) && tty_type(pTty, CLI_SECRET "\n"), "log in");
+    CHECK(wait_flag(&g_cli.bRtcConnected, 30000, pTty) && tty_expect(pTty, CLI_GREETING, 20000), "the session goes direct");
+    XSYNC_ATOMIC_SET(&g_cli.bDropRelay, 1);
+    CHECK(tty_finish(pTty, 20000) == 0, "the relay link goes, and the session with it");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nResumeAsks) == 0 && XSYNC_ATOMIC_GET(&g_cli.nConnects) == 1, "with no new link made");
+
+    /* ---- forwarding, which listens on: its session goes on, or a new one takes its place ---- */
+
+    uint16_t nTargetPort = 0;
+    int nTarget = fwd_listen(&nTargetPort);
+    CHECK(nTarget >= 0, "a target stands in for the service on the device");
+    XSYNC_ATOMIC_SET(&g_cli.nFwdAllowPort, nTargetPort);
+    XSYNC_ATOMIC_SET(&g_cli.bOfferExec, 1);
+    XSYNC_ATOMIC_SET(&g_cli.bOfferForward, 1);
+    XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 1);
+
+    char sSpec[64], sArrow[64], sSaid[16384] = "";
+    snprintf(sSpec, sizeof(sSpec), "0:localhost:%u", (unsigned)nTargetPort);
+    snprintf(sArrow, sizeof(sArrow), " -> localhost:%u", (unsigned)nTargetPort);
+
+    /* On a password, to a host that keeps nothing: the forward signs in again with the password it was given */
+    reset_outputs();
+    const char *fwdArgs[] = { "forward", "-c", pCfg, CLI_DEVICE_ID, sSpec, NULL };
+    CHECK(tty_start(pTty, fwdArgs, XFALSE), "start a forward that signs in with the password");
+    CHECK(tty_expect(pTty, "Password for", 20000) && tty_type(pTty, CLI_SECRET "\n"), "log in");
+    CHECK(tty_expect(pTty, sArrow, 30000), "dg listens");
+
+    unsigned int nPort = 0;
+    const char *pListening = strstr(pTty->sScreen, "127.0.0.1:");
+    CHECK(pListening != NULL && sscanf(pListening, "127.0.0.1:%u", &nPort) == 1 && nPort > 0 && nPort < 65536,
+        "on the port the system chose");
+
+    int nApp = fwd_connect((uint16_t)nPort);
+    int nConn = nApp >= 0 ? fwd_accept(nTarget, 30000) : -1;
+    CHECK(nConn >= 0 && fwd_both_ways(nApp, nConn, "ping", "pong"), "a connection goes through it");
+    XSYNC_ATOMIC_SET(&g_cli.bDropRelay, 1);
+    CHECK(tty_expect(pTty, "dg: forward: reconnected to the device", 60000), "the relay link goes, and the forward comes back");
+    CHECK(strstr(pTty->sScreen, "dg: forward: the connection to the device was lost; open connections were reset") != NULL,
+        "having reset what was open, and said so");
+    close(nApp);
+    close(nConn);
+
+    nApp = fwd_connect((uint16_t)nPort);
+    nConn = nApp >= 0 ? fwd_accept(nTarget, 30000) : -1;
+    CHECK(nConn >= 0 && fwd_both_ways(nApp, nConn, "again", "back"), "the port it had takes the next connection");
+    close(nApp);
+    close(nConn);
+
+    CHECK(count_of(pTty->sScreen, "Password for") == 1, "the password was asked for once: the new session signed in with it");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nConnects) == 2 && XSYNC_ATOMIC_GET(&g_cli.nForwardKinds) == 2 &&
+          XSYNC_ATOMIC_GET(&g_cli.nResumeAsks) == 0, "a new session, asked of the API as a forward's, and no resume");
+    CHECK(kill(pTty->nPid, SIGINT) == 0 && tty_finish(pTty, 20000) == 0, "a signal ends it with 0");
+
+    /* The key from here on */
+    char sKey[256];
+    snprintf(sKey, sizeof(sKey), "%s/.config/directgate/auth/key.json", pRoot);
+    directgate_client_key_t key;
+    CHECK(DirectGate_KeyAuth_KeyGenerate(&key) && DirectGate_KeyAuth_KeySave(&key, sKey) &&
+        DirectGate_KeyAuth_Base64Encode(key.clientPub, sizeof(key.clientPub), g_cli.sAuthorizedKey,
+            sizeof(g_cli.sAuthorizedKey)), "make the client key, and authorize it for forwarding");
+    DirectGate_KeyAuth_KeyCleanse(&key);
+
+    /* To a host that keeps its sessions, the forward's goes on over its channel: an open connection is never reset */
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.bOfferResume, 1);
+    const char *keyed[] = { "forward", "-v", "2", "-c", pCfg, CLI_DEVICE_ID, sSpec, NULL };
+    xexec_t exec;
+    char sLine[256];
+    CHECK(cli_spawn(pTty, keyed, &exec), "start a forward that signs in with the key");
+    CHECK(read_stdout_line(&exec, sLine, sizeof(sLine), 30000) && sscanf(sLine, "127.0.0.1:%u", &nPort) == 1, "dg listens");
+
+    nApp = fwd_connect((uint16_t)nPort);
+    nConn = nApp >= 0 ? fwd_accept(nTarget, 30000) : -1;
+    CHECK(nConn >= 0 && fwd_both_ways(nApp, nConn, "ping", "pong"), "a connection goes through it");
+
+    XSYNC_ATOMIC_SET(&g_cli.bRelayDown, 1);
+    XSYNC_ATOMIC_SET(&g_cli.bDropRelay, 1);
+    CHECK(wait_stderr(&exec, "the session goes on over its data channel", sSaid, sizeof(sSaid), 20000),
+        "the relay link goes, and the forward's session stays");
+    CHECK(fwd_both_ways(nApp, nConn, "during", "meanwhile"), "the open connection carries on while the relay is down");
+
+    XSYNC_ATOMIC_SET(&g_cli.bRelayDown, 0);
+    CHECK(wait_stderr(&exec, "Resumed the session on a new relay link", sSaid, sizeof(sSaid), 60000),
+        "once the relay is back, the session moves onto it");
+    CHECK(fwd_both_ways(nApp, nConn, "after", "still"), "and the same connection carries on after");
+    close(nApp);
+    close(nConn);
+
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nResumes) == 1 && XSYNC_ATOMIC_GET(&g_cli.nFwdRelayMsgs) == 0,
+        "resumed once, and nothing of the streams went over the relay");
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nConnects) >= 2 && XSYNC_ATOMIC_GET(&g_cli.nOtherKinds) == 0 &&
+        XSYNC_ATOMIC_GET(&g_cli.nForwardKinds) == XSYNC_ATOMIC_GET(&g_cli.nConnects), "each new link asked as a forward's");
+    CHECK(XExec_Kill(&exec, SIGTERM) == XSTDOK && XExec_Wait(&exec, 20000) == XSTDOK && exec.nExitCode == 0,
+        "a signal ends it with 0");
+    read_stderr(&exec, sSaid + strlen(sSaid), sizeof(sSaid) - strlen(sSaid));
+    XExec_Close(&exec);
+    CHECK(strstr(sSaid, "Forward: the connection to the device was lost") == NULL &&
+          strstr(sSaid, "Forward: reconnected to the device") == NULL, "and the forward never had to come back");
+
+    /* A host that refuses the resume: the forward signs in again on the link it asked on, and listens on */
+    reset_outputs();
+    sSaid[0] = '\0';
+    XSYNC_ATOMIC_SET(&g_cli.bOfferResume, 1);
+    XSYNC_ATOMIC_SET(&g_cli.bRefuseResume, 1);
+    CHECK(cli_spawn(pTty, keyed, &exec), "start a forward on a host that will refuse its resume");
+    CHECK(read_stdout_line(&exec, sLine, sizeof(sLine), 30000) && sscanf(sLine, "127.0.0.1:%u", &nPort) == 1, "dg listens");
+
+    nApp = fwd_connect((uint16_t)nPort);
+    nConn = nApp >= 0 ? fwd_accept(nTarget, 30000) : -1;
+    CHECK(nConn >= 0 && fwd_both_ways(nApp, nConn, "ping", "pong"), "a connection goes through it");
+    XSYNC_ATOMIC_SET(&g_cli.bDropRelay, 1);
+    CHECK(wait_stderr(&exec, "Forward: reconnected to the device", sSaid, sizeof(sSaid), 60000),
+        "the relay link goes, the resume is refused, and the forward comes back");
+    CHECK(strstr(sSaid, "The device did not resume the session (resume refused), the forward signs in again") != NULL &&
+          strstr(sSaid, "Forward: the connection to the device was lost; open connections were reset") != NULL,
+        "having said why, and reset what was open");
+    close(nApp);
+    close(nConn);
+
+    nApp = fwd_connect((uint16_t)nPort);
+    nConn = nApp >= 0 ? fwd_accept(nTarget, 30000) : -1;
+    CHECK(nConn >= 0 && fwd_both_ways(nApp, nConn, "again", "back"), "the port it had takes the next connection");
+    close(nApp);
+    close(nConn);
+
+    CHECK(XSYNC_ATOMIC_GET(&g_cli.nResumeAsks) == 1 && XSYNC_ATOMIC_GET(&g_cli.nResumes) == 0 &&
+          XSYNC_ATOMIC_GET(&g_cli.nConnects) == 2, "one ask, and the new session on the link it was asked on");
+    CHECK(XExec_Kill(&exec, SIGTERM) == XSTDOK && XExec_Wait(&exec, 20000) == XSTDOK && exec.nExitCode == 0,
+        "a signal ends it with 0");
+    XExec_Close(&exec);
+    close(nTarget);
+
+    g_cli.sAuthorizedKey[0] = '\0';
+    XSYNC_ATOMIC_SET(&g_cli.bOfferForward, 0);
+    XSYNC_ATOMIC_SET(&g_cli.nFwdAllowPort, 0);
+    XSYNC_ATOMIC_SET(&g_cli.bOfferExec, 0);
+    XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 0);
     return 0;
 }
 
@@ -5388,6 +5922,47 @@ static int worker_losses(tty_t *pTty, const char *pCfg, const char *pRoot)
 }
 
 /*
+ * A connection kept on the relay - the device left the offer unanswered - offers a data channel again while nothing is
+ * attached to it, and moves to the one that comes up. Operations attached meanwhile run on the relay, and the move waits
+ * for the device to have taken all of them; the operations after it run over the channel alone.
+ */
+static int worker_moves(tty_t *pTty, const char *pCfg, const char *pRoot)
+{
+    xexec_result_t res;
+    const char *failing[] = { "exec", "-c", pCfg, CLI_DEVICE_ID, "fail", "3", NULL };
+
+    reset_outputs();
+    XSYNC_ATOMIC_SET(&g_cli.eRtcMode, HOST_RTC_IGNORE);
+    XSYNC_ATOMIC_SET(&g_cli.nHostMarks, 0);
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_connected() && XSYNC_ATOMIC_GET(&g_cli.nRemoteRelayMsgs) > 0 &&
+        XSYNC_ATOMIC_GET(&g_cli.nRemoteRtcMsgs) == 0, "an offer left unanswered keeps the connection on the relay");
+    XExec_ResultClear(&res);
+
+    /* The host answers from here on. The operations come with gaps, in which the offer goes out and the move is made. */
+    int bMoved = 0;
+    uint64_t nDeadlineMs = XTime_GetMonoMs() + 120000U;
+    while (!bMoved && XTime_GetMonoMs() < nDeadlineMs)
+    {
+        usleep(500000);
+        reset_outputs();
+        CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_reused(), "the connection serves operations meanwhile");
+        XExec_ResultClear(&res);
+        bMoved = XSYNC_ATOMIC_GET(&g_cli.nRemoteRelayMsgs) == 0 && XSYNC_ATOMIC_GET(&g_cli.nRemoteRtcMsgs) > 0;
+    }
+
+    CHECK(bMoved, "it moves to the data channel once one is up");
+    reset_outputs();
+    CHECK(cli_run(pTty, failing, NULL, 0, &res) == 3 && worker_reused() && XSYNC_ATOMIC_GET(&g_cli.nRemoteRelayMsgs) == 0 &&
+        XSYNC_ATOMIC_GET(&g_cli.nRemoteRtcMsgs) > 0, "and the operations after it run over the channel alone");
+    XExec_ResultClear(&res);
+
+    const char *dropAll[] = { "disconnect", "-c", pCfg, NULL };
+    CHECK(cli_run(pTty, dropAll, NULL, 0, &res) == 0 && worker_wait_gone(pRoot, 20000), "end it");
+    XExec_ResultClear(&res);
+    return 0;
+}
+
+/*
  * dg -A, with something kept at pSocket: a listener of the test's own, as this relay has one session at a time and would
  * end a real one by itself. Let in, the key has what was kept for that device closed; not let in, nothing is.
  */
@@ -5810,7 +6385,8 @@ static int worker_names(tty_t *pTty, const char *pCfg, const char *pRoot)
 typedef enum {
     WORKERS_USE,                    /* Operations on the connections that are kept */
     WORKERS_ENDS,                   /* How those are opened, and lost */
-    WORKERS_NAMES                   /* And found, whatever the device is called */
+    WORKERS_NAMES,                  /* And found, whatever the device is called */
+    WORKERS_MOVE                    /* One kept on the relay, moved to a data channel */
 } workers_part_t;
 
 static int scenario_workers(tty_t *pTty, const char *pOffCfg, const char *pRoot, workers_part_t ePart)
@@ -5831,6 +6407,10 @@ static int scenario_workers(tty_t *pTty, const char *pOffCfg, const char *pRoot,
     if (ePart == WORKERS_NAMES)
     {
         nResult = worker_names(pTty, sCfg, pRoot);
+    }
+    else if (ePart == WORKERS_MOVE)
+    {
+        nResult = worker_moves(pTty, sCfg, pRoot);
     }
     else if (ePart == WORKERS_USE)
     {
@@ -5858,10 +6438,12 @@ int main(int argc, char *argv[])
     xbool_t bWorkers = strncmp(pMode, "workers", 7) == 0;
     xbool_t bForward = strcmp(pMode, "forward") == 0;
     xbool_t bStdin = strcmp(pMode, "stdin") == 0;
-    xbool_t bWhole = !bWorkers && !bForward && !bStdin;
+    xbool_t bResilience = strcmp(pMode, "resilience") == 0;
+    xbool_t bWhole = !bWorkers && !bForward && !bStdin && !bResilience;
     workers_part_t eWorkersPart = WORKERS_USE;
     if (strcmp(pMode, "workers-ends") == 0) eWorkersPart = WORKERS_ENDS;
     if (strcmp(pMode, "workers-names") == 0) eWorkersPart = WORKERS_NAMES;
+    if (strcmp(pMode, "workers-move") == 0) eWorkersPart = WORKERS_MOVE;
     memset(&g_cli, 0, sizeof(g_cli));
     signal(SIGPIPE, SIG_IGN);
 
@@ -5941,6 +6523,7 @@ int main(int argc, char *argv[])
         XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 0);
     }
     if (!nResult && bStdin) nResult = scenario_stdin(&tty, sCfg, sRoot);
+    if (!nResult && bResilience) nResult = scenario_resilience(&tty, sCfg, sRoot);
     if (!nResult && bWhole)
     {
         /* Remote operations meet a host that answers their offers: their data runs over a real data channel */

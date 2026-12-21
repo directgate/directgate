@@ -291,7 +291,7 @@ static int DirectGate_Forward_HandleOpen(directgate_session_t *pSession, const d
     pStream->nUser = target.nPort | (bFallback ? DIRECTGATE_FORWARD_FALLBACK : 0);
     pSession->forward.nStreams++;
 
-    xlogi("Forward stream connecting: sid(%u), wsfd(%d), stream(%u), target(%s)",
+    xlogd("Forward stream connecting: sid(%u), wsfd(%d), stream(%u), target(%s)",
         pSession->nSessionId, DirectGate_Forward_GetWsFd(pSession), nId, sLabel);
 
     return XAPI_CONTINUE;
@@ -409,7 +409,7 @@ int DirectGate_Forward_Start(directgate_session_t *pSession)
 
     if (nStatus < 0) return DirectGate_Session_Close(pSession, "forward ready failed");
 
-    xlogi("Forward mode activated: sid(%u), wsfd(%d), rules(%u)",
+    xlogn("Forward mode activated: sid(%u), wsfd(%d), rules(%u)",
         pSession->nSessionId, DirectGate_Forward_GetWsFd(pSession), pSession->pCfg->forward.nRuleCount);
 
     return XAPI_CONTINUE;
@@ -496,7 +496,7 @@ int DirectGate_Forward_Check(directgate_session_t *pSession, uint64_t nNowMs)
        command does (DirectGate_CMD_Check), rather than carry on with a gap neither end would see */
     if (pSession->eBulkPin == DIRECTGATE_BULK_CHANNEL && !DirectGate_WebRTC_IsConnected(&pSession->webrtc))
     {
-        xlogw("Data channel lost during port forwarding: sid(%u), wsfd(%d), streams(%u)",
+        xlogi("Data channel lost during port forwarding: sid(%u), wsfd(%d), streams(%u)",
             pSession->nSessionId, DirectGate_Forward_GetWsFd(pSession), DirectGate_Tunnel_Count(pTunnel));
 
         DirectGate_Session_Close(pSession, "data channel lost during port forwarding");

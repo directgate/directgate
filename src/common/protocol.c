@@ -1271,3 +1271,17 @@ xbool_t DirectGate_Proto_BindInnerSessionId(uint32_t nOuterSessionId, directgate
 
     return (pInnerPkg->header.nSessionId == nOuterSessionId);
 }
+
+xbool_t DirectGate_Proto_SetSessionId(xjson_obj_t *pHeader, uint32_t nSessionId)
+{
+    XCHECK((pHeader != NULL), XFALSE);
+    xjson_obj_t *pSessionId = XJSON_GetObject(pHeader, "sessionId");
+    if (pSessionId != NULL && XJSON_GetU32(pSessionId) == nSessionId) return XTRUE;
+
+    /* A parsed header refuses to replace a member: this one member is replaced all the same */
+    uint8_t nAllowUpdate = pHeader->nAllowUpdate;
+    pHeader->nAllowUpdate = XTRUE;
+    xbool_t bSet = XJSON_AddU32(pHeader, "sessionId", nSessionId) == XJSON_ERR_NONE ? XTRUE : XFALSE;
+    pHeader->nAllowUpdate = nAllowUpdate;
+    return bSet;
+}

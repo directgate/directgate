@@ -68,16 +68,25 @@ static int check_sending(void)
     DirectGate_Client_WebRTC_DataCb(NULL, 1, &g_cli);
     DirectGate_Client_WebRTC_DataCb((const uint8_t*)"x", 0, &g_cli);
 
-    /* Without a socket nothing goes anywhere */
+    /* Without a socket the login goes nowhere; what is for the session waits for one, which is not there yet */
     CHECK(DirectGate_Client_SendRole(&g_cli, "client", "device") == XAPI_DISCONNECT, "a role needs a socket");
     CHECK(DirectGate_Client_SendAuthHello(NULL) == XAPI_DISCONNECT && DirectGate_Client_SendAuthHello(&g_cli) == XAPI_DISCONNECT,
         "so does the password hello");
     CHECK(DirectGate_Client_SendData(NULL, (const uint8_t*)"x", 1) == XAPI_DISCONNECT &&
-          DirectGate_Client_SendData(&g_cli, (const uint8_t*)"x", 1) == XAPI_DISCONNECT, "and data");
-    CHECK(DirectGate_Client_SendResize(NULL) == XAPI_DISCONNECT && DirectGate_Client_SendResize(&g_cli) == XAPI_DISCONNECT,
-        "and a window size");
+          DirectGate_Client_SendData(&g_cli, (const uint8_t*)"x", 1) == XAPI_CONTINUE, "data before the login is left out");
+    CHECK(DirectGate_Client_SendResize(NULL) == XAPI_DISCONNECT && DirectGate_Client_SendResize(&g_cli) == XAPI_CONTINUE,
+        "and so is a window size");
     CHECK(DirectGate_Client_SendCmdStart(NULL, "shell") == XAPI_DISCONNECT &&
-          DirectGate_Client_SendCmdStart(&g_cli, "shell") == XAPI_DISCONNECT, "and a start");
+          DirectGate_Client_SendCmdStart(&g_cli, "shell") == XAPI_CONTINUE, "and a start");
+
+    /* Signed in, a session with neither a relay link nor a channel has nowhere to send; one whose link is being made
+       again leaves the message to what decides on the session */
+    g_cli.bAuthDone = XTRUE;
+    CHECK(DirectGate_Client_SendCmdStart(&g_cli, "shell") == XAPI_DISCONNECT, "signed in, with no route, a start fails");
+    g_cli.eRelink = DIRECTGATE_RELINK_WAIT;
+    CHECK(DirectGate_Client_SendCmdStart(&g_cli, "shell") == XAPI_CONTINUE, "and waits while a new link is made");
+    g_cli.eRelink = DIRECTGATE_RELINK_NONE;
+    g_cli.bAuthDone = XFALSE;
 
     xapi_session_t sock;
     memset(&sock, 0, sizeof(sock));
@@ -136,10 +145,10 @@ static int check_handlers(void)
     pkg_with(&pkg, NULL);
     CHECK(DirectGate_Client_HandleStatusMsg(&pkg, "relay") == XAPI_CONTINUE, "a status with nothing in it is nothing");
     CHECK(DirectGate_Client_HandleDataMsg(NULL, &pkg) == XAPI_CONTINUE, "and data for nobody");
-    CHECK(DirectGate_Client_HandleKeepaliveMsg(NULL, &pkg) == XAPI_CONTINUE, "a keepalive for nobody is not answered");
+    CHECK(DirectGate_Client_HandleKeepaliveMsg(NULL, &pkg, "relay") == XAPI_CONTINUE, "a keepalive for nobody is not answered");
     directgate_pkg_keepalive_t pong = { .pAction = "pong" };
     pkg_with(&pkg, &pong);
-    CHECK(DirectGate_Client_HandleKeepaliveMsg(&g_cli, &pkg) == XAPI_CONTINUE, "nor is a pong");
+    CHECK(DirectGate_Client_HandleKeepaliveMsg(&g_cli, &pkg, "relay") == XAPI_CONTINUE, "nor is a pong");
     pkg_with(&pkg, NULL);
     (void)DirectGate_Client_HandleErrorMsg(&g_cli, &pkg);
 
@@ -391,8 +400,8 @@ static int check_forward_route(void)
     CHECK(pData != NULL, "a forward data header");
 
     cli.bChannelUsed = XTRUE;
-    CHECK(DirectGate_Client_Transfer_SendCb(pData, (const uint8_t*)"x", 1, &cli) == XSTDERR && ws.txBuffer.nUsed == 0,
-        "a forward that started on the channel fails once it is gone, with nothing given to the relay");
+    CHECK(DirectGate_Client_Transfer_SendCb(pData, (const uint8_t*)"x", 1, &cli) == XSTDOK && ws.txBuffer.nUsed == 0,
+        "a forward that started on the channel gives nothing to the relay once it is gone: it is lost with the channel");
 
     cli.bChannelUsed = XFALSE;
     DirectGate_Client_Transfer_SendCb(pData, (const uint8_t*)"x", 1, &cli);

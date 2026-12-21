@@ -161,6 +161,22 @@ int DirectGate_WebRTC_GetPipeFd(const directgate_webrtc_t *pRTC)
     return pRTC != NULL ? pRTC->nPipeFds[0] : XSTDERR;
 }
 
+/* What the retiring channel was given: the migration's end marker, sealed - or nothing it takes, when it is gone */
+static uint32_t g_nRetiringSends;
+static xbool_t g_bRetiringSealed;
+static xbool_t g_bRetiringGone;
+
+XSTATUS DirectGate_WebRTC_SendRetiring(directgate_webrtc_t *pRTC, const uint8_t *pData, size_t nLen)
+{
+    (void)pRTC;
+    directgate_pkg_t pkg;
+    g_nRetiringSends++;
+    xbool_t bParsed = pData != NULL && DirectGate_Package_Parse(&pkg, pData, nLen);
+    g_bRetiringSealed = bParsed && pkg.header.eType == DIRECTGATE_PKG_ENCRYPTED;
+    if (bParsed) DirectGate_Package_Clear(&pkg);
+    return g_bRetiringGone ? XSTDERR : XSTDOK;
+}
+
 void DirectGate_Desktop_Init(directgate_desktop_t *pDesktop)
 {
     if (pDesktop != NULL) memset(pDesktop, 0, sizeof(*pDesktop));
@@ -305,6 +321,15 @@ int main(void)
         "SRP E2E derivation should succeed");
     CHECK(DirectGate_E2E_IsInitialized(&pFirst->e2e),
         "SRP E2E derivation should initialize E2E");
+
+    /* A drained swap's end mark: sealed, on the retired channel; one that no longer takes it changes nothing else */
+    CHECK(DirectGate_Session_SendDrained(NULL, 3) == XAPI_DISCONNECT, "no session marks nothing");
+    CHECK(DirectGate_Session_SendDrained(pFirst, 3) == XAPI_CONTINUE && g_nRetiringSends == 1 && g_bRetiringSealed,
+        "the end mark goes sealed to the retired channel");
+    g_bRetiringGone = XTRUE;
+    CHECK(DirectGate_Session_SendDrained(pFirst, 0) == XAPI_CONTINUE && g_nRetiringSends == 2,
+        "a retired channel already gone leaves the session as it is");
+    g_bRetiringGone = XFALSE;
 
     DirectGate_SessionMgr_Destroy(&mgr);
 

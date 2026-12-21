@@ -53,6 +53,7 @@
 #define E2E_ROUTING_KEY  "rk-e2e-0123456789"
 #define E2E_SECRET       "e2e agent password"
 #define E2E_SESSION_ID   7U
+#define E2E_PING_SEQ     4242U
 #define E2E_MARKER       "E2E_MARK_42"
 #define E2E_FLOOD_CHUNK  32768
 #define E2E_FLOOD_CHUNKS 8
@@ -497,13 +498,16 @@ static int relay_on_sealed(xapi_session_t *pSession, directgate_pkg_t *pPkg)
         {
             XSYNC_ATOMIC_SET(&g_e2e.bCwdSeen, 1);
             g_e2e.eStage = RELAY_WAIT_PONG;
-            nStatus = relay_send(pSession, DirectGate_Proto_BuildKeepalive("ping", E2E_SESSION_ID), NULL, 0);
+            xjson_obj_t *pPing = DirectGate_Proto_BuildKeepalive("ping", E2E_SESSION_ID);
+            if (pPing != NULL) XJSON_AddU32(pPing, "seq", E2E_PING_SEQ);
+            nStatus = relay_send(pSession, pPing, NULL, 0);
         }
     }
     else if (g_e2e.eStage == RELAY_WAIT_PONG && pType != NULL && strcmp(pType, "keepalive") == 0)
     {
+        /* The pong names the ping it answers */
         const char *pAction = XJSON_GetString(XJSON_GetObject(pRoot, "action"));
-        if (pAction != NULL && strcmp(pAction, "pong") == 0)
+        if (pAction != NULL && strcmp(pAction, "pong") == 0 && XJSON_GetU32(XJSON_GetObject(pRoot, "seq")) == E2E_PING_SEQ)
         {
             XSYNC_ATOMIC_SET(&g_e2e.bPongSeen, 1);
             g_e2e.eStage = RELAY_WAIT_READY;
@@ -798,7 +802,7 @@ static int run(const char *pRoot, const tls_fixture_t *pTls, pid_t *pPid)
     CHECK(wait_for(&g_e2e.bAuthOk, 1, 20000, *pPid), "an SRP login through the relay succeeds and the agent proves itself");
     CHECK(wait_for(&g_e2e.bMarkerSeen, 1, 20000, *pPid), "a shell started over the relay runs a command and returns its output");
     CHECK(wait_for(&g_e2e.bCwdSeen, 1, 20000, *pPid), "the agent reports the shell's working directory");
-    CHECK(wait_for(&g_e2e.bPongSeen, 1, 20000, *pPid), "an encrypted keepalive is answered");
+    CHECK(wait_for(&g_e2e.bPongSeen, 1, 20000, *pPid), "an encrypted keepalive is answered, with the ping's seq");
     CHECK(wait_for(&g_e2e.bFloodDone, 1, 30000, *pPid),
         "input the terminal cannot take at once is held and delivered whole, once the shell reads again");
     CHECK(wait_for(&g_e2e.bP2PConnected, 1, 30000, *pPid), "the browser's offer becomes a direct connection to the agent");

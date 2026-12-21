@@ -28,6 +28,20 @@ The agent uses a JSON configuration file. You can point to one with `-c <path>`,
 | `log.toFile`   | boolean | Write logs to file       |
 | `log.path`     | string  | Log file directory       |
 
+A level means the same in the agent, `dg` and the relay:
+
+| Level   | What is logged at it                                                                                          |
+|---------|---------------------------------------------------------------------------------------------------------------|
+| `error` | what the program itself failed at: its own files, keys, memory, processes, the relay or API it cannot use     |
+| `warn`  | what went wrong and was survived - a fallback to a slower path, a retry - and every peer that failed to sign in, broke the protocol or was refused |
+| `note`  | the life of each connection and session: the relay link, the sign-in, the session's mode, the route, the data channel, the end |
+| `info`  | each step and operation inside them: a file operation and its outcome, a forwarded connection, a token refresh |
+| `debug` | diagnostics                                                                                                   |
+| `trace` | every frame, chunk and keepalive, and the raw handshakes and SDP                                              |
+
+With no `-v` and no `log.levels` only errors and warnings are logged, so an agent that runs as it should writes nothing.
+`-v 2` adds notes, `-v 3` info, `-v 4` debug and `-v 5` trace.
+
 The default log directory is platform-specific: `/var/log/directgate` on Linux and macOS, and `%ProgramData%\directgate` (normally `C:\ProgramData\directgate`) on Windows, next to the machine-wide `agent.json`. Setting `log.path` overrides it everywhere; on Windows either separator may be used.
 
 `log.path` and `log.ident` are honoured by the agent itself, which runs as `shell.user` - the same account that owns `agent.json`. They are **ignored** by any process that outranks that account: the Windows LocalSystem launcher, the SYSTEM desktop helper, the pre-logon agent, and a POSIX agent that has not dropped privileges yet all log to the platform default under their own names, and say so in the log when they do. Letting a file the unprivileged account can rewrite choose where a SYSTEM or root process creates directories would be a privilege-escalation path, not a setting. An explicit `-l <path>` still applies everywhere, because that comes from whoever started the process rather than from the file.
@@ -223,6 +237,14 @@ an AI agent told to run `dg -h` first. It needs no configuration or sign-in. On 
 dim; piped, with `NO_COLOR` set or with `TERM=dumb` it is plain text. Arguments `dg` does not understand print a
 one-line pointer to `dg -h` on stderr and exit `255`.
 
+`-v <1-5>` writes `dg`'s log to stderr. 1 is what `dg` shows anyway, errors and warnings; 2 adds the steps of the
+connection: the relay, authentication, the WebRTC route with its candidates' types, the data channel. 3 details each
+step and each connection `dg forward` carries, 4 adds debugging, and 5 everything down to each frame and file chunk.
+From 2 on, stderr is that log, so `dg`'s own words there - a failure, a warning, a note about the relay - are lines of
+it, timestamped and tagged `<note>` like the steps around them, in the same words; a forward's begin with `Forward:`
+where they would begin with `dg: forward:`. So is what `dg` would print on stdout when stdout is the terminal the log
+is on, `dg forward`'s listening line for one. A stdout that is piped or redirected always gets its output as it is.
+
 ### Signing in
 
 ```sh
@@ -264,6 +286,25 @@ The device password is prompted for after the device is chosen and is never writ
 A production build of `dg` connects only to a `wss://` relay, whether the URL came from the API or from its own configuration: the first relay message carries the access token, so a plaintext relay would hand it to the network. Debug builds also accept `ws://` for local development.
 
 `dg` exits `0` when the session ran and ended: the host closed it, or `-A` authorized the key (or found it already authorized). Anything a script has to be able to tell apart from that exits non-zero: a configuration that does not load, a device that cannot be connected, a login that did not complete (a wrong password, a host that could not prove itself), a host with nobody logged on (it serves desktop sessions only, and `dg` has no desktop client), a session broken by a protocol violation after the login, and a key the device refused.
+
+### Staying connected
+
+`dg` keeps a session the way the workspace does (the rules are in [WebRTC](webrtc.md#fallback) and
+[the protocol](../../docs/protocol.md#dg-keeps-its-session)):
+
+- It prefers a direct peer-to-peer channel. A terminal that could not get one stays on the relay and tries again in
+  the background, and one that went through TURN keeps looking for a direct route and moves to it without losing a
+  byte. A channel that goes quiet is probed and replaced.
+- A relay link that drops does not end a session whose data channel is up, when the device's agent can resume it:
+  the session goes on over the channel while `dg` reconnects to the relay in the background, and resumes on the new
+  link. Past 60 s without a relay, or with the channel gone too, the session ends with exit 255 and says why -
+  `The connection to the device was lost: ...` - a shell on the terminal `dg` has given back by then.
+- `dg forward` goes further: a session it cannot resume is replaced by a new one, for up to 10 minutes (see
+  [Port forwarding with dg](#port-forwarding-with-dg)).
+
+None of it needs configuring. `-v 2` or more logs each step (`The relay link was lost`, `Resumed the session on a new
+relay link`, `The session moved to a direct route`); a shell's terminal is the session's, so there they go only to the
+log file. An agent from before resume ends the session with its relay link, as it always did.
 
 ### Key authentication
 
@@ -404,7 +445,12 @@ A spec is what `ssh -L` takes: `[<bind>:]<local port>:<host>:<port>`, with a bar
 127.0.0.1:15432 -> localhost:5432
 ```
 
-Each connection that comes is carried to the device as a stream of its own; one the device cannot make is closed here and said on stderr. The streams take the data channel, or the relay when WebRTC cannot be established (`dg` says so on stderr, since the relay's limit then caps the throughput). A data channel that goes ends the forward: it is never moved to the relay midway. Ctrl-C or SIGTERM ends it with exit 0; a device that cannot forward, a refused target, a lost session or anything else that ends it exits 255. Each connection still open then is reset at both ends.
+With `-v 2` or more on the same terminal, that line is a line of the log instead, one that says what it is -
+`Forward: listening on 127.0.0.1:15432, connections go to localhost:5432 on the device` (see
+[CLI client](#cli-client)); at `-v 3` the log has each connection too, who made it and, when it ends, the bytes each
+way and how long it lasted.
+
+Each connection that comes is carried to the device as a stream of its own; one the device cannot make is closed here and said on stderr. The streams take the data channel, or the relay when WebRTC cannot be established (`dg` says so on stderr, since the relay's limit then caps the throughput). A forward is never moved to the relay midway, and a session it loses - its data channel, its relay link, the device's agent restarting - does not end it: the connections it carried are reset at both ends, `dg` says so on stderr, keeps listening, and signs in again on a new session with the key or the password it started with (it never asks again, and keeps of the password only what it derived from it, in memory). Connections made meanwhile wait in the listen backlog and are carried once the new session is up. A session it can resume instead is simply resumed, and nothing is reset. It gives up 10 minutes after the loss, after five sessions in a row that lived less than 15 s, or when the device refuses the new sign-in. Ctrl-C or SIGTERM ends it with exit 0; a device that cannot forward, a refused target, a forward that gave up or anything else that ends it exits 255. Each connection still open then is reset at both ends.
 
 A key that is only to forward ports gets `-S forward`. `dg forward` never keeps a connection in a [worker](#workers).
 
@@ -443,6 +489,7 @@ Each worker is a process of its own, `dg --worker`, started in the background by
 - **One operation at a time on each, and as many workers as `count`.** While a worker runs an operation, another one does not wait for it: it starts a new worker, for the same device or a different one, and leaves that too. With `count` of them already there, the one that has been idle longest ends to make room; when every one of them is running something, the operation makes a connection for itself alone and leaves nothing. Without a client key every new connection asks for the password again: a worker does not hold on to it.
 - **What ends one.** `idleSec`, `maxSec`, a newer worker that needs its place, `dg disconnect`, `dg logout`, authorizing a key on the device with `dg -A`, the relay or the device closing the connection, and any operation that does not end cleanly - interrupted by a second Ctrl-C, killed, its output no longer read: whatever it left running on the device ends with the connection, as it always did. `dg disconnect` lets a running operation finish first. It takes a device by its id, its whole name or any name an operation has used for it, and does not look a name up: `dg disconnect relay1` leaves `relay10` alone.
 - **Nothing runs twice.** An operation whose connection is lost under it fails (exit code 255 for `exec`, 1 for the rest) and is never sent again. A connection that has been quiet is tested with the device before an operation is given to it; if there is no answer within 3 s, a new one is made and the operation runs on that. A worker that is itself stuck is waited for once, for 10 s, and then left alone: it still counts as one of `count` until its process is gone.
+- **Direct when it can be.** A worker whose data channel did not open in time serves its operations over the relay, and keeps offering the device a channel while it is idle. Once one is up, and the device has taken everything sent on the relay, the operations after it run over the channel. A channel lost while an operation is attached ends the worker, as it does one that started on a channel.
 - **What does not use them.** Interactive terminals, `-A`, `dg session` and `dg mcp`, which keeps connections of its own with `keep_open`.
 
 An agent too old for remote sessions gets a connection per operation, and `dg` says so. To the account, every worker is an open session for as long as it lives, idle or not, and counts against the plan's limit of parallel sessions together with the ones in the browser. Two of them leave one of the free plan's three; set `count` with that in mind.

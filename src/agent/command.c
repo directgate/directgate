@@ -825,7 +825,7 @@ int DirectGate_CMD_Check(directgate_session_t *pSession, uint64_t nNowMs)
        ends here rather than carry on with a gap its client would never see */
     if (pSession->eBulkPin == DIRECTGATE_BULK_CHANNEL && !DirectGate_WebRTC_IsConnected(&pSession->webrtc))
     {
-        xlogw("Data channel lost while a command ran: sid(%u), wsfd(%d), pid(%d)",
+        xlogi("Data channel lost while a command ran: sid(%u), wsfd(%d), pid(%d)",
             pSession->nSessionId, DirectGate_CMD_GetWsFd(pSession), (int)pCmd->exec.nPid);
 
         DirectGate_Session_Close(pSession, "data channel lost during the command");
@@ -873,7 +873,7 @@ int DirectGate_CMD_Check(directgate_session_t *pSession, uint64_t nNowMs)
         }
         else if (pCmd->nTimeoutMs && !pCmd->bTimedOut && nNowMs - pCmd->nStartMs >= pCmd->nTimeoutMs)
         {
-            xlogw("Command timed out, killing its process group: sid(%u), pid(%d), timeoutMs(%u)",
+            xlogi("Command timed out, killing its process group: sid(%u), pid(%d), timeoutMs(%u)",
                 pSession->nSessionId, (int)pExec->nPid, pCmd->nTimeoutMs);
 
             pCmd->bTimedOut = XTRUE;

@@ -340,6 +340,9 @@ xbool_t DirectGate_Proto_AddCC(xjson_obj_t *pHeader, directgate_e2e_t *pE2E, uin
 xbool_t DirectGate_Proto_CheckCC(xbyte_buffer_t *pOut, directgate_e2e_t *pE2E);
 xbool_t DirectGate_Proto_BindInnerSessionId(uint32_t nOuterSessionId, directgate_pkg_t *pInnerPkg);
 
+/* The header names nSessionId, replacing the id it was built with: a session a client resumed has a new one */
+xbool_t DirectGate_Proto_SetSessionId(xjson_obj_t *pHeader, uint32_t nSessionId);
+
 /*
     The relay accepts only 'role' and 'auth' from a client session that has
     not authenticated yet; anything else earns an immediate disconnect with

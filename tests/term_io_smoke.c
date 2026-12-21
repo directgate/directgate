@@ -51,16 +51,21 @@ static const char* current_user(void)
     return (pSelf != NULL && xstrused(pSelf->pw_name)) ? pSelf->pw_name : NULL;
 }
 
+/* How long a test waits for a shell. The account's login shell gets there in well under a second here, but
+ * on a loaded runner, or behind a slow profile, it can take several: each wait ends as soon as it does. */
+#define TERM_WAIT_MS 30000U
+
 /* Reads the PTY master until it sees pNeedle or runs out of patience. The
  * shell echoes and prompts on its own schedule, so this cannot be one read. */
-static xbool_t wait_for_output(directgate_term_t *pTerm, const char *pNeedle, int nTries)
+static xbool_t wait_for_output(directgate_term_t *pTerm, const char *pNeedle)
 {
     char sSeen[4096];
     size_t nSeen = 0;
 
     memset(sSeen, 0, sizeof(sSeen));
+    uint64_t nDeadline = XTime_GetMonoMs() + TERM_WAIT_MS;
 
-    for (int i = 0; i < nTries; i++)
+    while (XTime_GetMonoMs() < nDeadline)
     {
         char sChunk[512];
         ssize_t nRead = read(pTerm->nMasterFd, sChunk, sizeof(sChunk) - 1);
@@ -93,11 +98,12 @@ static xbool_t wait_for_output(directgate_term_t *pTerm, const char *pNeedle, in
 
 /* The child chdirs to the shell home after fork returns in the parent, so the
  * directory it starts in only becomes visible once it gets there. */
-static xbool_t wait_for_cwd(directgate_term_t *pTerm, const char *pExpect, int nTries)
+static xbool_t wait_for_cwd(directgate_term_t *pTerm, const char *pExpect)
 {
     char sCwd[XPATH_MAX];
+    uint64_t nDeadline = XTime_GetMonoMs() + TERM_WAIT_MS;
 
-    for (int i = 0; i < nTries; i++)
+    while (XTime_GetMonoMs() < nDeadline)
     {
         if (DirectGate_Term_GetCwd(pTerm, sCwd, sizeof(sCwd)) == XSTDOK &&
             strcmp(sCwd, pExpect) == 0) return XTRUE;
@@ -106,6 +112,20 @@ static xbool_t wait_for_cwd(directgate_term_t *pTerm, const char *pExpect, int n
     }
 
     return XFALSE;
+}
+
+/* Drives the reap the way the event loop would, until no hung-up shell is left or the wait is over */
+static xbool_t reap_pending(void)
+{
+    uint64_t nDeadline = XTime_GetMonoMs() + TERM_WAIT_MS;
+    while (DirectGate_Term_ReapPending() > 0 && XTime_GetMonoMs() < nDeadline) usleep(10000);
+    return DirectGate_Term_ReapPending() == 0 ? XTRUE : XFALSE;
+}
+
+/* Reaps what a test shut down, and sees that its shell is gone */
+static xbool_t reap_shell(pid_t nChild)
+{
+    return reap_pending() && kill(nChild, 0) != 0 && errno == ESRCH;
 }
 
 static int test_guards(void)
@@ -250,8 +270,7 @@ static int test_running_terminal(void)
     CHECK(DirectGate_Term_GetCwd(&term, sCwd, sizeof(sCwd)) == XSTDOK,
         "a running terminal reports its child's working directory");
     CHECK(sCwd[0] == '/', "the reported working directory is an absolute path");
-    CHECK(wait_for_cwd(&term, "/tmp", 200),
-        "the child settles in the configured shell home");
+    CHECK(wait_for_cwd(&term, "/tmp"), "the child settles in the configured shell home");
 
     struct winsize size;
     memset(&size, 0, sizeof(size));
@@ -275,8 +294,7 @@ static int test_running_terminal(void)
         "a running terminal accepts a write");
     CHECK(term.txBuffer.nUsed == 0,
         "a write that the PTY took leaves nothing buffered");
-    CHECK(wait_for_output(&term, "directgate-term-marker", 200),
-        "what was written reaches the shell and its output comes back");
+    CHECK(wait_for_output(&term, "directgate-term-marker"), "what was written reaches the shell and its output comes back");
 
     CHECK(DirectGate_Term_Write(&term, NULL, 4) == XSTDOK,
         "a write with no data is a no-op rather than an error");
@@ -292,9 +310,8 @@ static int test_running_terminal(void)
 
     /* A child that outlived its session would hold the PTY and the user's
      * login open for as long as the agent runs. The reap happens on the event
-     * loop now, so drive it the way the loop would, for at most two seconds. */
-    for (int nPass = 0; nPass < 200 && DirectGate_Term_ReapPending() > 0; nPass++) usleep(10000);
-    CHECK(DirectGate_Term_ReapPending() == 0, "the event loop reaps every hung-up shell");
+     * loop now, so drive it the way the loop would. */
+    CHECK(reap_pending(), "the event loop reaps every hung-up shell");
     CHECK(kill(nChild, 0) != 0 && errno == ESRCH,
         "shutdown reaps the shell rather than leaving it behind");
 
@@ -400,15 +417,13 @@ static int test_hangup_ignored(void)
     /* sleep inherits the ignored SIGHUP and never reads the terminal, so closing it does not end it either. */
     const char sTrap[] = "trap '' HUP; echo hup-$((40+2)); exec sleep 30\n";
     CHECK(DirectGate_Term_Write(&term, (const uint8_t*)sTrap, sizeof(sTrap) - 1) == XSTDOK, "tell it to ignore SIGHUP");
-    CHECK(wait_for_output(&term, "hup-42", 200), "the shell ignores SIGHUP from here on");
+    CHECK(wait_for_output(&term, "hup-42"), "the shell ignores SIGHUP from here on");
 
     pid_t nChild = term.nPid;
     uint64_t nStart = XTime_GetMonoMs();
     DirectGate_Term_Shutdown(&term, XTRUE);
 
-    for (int nPass = 0; nPass < 300 && DirectGate_Term_ReapPending() > 0; nPass++) usleep(10000);
-    CHECK(DirectGate_Term_ReapPending() == 0 && kill(nChild, 0) != 0 && errno == ESRCH,
-        "a shell that ignored the hangup is killed and reaped");
+    CHECK(reap_shell(nChild), "a shell that ignored the hangup is killed and reaped");
     CHECK(XTime_GetMonoMs() - nStart >= DIRECTGATE_TERM_HUP_GRACE_MS, "but only once its grace period is over");
 
     DirectGate_Term_Clear(&term);
@@ -503,13 +518,6 @@ static int test_broken_pty(void)
     return 0;
 }
 
-/* Reaps what a test shut down, the way the event loop would, for at most two seconds. */
-static xbool_t reap_shell(pid_t nChild)
-{
-    for (int nPass = 0; nPass < 200 && DirectGate_Term_ReapPending() > 0; nPass++) usleep(10000);
-    return DirectGate_Term_ReapPending() == 0 && kill(nChild, 0) != 0 && errno == ESRCH;
-}
-
 /* A configured shell user the agent cannot become: the shell does not start as
  * the agent's own account instead, and the terminal says why it closed. */
 static int test_switch_user_refused(void)
@@ -524,7 +532,7 @@ static int test_switch_user_refused(void)
     xstrncpy(term.sShellHome, sizeof(term.sShellHome), "/");
 
     CHECK(DirectGate_Term_StartNoEndpoint(&term, &g_api, &g_ws) == XSTDOK, "a terminal for another account forks its child");
-    CHECK(wait_for_output(&term, "cannot switch to the configured shell user", 200),
+    CHECK(wait_for_output(&term, "cannot switch to the configured shell user"),
         "a child that cannot become the shell user says so and runs no shell");
 
     pid_t nChild = term.nPid;

@@ -69,6 +69,8 @@ struct directgate_forward_ {
     xbool_t bReady;                         /* The device said it forwards */
     xbool_t bStarted;                       /* The checks went out */
     xbool_t bListening;                     /* Every target was allowed: the listeners take connections */
+    xbool_t bListened;                      /* ... once already: a new session's answer only lets them take more */
+    xbool_t bRelaySaid;                     /* The relay route was said, and nothing since said otherwise */
     xbool_t bLimitSaid;
 };
 
@@ -573,6 +575,13 @@ static void DirectGate_Forward_Listening(directgate_forward_t *pFwd)
     {
         directgate_forward_listener_t *pListener = &pFwd->listeners[i];
 
+        /* A new session's answer: the listener is the event loop's already, and takes connections again */
+        if (pListener->bHandedOff)
+        {
+            if (pListener->pEvent != NULL) XAPI_EnableEvent(pListener->pEvent, XPOLLIN);
+            continue;
+        }
+
         xapi_endpoint_t endpt;
         XAPI_InitEndpoint(&endpt);
         endpt.eType = XAPI_EVENT;
@@ -594,15 +603,27 @@ static void DirectGate_Forward_Listening(directgate_forward_t *pFwd)
     }
 
     pFwd->bListening = XTRUE;
+    xbool_t bAgain = pFwd->bListened;
+    pFwd->bListened = XTRUE;
 
-    for (uint32_t i = 0; i < pFwd->nListeners; i++)
+    if (bAgain) DirectGate_Remote_Tell(pRemote, "dg: forward: reconnected to the device\n");
+
+    for (uint32_t i = 0; i < pFwd->nListeners && !bAgain; i++)
     {
         const directgate_forward_listener_t *pListener = &pFwd->listeners[i];
-        char sLine[DIRECTGATE_FORWARD_ADDR_MAX * 2 + 8];
 
-        int nLength = snprintf(sLine, sizeof(sLine), "%s -> %s\n", pListener->sAddr, pListener->sTarget);
-        if (nLength > 0 && (size_t)nLength < sizeof(sLine))
-            DirectGate_Remote_Emit(pRemote, XFALSE, (const uint8_t*)sLine, (size_t)nLength);
+        /* A line of the log says what it is; stdout elsewhere gets it as it is, for a program to read */
+        if (DirectGate_Remote_LogTakes(pRemote, XFALSE))
+        {
+            xlogn("Forward: listening on %s, connections go to %s on the device",
+                pListener->sAddr, pListener->sTarget);
+        }
+        else
+        {
+            char sLine[DIRECTGATE_FORWARD_ADDR_MAX * 2 + 8];
+            int nLength = snprintf(sLine, sizeof(sLine), "%s -> %s\n", pListener->sAddr, pListener->sTarget);
+            if (nLength > 0 && (size_t)nLength < sizeof(sLine)) DirectGate_Remote_Say(pRemote, XFALSE, sLine, (size_t)nLength);
+        }
 
         if (!DirectGate_Forward_IsLoopback(&pReq->forwards[i]))
         {
@@ -611,11 +632,65 @@ static void DirectGate_Forward_Listening(directgate_forward_t *pFwd)
         }
     }
 
-    if (pRemote->bRelayRoute)
+    /* Said when the route goes to the relay, not again for every session that stays there */
+    if (pRemote->bRelayRoute && !pFwd->bRelaySaid)
     {
         DirectGate_Remote_Tell(pRemote, "dg: forward: no direct connection to the device; "
             "the data goes through the relay, slower and rate-limited\n");
     }
+
+    pFwd->bRelaySaid = pRemote->bRelayRoute;
+}
+
+void DirectGate_Forward_Reset(directgate_remote_t *pRemote)
+{
+    XCHECK_VOID_NL((pRemote != NULL && pRemote->pForward != NULL && !pRemote->bDone));
+    directgate_forward_t *pFwd = pRemote->pForward;
+    uint32_t nStreams = DirectGate_Tunnel_Count(&pFwd->tunnel);
+    xbool_t bWasListening = pFwd->bListening;
+
+    /* What was open is reset, as an end that cannot be known to have come whole; the tunnel serves the next session */
+    DirectGate_Tunnel_Clear(&pFwd->tunnel);
+    pFwd->tunnel.bBroken = XFALSE;
+    pFwd->tunnel.sError[0] = XSTR_NUL;
+
+    /* The kernel holds the connections that come meanwhile, up to each listener's backlog */
+    for (uint32_t i = 0; i < pFwd->nListeners; i++)
+    {
+        directgate_forward_listener_t *pListener = &pFwd->listeners[i];
+        pListener->nRestUntilMs = 0;
+        if (pListener->pEvent != NULL) XAPI_DisableEvent(pListener->pEvent, XPOLLIN);
+    }
+
+    pFwd->nAnswered = 0;
+    pFwd->nRefused = 0;
+    pFwd->nStartMs = 0;
+    pFwd->nQueued = 0;
+    pFwd->nSentSince = 0;
+    pFwd->bReady = XFALSE;
+    pFwd->bStarted = XFALSE;
+    pFwd->bListening = XFALSE;
+    pFwd->bLimitSaid = XFALSE;
+    pRemote->bStarted = XFALSE;
+
+    xlogn("Forwarding waits for a new session with the device: streamsReset(%u)", nStreams);
+
+    /* Said once per loss: a session that fails again before the listeners took anything changes nothing for them */
+    if (!bWasListening) return;
+    DirectGate_Remote_Tell(pRemote, "dg: forward: the connection to the device was lost; %s"
+        "new connections wait for the reconnect\n", nStreams ? "open connections were reset, " : "");
+}
+
+xbool_t DirectGate_Forward_IsListening(const directgate_remote_t *pRemote)
+{
+    return (pRemote != NULL && pRemote->pForward != NULL &&
+            pRemote->pForward->bListened && !pRemote->bDone) ? XTRUE : XFALSE;
+}
+
+xbool_t DirectGate_Forward_IsIdle(const directgate_remote_t *pRemote)
+{
+    XCHECK_NL((DirectGate_Forward_IsListening(pRemote)), XFALSE);
+    return DirectGate_Tunnel_Count(&pRemote->pForward->tunnel) == 0 ? XTRUE : XFALSE;
 }
 
 static int DirectGate_Forward_HandleChecked(directgate_forward_t *pFwd, const directgate_pkg_forward_t *pPkg)
@@ -689,6 +764,9 @@ static int DirectGate_Forward_HandleOpened(directgate_forward_t *pFwd, const dir
     directgate_forward_listener_t *pListener = &pFwd->listeners[pStream->nUser];
     if (xstrcmp(pPkg->pStatus, "ok"))
     {
+        xlogd("Forwarded connection established: stream(%u), target(%s), ms(%llu)",
+            pStream->nId, pStream->sLabel, (unsigned long long)(XTime_GetMonoMs() - pStream->nStartMs));
+
         pListener->sRefusal[0] = XSTR_NUL;
         DirectGate_Tunnel_Opened(pTunnel, pStream, pPkg->nWindow);
         return XAPI_CONTINUE;
@@ -761,6 +839,33 @@ int DirectGate_Forward_HandleMessage(directgate_remote_t *pRemote, const directg
     return XAPI_DISCONNECT;
 }
 
+/* Who connected, as the log names it: an address and port, the way dg writes a listener's */
+static void DirectGate_Forward_PeerName(XSOCKET nFd, xbool_t bUnix, char *pOut, size_t nSize)
+{
+    xstrncpy(pOut, nSize, bUnix ? "local" : "unknown");
+    if (bUnix) return;
+
+    struct sockaddr_storage addr;
+    socklen_t nLength = sizeof(addr);
+    char sHost[INET6_ADDRSTRLEN];
+
+    memset(&addr, 0, sizeof(addr));
+    if (getpeername(nFd, (struct sockaddr*)&addr, &nLength) < 0) return;
+
+    if (addr.ss_family == AF_INET)
+    {
+        const struct sockaddr_in *pAddr = (const struct sockaddr_in*)&addr;
+        if (inet_ntop(AF_INET, &pAddr->sin_addr, sHost, sizeof(sHost)) != NULL)
+            xstrncpyf(pOut, nSize, "%s:%u", sHost, (unsigned)ntohs(pAddr->sin_port));
+    }
+    else if (addr.ss_family == AF_INET6)
+    {
+        const struct sockaddr_in6 *pAddr = (const struct sockaddr_in6*)&addr;
+        if (inet_ntop(AF_INET6, &pAddr->sin6_addr, sHost, sizeof(sHost)) != NULL)
+            xstrncpyf(pOut, nSize, "[%s]:%u", sHost, (unsigned)ntohs(pAddr->sin6_port));
+    }
+}
+
 static void DirectGate_Forward_Open(directgate_forward_t *pFwd, uint32_t nIndex, XSOCKET nFd)
 {
     directgate_tunnel_t *pTunnel = &pFwd->tunnel;
@@ -815,7 +920,14 @@ static void DirectGate_Forward_Open(directgate_forward_t *pFwd, uint32_t nIndex,
         return;
     }
 
-    xlogi("Forwarded connection opening: stream(%u), listener(%s), target(%s)", nId, pListener->sAddr, pListener->sTarget);
+    if (XLog_IsEnabled(XLOG_INFO))
+    {
+        char sPeer[DIRECTGATE_FORWARD_ADDR_MAX];
+        DirectGate_Forward_PeerName(nFd, pSpec->bUnix, sPeer, sizeof(sPeer));
+
+        xlogi("Forwarded connection accepted: stream(%u), from(%s), listener(%s), target(%s)",
+            nId, sPeer, pListener->sAddr, pListener->sTarget);
+    }
 }
 
 static xbool_t DirectGate_Forward_AcceptAgain(int nError)

@@ -553,7 +553,7 @@ XSTATUS DirectGate_Transfer_SendNext(directgate_transfer_t *pFT, directgate_file
     pFT->nBytesXferred += nRead;
     pFT->nCurrentChunk++;
 
-    xlogd("Sent transfer chunk: id(%s), chunk(%u/%u), bytes(%zu), total(%" PRIu64 "/%" PRIu64 ")",
+    xlogt("Sent transfer chunk: id(%s), chunk(%u/%u), bytes(%zu), total(%" PRIu64 "/%" PRIu64 ")",
         DirectGate_Transfer_GetId(pFT), pFT->nCurrentChunk, pFT->nTotalChunks,
         nRead, pFT->nBytesXferred, pFT->nSize);
 
@@ -682,7 +682,7 @@ XSTATUS DirectGate_Transfer_HandleChunk(directgate_transfer_t *pFT, const direct
 
     if (pFT->eState != XTRANSFER_STATE_RECEIVING)
     {
-        xlogw("Received transfer chunk while state is not receiving: id(%s), state(%s), chunk(%u/%u)",
+        xlogd("Received transfer chunk while state is not receiving: id(%s), state(%s), chunk(%u/%u)",
             DirectGate_Transfer_GetId(pFT), DirectGate_Transfer_StateToString(pFT->eState),
             pFT->nCurrentChunk, pFT->nTotalChunks);
 
@@ -771,7 +771,7 @@ XSTATUS DirectGate_Transfer_HandleChunk(directgate_transfer_t *pFT, const direct
     pFT->nBytesXferred += pFilePkg->data.nPayloadLength;
     pFT->nCurrentChunk++;
 
-    xlogd("Received transfer chunk: id(%s), chunk(%u/%u), bytes(%zu), total(%" PRIu64 "/%" PRIu64 ")",
+    xlogt("Received transfer chunk: id(%s), chunk(%u/%u), bytes(%zu), total(%" PRIu64 "/%" PRIu64 ")",
         DirectGate_Transfer_GetId(pFT), pFT->nCurrentChunk, pFT->nTotalChunks,
         pFilePkg->data.nPayloadLength, pFT->nBytesXferred, pFT->nSize);
 
@@ -788,7 +788,7 @@ XSTATUS DirectGate_Transfer_HandleEnd(directgate_transfer_t *pFT, const directga
 
     if (pFT->eState != XTRANSFER_STATE_RECEIVING)
     {
-        xlogw("Received transfer end while state is not receiving: id(%s), state(%s)",
+        xlogd("Received transfer end while state is not receiving: id(%s), state(%s)",
             DirectGate_Transfer_GetId(pFT), DirectGate_Transfer_StateToString(pFT->eState));
 
         errno = EINVAL;
@@ -898,7 +898,7 @@ XSTATUS DirectGate_Transfer_HandleCancel(directgate_transfer_t *pFT)
     XCHECK((pFT != NULL), XSTDERR);
     xbool_t bReceiving = pFT->bRemoveOnDestroy;
 
-    xlogw("Transfer cancelled by remote peer: id(%s), path(%s), state(%s), direction(%s)",
+    xlogi("Transfer cancelled by remote peer: id(%s), path(%s), state(%s), direction(%s)",
         DirectGate_Transfer_GetId(pFT), DirectGate_Transfer_GetPath(pFT),
         DirectGate_Transfer_StateToString(pFT->eState),
         bReceiving ? "inbound" : "outbound");

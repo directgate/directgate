@@ -90,6 +90,7 @@ typedef struct directgate_cfg_ {
     directgate_cmd_t eCommand;
     uint16_t nVerbose;
     uint8_t nIceSrvCount;
+    xbool_t bAccountToken;          /* sApiToken is the signed-in account's, renewed from sAuthPath, not a configured one */
     xbool_t bSaveDevice;
     xbool_t bNoBrowser;
     xbool_t bKeyRequired;

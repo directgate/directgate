@@ -27,14 +27,24 @@
 #define DIRECTGATE_RTC_QUEUE_MAX_EVENTS 4096U
 #define DIRECTGATE_RTC_MAX_PENDING_ICE 256U
 
+/* A drained swap's retired channel stays open while its queue goes down, for its end mark to be taken.
+   The other side closes it on the mark, so these bound only a side that never does: one whose queue
+   stopped going down, past the longest drain the other side waits for (DIRECTGATE_CHANNEL_DRAIN_MAX_MS) */
+#define DIRECTGATE_RTC_RETIRING_MS 10000U
+#define DIRECTGATE_RTC_RETIRING_MAX_MS 90000U
+
+/* What the offering side may hold of the new channel's messages while the old one drains:
+   about one round trip of data at full speed, as much again as the event queue may carry */
+#define DIRECTGATE_RTC_HELD_MAX_BYTES (32U * 1024U * 1024U)
+
 #define DIRECTGATE_RTC_DEFAULT_MID  "0"
 #define DIRECTGATE_RTC_VIDEO_CLOCK_RATE 90000U
 #define DIRECTGATE_RTC_AUDIO_CLOCK_RATE 48000U
 #define DIRECTGATE_RTC_H264_PAYLOAD_TYPE 102U
 #define DIRECTGATE_RTC_OPUS_PAYLOAD_TYPE 111U
 
-/* One 20 ms Opus frame at 48 kHz; the audio RTP timestamp default step and the
- * clock fallback when a PTS gap cannot be measured. */
+/* One 20 ms Opus frame at 48 kHz; the audio RTP timestamp default
+ * step and the clock fallback when a PTS gap cannot be measured. */
 #define DIRECTGATE_RTC_OPUS_FRAME_SAMPLES 960U
 #define DIRECTGATE_RTC_RTP_HEADER_BYTES 12U
 #define DIRECTGATE_RTC_RTP_MAX_PAYLOAD 1188U
@@ -619,6 +629,16 @@ static void DirectGate_WebRTC_DiscardEvent(directgate_webrtc_event_t *pEvt)
     free(pEvt);
 }
 
+static void DirectGate_WebRTC_DiscardList(directgate_webrtc_event_t *pHead)
+{
+    while (pHead != NULL)
+    {
+        directgate_webrtc_event_t *pNext = pHead->pNext;
+        DirectGate_WebRTC_DiscardEvent(pHead);
+        pHead = pNext;
+    }
+}
+
 static void DirectGate_WebRTC_DetachVideoTrack(int nTrack)
 {
     if (nTrack < 0) return;
@@ -652,15 +672,7 @@ static void DirectGate_WebRTC_DetachPeerConnection(int nPC)
 
 static void DirectGate_WebRTC_DrainQueue(directgate_webrtc_t *pRTC)
 {
-    directgate_webrtc_event_t *pHead;
-    pHead = XSell_WebRTC_DetachQueue(pRTC);
-
-    while (pHead != NULL)
-    {
-        directgate_webrtc_event_t *pNext = pHead->pNext;
-        DirectGate_WebRTC_DiscardEvent(pHead);
-        pHead = pNext;
-    }
+    DirectGate_WebRTC_DiscardList(XSell_WebRTC_DetachQueue(pRTC));
 
     XSync_Lock(&pRTC->queueLock);
     pRTC->bQueueFailed = XFALSE;
@@ -825,6 +837,7 @@ void DirectGate_WebRTC_Init(directgate_webrtc_t *pRTC)
     pRTC->bVideoTrackOpen = XFALSE;
     pRTC->bVideoKeyframeRequested = XFALSE;
     pRTC->bActiveRelay = XFALSE;
+    pRTC->nRouteLogPC = -1;
     pRTC->nSignalGeneration = 0;
     pRTC->nPendingSignalGeneration = 0;
     pRTC->bPendingDataOpen = XFALSE;
@@ -867,6 +880,20 @@ void DirectGate_WebRTC_Init(directgate_webrtc_t *pRTC)
     pRTC->nPendingAudioLastPtsUs = 0;
     pRTC->bPendingAudioHasTimestamp = XFALSE;
     pRTC->sPendingAudioMid[0] = '\0';
+
+    pRTC->nRetiringPeerConnectionID = -1;
+    pRTC->nRetiringDataChannelID = -1;
+    pRTC->nRetiringBuffered = 0;
+    pRTC->nRetiringSinceMs = 0;
+    pRTC->nRetiringMovedMs = 0;
+    pRTC->bSwapCommitted = XFALSE;
+    pRTC->bOldClosed = XFALSE;
+    pRTC->bOfferer = XFALSE;
+    pRTC->bSwapped = XFALSE;
+    pRTC->pHeldHead = NULL;
+    pRTC->pHeldTail = NULL;
+    pRTC->nHeldBytes = 0;
+    pRTC->pReleaseHead = NULL;
 
     pRTC->pQueueHead = NULL;
     pRTC->pQueueTail = NULL;
@@ -941,10 +968,12 @@ void DirectGate_WebRTC_SetIceServers(directgate_webrtc_t *pRTC, const directgate
         }
     }
 
-    xlogi("Configured WebRTC ICE servers: pc(%d), dc(%d), ice(%u)",
-        DirectGate_WebRTC_GetPC(pRTC),
-        DirectGate_WebRTC_GetDC(pRTC),
-        pRTC->nIceSrvCount);
+    /* By kind only: a TURN URL can carry its credentials */
+    uint32_t nTurn = 0;
+    for (i = 0; i < pRTC->nIceSrvCount; i++)
+        if (!strncmp(pRTC->sIceServers[i], "turn", 4)) nTurn++;
+
+    xlogi("Configured WebRTC ICE servers: stun(%u), turn(%u)", (unsigned)pRTC->nIceSrvCount - nTurn, nTurn);
 }
 
 static void DirectGate_WebRTC_DestroyPending(directgate_webrtc_t *pRTC)
@@ -984,6 +1013,14 @@ static void DirectGate_WebRTC_DestroyPending(directgate_webrtc_t *pRTC)
     pRTC->bPendingAudioHasTimestamp = XFALSE;
     pRTC->sPendingAudioMid[0] = '\0';
 
+    /* What its channel brought goes with it: nothing of a peer that never took over is ever handed on */
+    DirectGate_WebRTC_DiscardList(pRTC->pHeldHead);
+    pRTC->pHeldHead = NULL;
+    pRTC->pHeldTail = NULL;
+    pRTC->nHeldBytes = 0;
+    pRTC->bSwapCommitted = XFALSE;
+    pRTC->bOldClosed = XFALSE;
+
     if (nDC >= 0) DirectGate_WebRTC_CloseDataChannel(nDC);
     if (nInputDC >= 0) DirectGate_WebRTC_CloseDataChannel(nInputDC);
     if (nTrack >= 0) DirectGate_WebRTC_CloseVideoTrack(nTrack);
@@ -997,24 +1034,61 @@ static void DirectGate_WebRTC_DestroyPending(directgate_webrtc_t *pRTC)
     }
 }
 
-static void DirectGate_WebRTC_PromotePending(directgate_webrtc_t *pRTC)
+static void DirectGate_WebRTC_DestroyRetiring(directgate_webrtc_t *pRTC)
 {
-    XCHECK_VOID_NL((pRTC != NULL));
-    XCHECK_VOID_NL((pRTC->nPendingPeerConnectionID >= 0));
-    XCHECK_VOID_NL(pRTC->bPendingDataOpen);
-    XCHECK_VOID_NL(pRTC->bPendingDirect);
+    XCHECK_VOID_NL((pRTC != NULL && pRTC->nRetiringPeerConnectionID >= 0));
 
-    if (pRTC->bVideoEnabled)
+    int nPC = pRTC->nRetiringPeerConnectionID;
+    int nDC = pRTC->nRetiringDataChannelID;
+
+    /* Invalidated first, as everything else here: what closing them produces is stale */
+    pRTC->nRetiringPeerConnectionID = -1;
+    pRTC->nRetiringDataChannelID = -1;
+    pRTC->nRetiringBuffered = 0;
+    pRTC->nRetiringSinceMs = 0;
+    pRTC->nRetiringMovedMs = 0;
+
+    if (nDC >= 0) DirectGate_WebRTC_CloseDataChannel(nDC);
+    DirectGate_WebRTC_DetachPeerConnection(nPC);
+    rtcClosePeerConnection(nPC);
+    rtcDeletePeerConnection(nPC);
+
+    xlogi("Retired WebRTC peer closed: pc(%d), dc(%d)", nPC, nDC);
+}
+
+/* A retired channel is let go once its queue has stopped going down for a while, or after the longest drain */
+static void DirectGate_WebRTC_CheckRetiring(directgate_webrtc_t *pRTC, uint64_t nNowMs)
+{
+    int nBuffered = rtcGetBufferedAmount(pRTC->nRetiringDataChannelID);
+    if (nBuffered >= 0 && nBuffered < pRTC->nRetiringBuffered)
     {
-        XCHECK_VOID_NL(pRTC->bPendingVideoOpen);
-        XCHECK_VOID_NL((pRTC->nPendingVideoTrackID >= 0));
+        pRTC->nRetiringBuffered = nBuffered;
+        pRTC->nRetiringMovedMs = nNowMs;
     }
 
+    if (nNowMs - pRTC->nRetiringMovedMs < DIRECTGATE_RTC_RETIRING_MS &&
+        nNowMs - pRTC->nRetiringSinceMs < DIRECTGATE_RTC_RETIRING_MAX_MS) return;
+
+    xlogw("Retired WebRTC peer let go before the other side closed it: pc(%d), dc(%d), buffered(%d), ageMs(%llu)",
+        pRTC->nRetiringPeerConnectionID, pRTC->nRetiringDataChannelID, nBuffered,
+        (unsigned long long)(nNowMs - pRTC->nRetiringSinceMs));
+
+    DirectGate_WebRTC_DestroyRetiring(pRTC);
+}
+
+/* The background peer becomes the current one. bKeepOld keeps the old peer and its data channel open as the retiring
+   ones, so that what was queued in the channel still goes out, followed by the end mark (CommitDrained); its other
+   channel and its tracks go at once, as the whole of it does otherwise. */
+static void DirectGate_WebRTC_SwapPending(directgate_webrtc_t *pRTC, xbool_t bKeepOld)
+{
     int nOldPC = pRTC->nPeerConnectionID;
     int nOldDC = pRTC->nDataChannelID;
     int nOldInputDC = pRTC->nInputDataChannelID;
     int nOldTrack = pRTC->nVideoTrackID;
     int nOldAudioTrack = pRTC->nAudioTrackID;
+
+    /* One retiring peer at a time: one still draining from an earlier swap has had its time */
+    DirectGate_WebRTC_DestroyRetiring(pRTC);
 
     /* Promote first. Any close callbacks from the TURN peer are stale as soon
      * as they are emitted and cannot clear the new P2P state. */
@@ -1076,6 +1150,17 @@ static void DirectGate_WebRTC_PromotePending(directgate_webrtc_t *pRTC)
     pRTC->bPendingAudioHasTimestamp = XFALSE;
     pRTC->sPendingAudioMid[0] = '\0';
 
+    if (bKeepOld && nOldPC >= 0 && nOldDC >= 0)
+    {
+        pRTC->nRetiringPeerConnectionID = nOldPC;
+        pRTC->nRetiringDataChannelID = nOldDC;
+        pRTC->nRetiringBuffered = INT_MAX;
+        pRTC->nRetiringSinceMs = XTime_GetMonoMs();
+        pRTC->nRetiringMovedMs = pRTC->nRetiringSinceMs;
+        nOldPC = -1;
+        nOldDC = -1;
+    }
+
     if (nOldDC >= 0) DirectGate_WebRTC_CloseDataChannel(nOldDC);
     if (nOldInputDC >= 0) DirectGate_WebRTC_CloseDataChannel(nOldInputDC);
     if (nOldTrack >= 0) DirectGate_WebRTC_CloseVideoTrack(nOldTrack);
@@ -1087,6 +1172,29 @@ static void DirectGate_WebRTC_PromotePending(directgate_webrtc_t *pRTC)
         rtcClosePeerConnection(nOldPC);
         rtcDeletePeerConnection(nOldPC);
     }
+}
+
+static xbool_t DirectGate_WebRTC_CanPromote(const directgate_webrtc_t *pRTC)
+{
+    XCHECK_NL((pRTC != NULL), XFALSE);
+    XCHECK_NL((pRTC->nPendingPeerConnectionID >= 0), XFALSE);
+    XCHECK_NL(pRTC->bPendingDataOpen, XFALSE);
+    XCHECK_NL(pRTC->bPendingDirect, XFALSE);
+
+    if (pRTC->bVideoEnabled)
+    {
+        XCHECK_NL(pRTC->bPendingVideoOpen, XFALSE);
+        XCHECK_NL((pRTC->nPendingVideoTrackID >= 0), XFALSE);
+    }
+
+    return XTRUE;
+}
+
+static void DirectGate_WebRTC_PromotePending(directgate_webrtc_t *pRTC)
+{
+    XCHECK_VOID_NL(DirectGate_WebRTC_CanPromote(pRTC));
+    int nOldPC = pRTC->nPeerConnectionID;
+    DirectGate_WebRTC_SwapPending(pRTC, XFALSE);
 
     xlogn("Promoted background P2P peer and retired TURN peer: pc(%d), dc(%d), oldPc(%d)",
         pRTC->nPeerConnectionID, pRTC->nDataChannelID, nOldPC);
@@ -1102,6 +1210,11 @@ void DirectGate_WebRTC_Destroy(directgate_webrtc_t *pRTC)
     }
 
     DirectGate_WebRTC_DestroyPending(pRTC);
+    DirectGate_WebRTC_DestroyRetiring(pRTC);
+
+    DirectGate_WebRTC_DiscardList(pRTC->pReleaseHead);
+    pRTC->pReleaseHead = NULL;
+    pRTC->bSwapped = XFALSE;
 
     if (pRTC->nDataChannelID >= 0)
     {
@@ -1190,6 +1303,28 @@ static xbool_t DirectGate_WebRTC_IsRelayCandidate(const char *pCandidate)
     return strstr(pCandidate, " typ relay") != NULL ? XTRUE : XFALSE;
 }
 
+/* What the log calls a candidate: its type - host, srflx, prflx or relay - and never its address */
+static void DirectGate_WebRTC_CandidateType(const char *pCandidate, char *pOut, size_t nSize)
+{
+    const char *pType = xstrused(pCandidate) ? strstr(pCandidate, " typ ") : NULL;
+    size_t nLength = 0;
+
+    if (pType != NULL)
+    {
+        pType += 5;
+        while (pType[nLength] != XSTR_NUL && pType[nLength] != ' ' && nLength + 1 < nSize) nLength++;
+    }
+
+    if (!nLength)
+    {
+        xstrncpy(pOut, nSize, "unknown");
+        return;
+    }
+
+    memcpy(pOut, pType, nLength);
+    pOut[nLength] = XSTR_NUL;
+}
+
 /* Browser getStats() is not consistent about exposing linked candidate
  * records. The agent can inspect its selected pair directly, so report the
  * active route classification as a signaling hint. */
@@ -1208,8 +1343,26 @@ static void DirectGate_WebRTC_NotifyTransport(directgate_webrtc_t *pRTC, int nPC
     }
 
     xbool_t bRelay = DirectGate_WebRTC_IsRelayCandidate(sLocal) || DirectGate_WebRTC_IsRelayCandidate(sRemote);
-    xlogn("Selected WebRTC transport: pc(%d), route(%s)", nPC, bRelay ? "turn" : "p2p");
+    char sLocalType[XSTR_PICO], sRemoteType[XSTR_PICO], sRoute[XSTR_MICRO];
+
+    DirectGate_WebRTC_CandidateType(sLocal, sLocalType, sizeof(sLocalType));
+    DirectGate_WebRTC_CandidateType(sRemote, sRemoteType, sizeof(sRemoteType));
+    xstrncpyf(sRoute, sizeof(sRoute), "%s %s %s", bRelay ? "turn" : "p2p", sLocalType, sRemoteType);
+
+    /* ICE reports connected, then completed, most often on the same pair: a route is news once */
+    XSync_Lock(&pRTC->queueLock);
+    xbool_t bChanged = (pRTC->nRouteLogPC != nPC || strcmp(pRTC->sRouteLog, sRoute)) ? XTRUE : XFALSE;
+    pRTC->nRouteLogPC = nPC;
+    xstrncpy(pRTC->sRouteLog, sizeof(pRTC->sRouteLog), sRoute);
+    XSync_Unlock(&pRTC->queueLock);
+
+    xlogfl(bChanged ? XLOG_NOTE : XLOG_DEBUG, "Selected WebRTC transport: pc(%d), route(%s), local(%s), remote(%s)",
+        nPC, bRelay ? "turn" : "p2p", sLocalType, sRemoteType);
+
     pRTC->bActiveRelay = bRelay;
+
+    /* The hint is for the side that makes the offers; that side reads its own route here */
+    if (pRTC->bOfferer) return;
 
     xjson_obj_t *pHeader = XJSON_NewObject(NULL, NULL, XSTDNON);
     XCHECK_VOID((pHeader != NULL));
@@ -1219,6 +1372,7 @@ static void DirectGate_WebRTC_NotifyTransport(directgate_webrtc_t *pRTC, int nPC
     XJSON_AddString(pHeader, "action", "transport");
     XJSON_AddBool(pHeader, "relay", bRelay);
     XJSON_AddBool(pHeader, "p2pMigration", XTRUE);
+    XJSON_AddBool(pHeader, "migrationDrain", XTRUE);
 
     if (pRTC->nSignalGeneration)
         XJSON_AddU32(pHeader, "generation", pRTC->nSignalGeneration);
@@ -1237,6 +1391,9 @@ static void DirectGate_WebRTC_NotifyTransport(directgate_webrtc_t *pRTC, int nPC
 static void DirectGate_WebRTC_NotifyPendingReady(directgate_webrtc_t *pRTC)
 {
     XCHECK_VOID_NL((pRTC != NULL));
+
+    /* The answering side says when its half is ready; the offering side waits to be told */
+    if (pRTC->bOfferer) return;
     if (pRTC->bPendingReadySignaled || !pRTC->bPendingDirect || !pRTC->bPendingDataOpen) return;
     if (pRTC->bVideoEnabled && !pRTC->bPendingVideoOpen) return;
 
@@ -1285,8 +1442,13 @@ static void DirectGate_WebRTC_OnLocalDescription(int nPC, const char *pSdp, cons
     XJSON_AddString(pHeader, "sdp", pSdp);
     XJSON_AddBool(pHeader, "p2pMigration", XTRUE);
 
-    uint32_t nGeneration = DirectGate_WebRTC_IsPendingPeerConnection(pRTC, nPC) ?
-        pRTC->nPendingSignalGeneration : pRTC->nSignalGeneration;
+    /* An answer says this side drains a retired channel and marks its end; an offer for the background peer says
+       it is one, so that the active peer is left as it is */
+    xbool_t bPending = DirectGate_WebRTC_IsPendingPeerConnection(pRTC, nPC);
+    if (xstrcmp(pType, "answer")) XJSON_AddBool(pHeader, "migrationDrain", XTRUE);
+    else if (bPending) XJSON_AddString(pHeader, "migration", "p2p");
+
+    uint32_t nGeneration = bPending ? pRTC->nPendingSignalGeneration : pRTC->nSignalGeneration;
 
     if (nGeneration) XJSON_AddU32(pHeader, "generation", nGeneration);
     size_t nLen = 0;
@@ -1311,8 +1473,11 @@ static void DirectGate_WebRTC_OnLocalCandidate(int nPC, const char *pCand, const
 
     const char *pUseMid = xstrused(pMid) ? pMid : DIRECTGATE_RTC_DEFAULT_MID;
 
-    xlogi("Generated local WebRTC ICE candidate: pc(%d), dc(%d), mid(%s), generation(%u)",
-        nPC, DirectGate_WebRTC_GetDataChannelForPeer(pRTC, nPC), pUseMid,
+    char sType[XSTR_PICO];
+    DirectGate_WebRTC_CandidateType(pCand, sType, sizeof(sType));
+
+    xlogi("Generated local WebRTC ICE candidate: pc(%d), dc(%d), type(%s), mid(%s), generation(%u)",
+        nPC, DirectGate_WebRTC_GetDataChannelForPeer(pRTC, nPC), sType, pUseMid,
         DirectGate_WebRTC_IsPendingPeerConnection(pRTC, nPC) ?
         pRTC->nPendingSignalGeneration : pRTC->nSignalGeneration);
 
@@ -1358,6 +1523,17 @@ static void DirectGate_WebRTC_OnGatheringStateChange(int nPC, rtcGatheringState 
 static void DirectGate_WebRTC_OnStateChange(int nPC, rtcState state, void *pPtr)
 {
     directgate_webrtc_t *pRTC = (directgate_webrtc_t*)pPtr;
+
+    /* A retired peer that failed has nothing left to drain: its channel's close lets it go. A disconnect may pass,
+       as ICE consent comes back; one that does not ends in a failure, or stops the queue (CheckRetiring). */
+    if (pRTC != NULL && nPC >= 0 && nPC == pRTC->nRetiringPeerConnectionID)
+    {
+        if (state == RTC_FAILED || state == RTC_CLOSED)
+            DirectGate_WebRTC_Enqueue(pRTC, DIRECTGATE_WEBRTC_CLOSED, pRTC->nRetiringDataChannelID, NULL, 0);
+
+        return;
+    }
+
     XCHECK_VOID_NL(DirectGate_WebRTC_IsKnownPeerConnection(pRTC, nPC));
 
     const char *pStates[] = {
@@ -1412,7 +1588,7 @@ static void DirectGate_WebRTC_OnIceStateChange(int nPC, rtcIceState state, void 
         {
             if (DirectGate_WebRTC_IsRelayCandidate(sLocal) || DirectGate_WebRTC_IsRelayCandidate(sRemote))
             {
-                xlogw("Background ICE connected through TURN; rejecting non-P2P candidate: pc(%d)", nPC);
+                xlogi("Background ICE connected through TURN; rejecting non-P2P candidate: pc(%d)", nPC);
                 DirectGate_WebRTC_Enqueue(pRTC, DIRECTGATE_WEBRTC_PENDING_FAILED, nPC, NULL, 0);
             }
             else
@@ -1461,7 +1637,7 @@ static void DirectGate_WebRTC_OnDataChannelOpen(int nDC, void *pPtr)
 
     if (pRTC->nInputDataChannelID == nDC || pRTC->nPendingInputDataChannelID == nDC)
     {
-        xlogn("WebRTC fast input channel opened: pc(%d), dc(%d), pipefd(%d)",
+        xlogi("WebRTC fast input channel opened: pc(%d), dc(%d), pipefd(%d)",
             DirectGate_WebRTC_GetPC(pRTC), nDC, DirectGate_WebRTC_GetPipe(pRTC));
 
         DirectGate_WebRTC_Enqueue(pRTC, DIRECTGATE_WEBRTC_INPUT_OPEN, nDC, NULL, 0);
@@ -1476,7 +1652,7 @@ static void DirectGate_WebRTC_OnDataChannelOpen(int nDC, void *pPtr)
         return;
     }
 
-    xlogn("WebRTC data channel opened: pc(%d), dc(%d), pipefd(%d)",
+    xlogi("WebRTC data channel opened: pc(%d), dc(%d), pipefd(%d)",
         DirectGate_WebRTC_GetPC(pRTC), nDC, DirectGate_WebRTC_GetPipe(pRTC));
 
     DirectGate_WebRTC_Enqueue(pRTC, DIRECTGATE_WEBRTC_OPEN, nDC, NULL, 0);
@@ -1490,10 +1666,17 @@ static void DirectGate_WebRTC_OnDataChannelClosed(int nDC, void *pPtr)
 
     if (pRTC->nInputDataChannelID == nDC || pRTC->nPendingInputDataChannelID == nDC)
     {
-        xlogn("WebRTC fast input channel closed: pc(%d), dc(%d), pipefd(%d)",
+        xlogi("WebRTC fast input channel closed: pc(%d), dc(%d), pipefd(%d)",
             DirectGate_WebRTC_GetPC(pRTC), nDC, DirectGate_WebRTC_GetPipe(pRTC));
 
         DirectGate_WebRTC_Enqueue(pRTC, DIRECTGATE_WEBRTC_INPUT_CLOSED, nDC, NULL, 0);
+        return;
+    }
+
+    if (pRTC->nRetiringDataChannelID == nDC)
+    {
+        xlogi("Retired WebRTC data channel closed: dc(%d)", nDC);
+        DirectGate_WebRTC_Enqueue(pRTC, DIRECTGATE_WEBRTC_CLOSED, nDC, NULL, 0);
         return;
     }
 
@@ -1505,7 +1688,7 @@ static void DirectGate_WebRTC_OnDataChannelClosed(int nDC, void *pPtr)
         return;
     }
 
-    xlogn("WebRTC data channel closed: pc(%d), dc(%d), pipefd(%d)",
+    xlogi("WebRTC data channel closed: pc(%d), dc(%d), pipefd(%d)",
         DirectGate_WebRTC_GetPC(pRTC), nDC, DirectGate_WebRTC_GetPipe(pRTC));
 
     DirectGate_WebRTC_Enqueue(pRTC, DIRECTGATE_WEBRTC_CLOSED, nDC, NULL, 0);
@@ -1671,7 +1854,7 @@ static void DirectGate_WebRTC_OnVideoTrackOpen(int nTrack, void *pPtr)
     }
 
     xbool_t bPending = pRTC->nPendingVideoTrackID == nTrack ? XTRUE : XFALSE;
-    xlogn("WebRTC video track opened: pc(%d), track(%d), pt(%u), ssrc(%u), mid(%s), pending(%d)",
+    xlogi("WebRTC video track opened: pc(%d), track(%d), pt(%u), ssrc(%u), mid(%s), pending(%d)",
         bPending ? pRTC->nPendingPeerConnectionID : DirectGate_WebRTC_GetPC(pRTC), nTrack,
         bPending ? pRTC->nPendingVideoPayloadType : pRTC->nVideoPayloadType,
         bPending ? pRTC->nPendingVideoSsrc : pRTC->nVideoSsrc,
@@ -1693,7 +1876,7 @@ static void DirectGate_WebRTC_OnVideoTrackClosed(int nTrack, void *pPtr)
         return;
     }
 
-    xlogn("WebRTC video track closed: pc(%d), track(%d)", DirectGate_WebRTC_GetPC(pRTC), nTrack);
+    xlogi("WebRTC video track closed: pc(%d), track(%d)", DirectGate_WebRTC_GetPC(pRTC), nTrack);
     DirectGate_WebRTC_Enqueue(pRTC, DIRECTGATE_WEBRTC_VIDEO_CLOSED, nTrack, NULL, 0);
 }
 
@@ -1711,7 +1894,7 @@ static void DirectGate_WebRTC_OnAudioTrackOpen(int nTrack, void *pPtr)
     }
 
     xbool_t bPending = pRTC->nPendingAudioTrackID == nTrack ? XTRUE : XFALSE;
-    xlogn("WebRTC audio track opened: pc(%d), track(%d), pt(%u), ssrc(%u), mid(%s), pending(%d)",
+    xlogi("WebRTC audio track opened: pc(%d), track(%d), pt(%u), ssrc(%u), mid(%s), pending(%d)",
         bPending ? pRTC->nPendingPeerConnectionID : DirectGate_WebRTC_GetPC(pRTC), nTrack,
         bPending ? pRTC->nPendingAudioPayloadType : pRTC->nAudioPayloadType,
         bPending ? pRTC->nPendingAudioSsrc : pRTC->nAudioSsrc,
@@ -1733,7 +1916,7 @@ static void DirectGate_WebRTC_OnAudioTrackClosed(int nTrack, void *pPtr)
         return;
     }
 
-    xlogn("WebRTC audio track closed: pc(%d), track(%d)", DirectGate_WebRTC_GetPC(pRTC), nTrack);
+    xlogi("WebRTC audio track closed: pc(%d), track(%d)", DirectGate_WebRTC_GetPC(pRTC), nTrack);
     DirectGate_WebRTC_Enqueue(pRTC, DIRECTGATE_WEBRTC_AUDIO_CLOSED, nTrack, NULL, 0);
 }
 
@@ -1968,6 +2151,41 @@ static XSTATUS DirectGate_WebRTC_AddDesktopAudioTrack(directgate_webrtc_t *pRTC,
     return XSTDOK;
 }
 
+/* A peer connection with its data channel, for an offer this side makes: creating the channel starts the offer */
+static XSTATUS DirectGate_WebRTC_OpenOfferPeer(directgate_webrtc_t *pRTC, const rtcConfiguration *pConfig, int *pPC, int *pDC)
+{
+    int nPC = rtcCreatePeerConnection(pConfig);
+    XCHECK((nPC >= 0), xthrow("Failed to create peer connection: iceServers(%d)", pConfig->iceServersCount));
+
+    rtcSetUserPointer(nPC, pRTC);
+    rtcSetLocalDescriptionCallback(nPC, DirectGate_WebRTC_QueueLocalDescription);
+    rtcSetLocalCandidateCallback(nPC, DirectGate_WebRTC_QueueLocalCandidate);
+    rtcSetStateChangeCallback(nPC, DirectGate_WebRTC_QueueStateChange);
+    rtcSetIceStateChangeCallback(nPC, DirectGate_WebRTC_QueueIceStateChange);
+    rtcSetGatheringStateChangeCallback(nPC, DirectGate_WebRTC_QueueGatheringStateChange);
+    rtcSetSignalingStateChangeCallback(nPC, DirectGate_WebRTC_QueueSignalingStateChange);
+
+    int nDC = rtcCreateDataChannel(nPC, "directgate");
+    if (nDC < 0)
+    {
+        xloge("Failed to create WebRTC data channel: pc(%d)", nPC);
+        DirectGate_WebRTC_DetachPeerConnection(nPC);
+        rtcClosePeerConnection(nPC);
+        rtcDeletePeerConnection(nPC);
+        return XSTDERR;
+    }
+
+    rtcSetUserPointer(nDC, pRTC);
+    rtcSetOpenCallback(nDC, DirectGate_WebRTC_QueueDataChannelOpen);
+    rtcSetClosedCallback(nDC, DirectGate_WebRTC_QueueDataChannelClosed);
+    rtcSetErrorCallback(nDC, DirectGate_WebRTC_QueueDataChannelError);
+    rtcSetMessageCallback(nDC, DirectGate_WebRTC_QueueDataChannelMessage);
+
+    *pPC = nPC;
+    *pDC = nDC;
+    return XSTDOK;
+}
+
 XSTATUS DirectGate_WebRTC_CreateOffer(directgate_webrtc_t *pRTC)
 {
     XCHECK((pRTC != NULL), XSTDERR);
@@ -1997,49 +2215,82 @@ XSTATUS DirectGate_WebRTC_CreateOffer(directgate_webrtc_t *pRTC)
         config.iceServersCount = 2;
     }
 
-    pRTC->nPeerConnectionID = rtcCreatePeerConnection(&config);
-    XCHECK((pRTC->nPeerConnectionID >= 0),
-        xthrow("Failed to create peer connection: iceServers(%d)", config.iceServersCount));
+    int nPC = -1;
+    int nDC = -1;
+    XCHECK_NL((DirectGate_WebRTC_OpenOfferPeer(pRTC, &config, &nPC, &nDC) == XSTDOK), XSTDERR);
 
-    xlogn("Created WebRTC peer connection: pc(%d), dc(%d), iceServers(%d)",
-        DirectGate_WebRTC_GetPC(pRTC), DirectGate_WebRTC_GetDC(pRTC), config.iceServersCount);
+    pRTC->nPeerConnectionID = nPC;
+    pRTC->nDataChannelID = nDC;
 
-    /* Set callbacks */
-    rtcSetUserPointer(pRTC->nPeerConnectionID, pRTC);
-    rtcSetLocalDescriptionCallback(pRTC->nPeerConnectionID, DirectGate_WebRTC_QueueLocalDescription);
-    rtcSetLocalCandidateCallback(pRTC->nPeerConnectionID, DirectGate_WebRTC_QueueLocalCandidate);
-    rtcSetStateChangeCallback(pRTC->nPeerConnectionID, DirectGate_WebRTC_QueueStateChange);
-    rtcSetIceStateChangeCallback(pRTC->nPeerConnectionID, DirectGate_WebRTC_QueueIceStateChange);
-    rtcSetGatheringStateChangeCallback(pRTC->nPeerConnectionID, DirectGate_WebRTC_QueueGatheringStateChange);
-    rtcSetSignalingStateChangeCallback(pRTC->nPeerConnectionID, DirectGate_WebRTC_QueueSignalingStateChange);
+    xlogn("Created WebRTC peer connection: pc(%d), iceServers(%d), generation(%u)",
+        nPC, config.iceServersCount, pRTC->nSignalGeneration);
 
-    /* Create data channel - triggers offer SDP generation */
-    pRTC->nDataChannelID = rtcCreateDataChannel(pRTC->nPeerConnectionID, "directgate");
-    if (pRTC->nDataChannelID < 0)
+    xlogi("Initiated WebRTC offer, waiting for SDP generation: pc(%d), dc(%d)", nPC, nDC);
+    return XSTDOK;
+}
+
+XSTATUS DirectGate_WebRTC_CreatePendingOffer(directgate_webrtc_t *pRTC, uint32_t nGeneration)
+{
+    XCHECK((pRTC != NULL), XSTDERR);
+    XCHECK((nGeneration > pRTC->nSignalGeneration), XSTDERR);
+    XCHECK_NL((DirectGate_WebRTC_IsConnected(pRTC)), XSTDERR);
+
+    DirectGate_WebRTC_InitLib(pRTC);
+    DirectGate_WebRTC_DestroyPending(pRTC);
+
+    /* STUN only: the background peer is there to find a direct route, and one through TURN is refused anyway */
+    const char *pConfigServers[DIRECTGATE_MAX_ICE_SERVERS];
+    int nCount = 0;
+
+    for (int i = 0; i < pRTC->nIceSrvCount; i++)
     {
-        xloge("Failed to create WebRTC data channel: pc(%d)", DirectGate_WebRTC_GetPC(pRTC));
-        DirectGate_WebRTC_Destroy(pRTC);
-        return XSTDERR;
+        if (!strncmp(pRTC->sIceServers[i], "stun:", 5) || !strncmp(pRTC->sIceServers[i], "stuns:", 6))
+            pConfigServers[nCount++] = pRTC->sIceServers[i];
     }
 
-    rtcSetUserPointer(pRTC->nDataChannelID, pRTC);
-    rtcSetOpenCallback(pRTC->nDataChannelID, DirectGate_WebRTC_QueueDataChannelOpen);
-    rtcSetClosedCallback(pRTC->nDataChannelID, DirectGate_WebRTC_QueueDataChannelClosed);
-    rtcSetErrorCallback(pRTC->nDataChannelID, DirectGate_WebRTC_QueueDataChannelError);
-    rtcSetMessageCallback(pRTC->nDataChannelID, DirectGate_WebRTC_QueueDataChannelMessage);
+    rtcConfiguration config;
+    memset(&config, 0, sizeof(config));
+    config.iceServers = nCount > 0 ? pConfigServers : g_pIceServers;
+    config.iceServersCount = nCount > 0 ? nCount : (int)XARR_SIZE(g_pIceServers);
 
-    xlogi("Initiated WebRTC offer, waiting for SDP generation: pc(%d), dc(%d)",
-        DirectGate_WebRTC_GetPC(pRTC), DirectGate_WebRTC_GetDC(pRTC));
+    int nPC = -1;
+    int nDC = -1;
+    XCHECK_NL((DirectGate_WebRTC_OpenOfferPeer(pRTC, &config, &nPC, &nDC) == XSTDOK), XSTDERR);
+
+    pRTC->nPendingPeerConnectionID = nPC;
+    pRTC->nPendingDataChannelID = nDC;
+    pRTC->nPendingSignalGeneration = nGeneration;
+
+    xlogi("Created background WebRTC peer: pc(%d), dc(%d), stunServers(%d), generation(%u)",
+        nPC, nDC, config.iceServersCount, nGeneration);
 
     return XSTDOK;
 }
 
 XSTATUS DirectGate_WebRTC_HandleAnswer(directgate_webrtc_t *pRTC, const char *pSdp)
 {
+    return DirectGate_WebRTC_ApplyAnswer(pRTC, pSdp, 0);
+}
+
+XSTATUS DirectGate_WebRTC_ApplyAnswer(directgate_webrtc_t *pRTC, const char *pSdp, uint32_t nGeneration)
+{
     XCHECK((pRTC != NULL), XSTDERR);
     XCHECK((pSdp != NULL), XSTDERR);
 
-    if (pRTC->nPeerConnectionID < 0)
+    int nPC = pRTC->nPeerConnectionID;
+    xbool_t bPending = (nGeneration && nGeneration == pRTC->nPendingSignalGeneration &&
+        pRTC->nPendingPeerConnectionID >= 0) ? XTRUE : XFALSE;
+
+    if (bPending) nPC = pRTC->nPendingPeerConnectionID;
+    else if (nGeneration && pRTC->nSignalGeneration && nGeneration != pRTC->nSignalGeneration)
+    {
+        xlogd("Dropping stale WebRTC answer: pc(%d), currentGeneration(%u), answerGeneration(%u)",
+            DirectGate_WebRTC_GetPC(pRTC), pRTC->nSignalGeneration, nGeneration);
+
+        return XSTDOK;
+    }
+
+    if (nPC < 0)
     {
         xlogw("Dropping WebRTC answer, peer connection not exists: dc(%d)",
             DirectGate_WebRTC_GetDC(pRTC));
@@ -2048,18 +2299,18 @@ XSTATUS DirectGate_WebRTC_HandleAnswer(directgate_webrtc_t *pRTC, const char *pS
     }
 
     /* The SDP comes from the JSON parser, which has decoded its escapes */
-    int nRet = rtcSetRemoteDescription(pRTC->nPeerConnectionID, pSdp, "answer");
+    int nRet = rtcSetRemoteDescription(nPC, pSdp, "answer");
     if (nRet < 0)
     {
-        xloge("Failed to set remote WebRTC answer: pc(%d), dc(%d), ret(%d)",
-            DirectGate_WebRTC_GetPC(pRTC), DirectGate_WebRTC_GetDC(pRTC), nRet);
-
+        xloge("Failed to set remote WebRTC answer: pc(%d), ret(%d), pending(%d)", nPC, nRet, bPending);
         return XSTDERR;
     }
 
-    xlogi("Remote WebRTC answer applied, waiting for data channel open: pc(%d), dc(%d)",
-        DirectGate_WebRTC_GetPC(pRTC), DirectGate_WebRTC_GetDC(pRTC));
+    xlogi("Remote WebRTC answer applied, waiting for data channel open: pc(%d), dc(%d), pending(%d)",
+        nPC, DirectGate_WebRTC_GetDataChannelForPeer(pRTC, nPC), bPending);
 
+    /* Candidates that came before the answer had no description to go with */
+    DirectGate_WebRTC_FlushPendingIce(pRTC);
     return XSTDOK;
 }
 
@@ -2293,6 +2544,110 @@ XSTATUS DirectGate_WebRTC_CommitPending(directgate_webrtc_t *pRTC, uint32_t nGen
     return XSTDOK;
 }
 
+XSTATUS DirectGate_WebRTC_CommitDrained(directgate_webrtc_t *pRTC, uint32_t nGeneration)
+{
+    XCHECK((pRTC != NULL), XSTDERR);
+    if (pRTC->nPendingPeerConnectionID < 0 || (nGeneration && nGeneration != pRTC->nPendingSignalGeneration))
+    {
+        xlogd("Ignoring stale drained P2P migration commit: pendingPc(%d), pendingGeneration(%u), generation(%u)",
+            pRTC->nPendingPeerConnectionID, pRTC->nPendingSignalGeneration, nGeneration);
+
+        return XSTDERR;
+    }
+
+    if (!DirectGate_WebRTC_CanPromote(pRTC))
+    {
+        xlogw("Ignoring premature drained P2P migration commit: pendingPc(%d), direct(%d), dataOpen(%d)",
+            pRTC->nPendingPeerConnectionID, pRTC->bPendingDirect, pRTC->bPendingDataOpen);
+
+        return XSTDERR;
+    }
+
+    int nOldPC = pRTC->nPeerConnectionID;
+    DirectGate_WebRTC_SwapPending(pRTC, XTRUE);
+
+    xlogn("Moved to the direct peer, the old one drains: pc(%d), dc(%d), oldPc(%d), oldDc(%d)",
+        pRTC->nPeerConnectionID, pRTC->nDataChannelID, nOldPC, pRTC->nRetiringDataChannelID);
+
+    return XSTDOK;
+}
+
+XSTATUS DirectGate_WebRTC_SendRetiring(directgate_webrtc_t *pRTC, const uint8_t *pData, size_t nLen)
+{
+    XCHECK((pRTC != NULL), XSTDERR);
+    XCHECK((pData != NULL), XSTDERR);
+    XCHECK((nLen > 0 && nLen <= INT_MAX), XSTDERR);
+    XCHECK_NL((pRTC->nRetiringDataChannelID >= 0), XSTDERR);
+
+    int nRet = rtcSendMessage(pRTC->nRetiringDataChannelID, (const char*)pData, (int)nLen);
+    return (nRet >= 0) ? XSTDOK : XSTDERR;
+}
+
+xbool_t DirectGate_WebRTC_IsRetiring(const directgate_webrtc_t *pRTC)
+{
+    XCHECK_NL((pRTC != NULL), XFALSE);
+    return pRTC->nRetiringDataChannelID >= 0 ? XTRUE : XFALSE;
+}
+
+/* The offering side's swap: the background peer takes over, the old one goes, and what the new channel brought
+   meanwhile is dispatched before anything that comes after it. Its owner takes note with TakeSwapped. */
+XSTATUS DirectGate_WebRTC_PromoteOffered(directgate_webrtc_t *pRTC, xbool_t bRelease)
+{
+    XCHECK((pRTC != NULL), XSTDERR);
+    XCHECK_NL((pRTC->bOfferer && pRTC->nPendingPeerConnectionID >= 0 && pRTC->bPendingDataOpen), XSTDERR);
+
+    if (bRelease)
+    {
+        directgate_webrtc_event_t **pTail = &pRTC->pReleaseHead;
+        while (*pTail != NULL) pTail = &(*pTail)->pNext;
+        *pTail = pRTC->pHeldHead;
+    }
+    else DirectGate_WebRTC_DiscardList(pRTC->pHeldHead);
+
+    size_t nHeld = pRTC->nHeldBytes;
+    pRTC->pHeldHead = NULL;
+    pRTC->pHeldTail = NULL;
+    pRTC->nHeldBytes = 0;
+    pRTC->bSwapCommitted = XFALSE;
+    pRTC->bOldClosed = XFALSE;
+
+    int nOldPC = pRTC->nPeerConnectionID;
+    DirectGate_WebRTC_SwapPending(pRTC, XFALSE);
+    pRTC->bSwapped = XTRUE;
+
+    xlogn("Moved to the direct peer: pc(%d), dc(%d), oldPc(%d), generation(%u), heldBytes(%zu), released(%d)",
+        pRTC->nPeerConnectionID, pRTC->nDataChannelID, nOldPC, pRTC->nSignalGeneration, nHeld, bRelease);
+
+    /* Called off the queue's dispatch, the held messages still go out on the next pass */
+    if (pRTC->pReleaseHead != NULL) DirectGate_WebRTC_NotifyPipe(pRTC);
+    return XSTDOK;
+}
+
+void DirectGate_WebRTC_DropPending(directgate_webrtc_t *pRTC)
+{
+    XCHECK_VOID_NL((pRTC != NULL && pRTC->nPendingPeerConnectionID >= 0));
+    DirectGate_WebRTC_DestroyPending(pRTC);
+}
+
+xbool_t DirectGate_WebRTC_HasPending(const directgate_webrtc_t *pRTC)
+{
+    XCHECK_NL((pRTC != NULL), XFALSE);
+    return pRTC->nPendingPeerConnectionID >= 0 ? XTRUE : XFALSE;
+}
+
+xbool_t DirectGate_WebRTC_IsPendingReady(const directgate_webrtc_t *pRTC)
+{
+    XCHECK_NL((pRTC != NULL), XFALSE);
+    return (pRTC->nPendingPeerConnectionID >= 0 && pRTC->bPendingDirect && pRTC->bPendingDataOpen) ? XTRUE : XFALSE;
+}
+
+xbool_t DirectGate_WebRTC_TakeSwapped(directgate_webrtc_t *pRTC)
+{
+    XCHECK_NL((pRTC != NULL && pRTC->bSwapped), XFALSE);
+    pRTC->bSwapped = XFALSE;
+    return XTRUE;
+}
+
 XSTATUS DirectGate_WebRTC_Send(directgate_webrtc_t *pRTC, const uint8_t *pData, size_t nLen)
 {
     XCHECK((pRTC != NULL), XSTDERR);
@@ -2329,7 +2684,17 @@ int DirectGate_WebRTC_GetBufferedAmount(const directgate_webrtc_t *pRTC)
 {
     XCHECK((pRTC != NULL), XSTDERR);
     XCHECK_NL((pRTC->nDataChannelID >= 0), XSTDERR);
-    return rtcGetBufferedAmount(pRTC->nDataChannelID);
+    int nBuffered = rtcGetBufferedAmount(pRTC->nDataChannelID);
+
+    /* What a retired channel still drains was sent and has not gone yet: what is paced by this waits for it too,
+       so the other side, which holds the new channel's messages until the old one's end, holds little */
+    if (nBuffered >= 0 && pRTC->nRetiringDataChannelID >= 0)
+    {
+        int nRetiring = rtcGetBufferedAmount(pRTC->nRetiringDataChannelID);
+        if (nRetiring > 0) nBuffered = nRetiring > INT_MAX - nBuffered ? INT_MAX : nBuffered + nRetiring;
+    }
+
+    return nBuffered;
 }
 
 void DirectGate_WebRTC_SetVideoEnabled(directgate_webrtc_t *pRTC, xbool_t bEnabled)
@@ -2670,7 +3035,7 @@ static void DirectGate_WebRTC_DispatchDataCb(directgate_webrtc_t *pRTC, directga
     XCHECK_VOID((pEvt != NULL));
     XCHECK_VOID_NL((pRTC->dataCb != NULL));
 
-    xlogd("Dispatching WebRTC data callback: pc(%d), dc(%d), bytes(%zu)",
+    xlogt("Dispatching WebRTC data callback: pc(%d), dc(%d), bytes(%zu)",
         DirectGate_WebRTC_GetPC(pRTC), DirectGate_WebRTC_GetDC(pRTC), pEvt->nLength);
 
     pRTC->dataCb(pEvt->pData, pEvt->nLength, pRTC->pDataCtx);
@@ -2686,6 +3051,40 @@ static void DirectGate_WebRTC_DispatchSignalCb(directgate_webrtc_t *pRTC, direct
         DirectGate_WebRTC_GetPC(pRTC), DirectGate_WebRTC_GetDC(pRTC), pEvt->nLength);
 
     pRTC->signalCb((const char*)pEvt->pData, pEvt->nLength, pRTC->pSignalCtx);
+}
+
+/* Holds a message of the background peer's channel until the swap (offering side). Past what may be held,
+   the peer is given up - and what it held with it - as a peer that could not keep up: the old route stays. */
+static void DirectGate_WebRTC_Hold(directgate_webrtc_t *pRTC, directgate_webrtc_event_t *pEvt)
+{
+    if (pEvt->nLength > DIRECTGATE_RTC_HELD_MAX_BYTES - pRTC->nHeldBytes)
+    {
+        xlogw("Background WebRTC peer brought more than may be held, giving it up: pc(%d), heldBytes(%zu)",
+            pRTC->nPendingPeerConnectionID, pRTC->nHeldBytes);
+
+        DirectGate_WebRTC_DiscardEvent(pEvt);
+        DirectGate_WebRTC_DestroyPending(pRTC);
+        return;
+    }
+
+    pEvt->pNext = NULL;
+    if (pRTC->pHeldTail != NULL) pRTC->pHeldTail->pNext = pEvt;
+    else pRTC->pHeldHead = pEvt;
+
+    pRTC->pHeldTail = pEvt;
+    pRTC->nHeldBytes += pEvt->nLength;
+}
+
+/* What a swap handed back came in before everything still queued: it goes first */
+static directgate_webrtc_event_t* DirectGate_WebRTC_TakeReleased(directgate_webrtc_t *pRTC, directgate_webrtc_event_t *pHead)
+{
+    directgate_webrtc_event_t *pReleased = pRTC->pReleaseHead;
+    directgate_webrtc_event_t *pTail = pReleased;
+    pRTC->pReleaseHead = NULL;
+
+    while (pTail->pNext != NULL) pTail = pTail->pNext;
+    pTail->pNext = pHead;
+    return pReleased;
 }
 
 void DirectGate_WebRTC_ProcessQueue(directgate_webrtc_t *pRTC)
@@ -2711,14 +3110,35 @@ void DirectGate_WebRTC_ProcessQueue(directgate_webrtc_t *pRTC)
         return;
     }
 
+    if (pRTC->nRetiringPeerConnectionID >= 0)
+        DirectGate_WebRTC_CheckRetiring(pRTC, XTime_GetMonoMs());
+
     directgate_webrtc_event_t *pHead;
     pHead = XSell_WebRTC_DetachQueue(pRTC);
 
     /* Dispatch events in order on the main thread */
-    while (pHead != NULL)
+    while (pHead != NULL || pRTC->pReleaseHead != NULL)
     {
+        if (pRTC->pReleaseHead != NULL) pHead = DirectGate_WebRTC_TakeReleased(pRTC, pHead);
         directgate_webrtc_event_t *pEvt = pHead;
         pHead = pHead->pNext;
+
+        if (pEvt->eType == DIRECTGATE_WEBRTC_CLOSED && pEvt->nSourceID >= 0 && pEvt->nSourceID == pRTC->nRetiringDataChannelID)
+        {
+            DirectGate_WebRTC_DestroyRetiring(pRTC);
+            free(pEvt->pData);
+            free(pEvt);
+            continue;
+        }
+
+        /* The offering side's background channel: nothing of it is dispatched before the swap */
+        if (pEvt->eType == DIRECTGATE_WEBRTC_DATA &&
+            pRTC->bOfferer && pEvt->nSourceID >= 0 &&
+            pEvt->nSourceID == pRTC->nPendingDataChannelID)
+        {
+            DirectGate_WebRTC_Hold(pRTC, pEvt);
+            continue;
+        }
 
         if (pEvt->eType == DIRECTGATE_WEBRTC_CALLBACK)
         {
@@ -2812,10 +3232,21 @@ void DirectGate_WebRTC_ProcessQueue(directgate_webrtc_t *pRTC)
             {
                 if (bPendingSource)
                 {
-                    xlogw("Background P2P data channel closed before promotion: pc(%d), dc(%d)",
+                    xlogi("Background P2P data channel closed before promotion: pc(%d), dc(%d)",
                         pRTC->nPendingPeerConnectionID, pEvt->nSourceID);
 
                     DirectGate_WebRTC_DestroyPending(pRTC);
+                    break;
+                }
+
+                /* The old channel went before its end mark: what it still carried may be lost with it. The
+                   session stays up for the move its owner makes next, a lossy one (DirectGate_Channel_Service). */
+                if (pRTC->bOfferer && pRTC->bSwapCommitted)
+                {
+                    xlogw("WebRTC data channel closed before its end mark: pc(%d), dc(%d)",
+                        DirectGate_WebRTC_GetPC(pRTC), pEvt->nSourceID);
+
+                    pRTC->bOldClosed = XTRUE;
                     break;
                 }
 
@@ -2895,7 +3326,7 @@ void DirectGate_WebRTC_ProcessQueue(directgate_webrtc_t *pRTC)
             {
                 if (bPendingSource)
                 {
-                    xlogw("Background P2P video track closed before promotion: pc(%d), track(%d)",
+                    xlogi("Background P2P video track closed before promotion: pc(%d), track(%d)",
                         pRTC->nPendingPeerConnectionID, pEvt->nSourceID);
                     DirectGate_WebRTC_DestroyPending(pRTC);
                     break;
@@ -2917,9 +3348,8 @@ void DirectGate_WebRTC_ProcessQueue(directgate_webrtc_t *pRTC)
             {
                 if (bPendingSource)
                 {
-                    /* Informational only: audio never gates promotion, so no
-                     * NotifyPendingReady here. Promotion carries the track in
-                     * whatever open state it has reached. */
+                    /* Informational only: audio never gates promotion, so no NotifyPendingReady here.
+                     * Promotion carries the track in whatever open state it has reached. */
                     pRTC->bPendingAudioOpen = XTRUE;
                     xlogn("Background P2P audio track is ready: pc(%d), track(%d)",
                         pRTC->nPendingPeerConnectionID, pEvt->nSourceID);
@@ -2935,9 +3365,8 @@ void DirectGate_WebRTC_ProcessQueue(directgate_webrtc_t *pRTC)
             {
                 if (bPendingSource)
                 {
-                    /* Unlike video, a closed pending audio track must NOT tear
-                     * down the P2P upgrade: audio is opt-in and its absence is
-                     * expected. Just forget the pending audio track. */
+                    /* Unlike video, a closed pending audio track must NOT tear down the P2P upgrade:
+                     * audio is opt-in and its absence is expected. Just forget the pending audio track. */
                     pRTC->bPendingAudioOpen = XFALSE;
                     if (pRTC->nPendingAudioTrackID == pEvt->nSourceID)
                     {
@@ -2968,7 +3397,7 @@ void DirectGate_WebRTC_ProcessQueue(directgate_webrtc_t *pRTC)
             }
             case DIRECTGATE_WEBRTC_PENDING_FAILED:
             {
-                xlogw("Background P2P peer failed; keeping active TURN peer: pc(%d)", pEvt->nSourceID);
+                xlogi("Background P2P peer failed; keeping active TURN peer: pc(%d)", pEvt->nSourceID);
                 DirectGate_WebRTC_DestroyPending(pRTC);
                 break;
             }
@@ -2998,13 +3427,7 @@ void DirectGate_WebRTC_ProcessQueue(directgate_webrtc_t *pRTC)
         {
             /* A data/signaling callback destroyed this RTC, possibly freeing
                its session too. Only the detached list and stack flag survive. */
-            while (pHead != NULL)
-            {
-                directgate_webrtc_event_t *pNext = pHead->pNext;
-                DirectGate_WebRTC_DiscardEvent(pHead);
-                pHead = pNext;
-            }
-
+            DirectGate_WebRTC_DiscardList(pHead);
             return;
         }
     }
