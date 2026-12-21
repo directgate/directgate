@@ -930,12 +930,33 @@ static int check_log_words(void)
         "each line of dg's words is a line of the log, an empty one none, the last one without its line end too");
     CHECK(g_nLogFlags == XLOG_NOTE, "a note of it, tagged as the steps around it are");
 
-    /* A forward's words go under its name there, as the log's own lines go under theirs; another operation's as they are */
-    DirectGate_Remote_Tell(&rem, "dg: forward: %s\n", "the connection to the device was lost");
-    DirectGate_Remote_Tell(&rem, "dg: exec: %s\n", "the command timed out");
-    CHECK(count_of(&g_log, "\n") == 4 && has(&g_log, "Forward: the connection to the device was lost\n") &&
-          !has(&g_log, "dg: forward:") && has(&g_log, "dg: exec: the command timed out\n"),
-        "a forward's words are a line of the log under Forward:");
+    /* An operation's words go under its name there, as the log's own lines go under theirs */
+    static const char *ops[][2] = {
+        { "forward", "Forward" },
+        { "exec", "Exec" },
+        { "cp", "Copy" },
+        { "mv", "Move" },
+        { "rm", "Remove" },
+        { "mkdir", "Mkdir" },
+        { "ls", "List" },
+        { "session", "Session" }
+    };
+
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++)
+    {
+        char sWords[32], sLine[64];
+        snprintf(sWords, sizeof(sWords), "dg: %s:", ops[i][0]);
+        snprintf(sLine, sizeof(sLine), "%s: the device refused it\n", ops[i][1]);
+
+        DirectGate_Remote_Tell(&rem, "dg: %s: %s\n", ops[i][0], "the device refused it");
+        CHECK(has(&g_log, sLine) && !has(&g_log, sWords), "an operation's words are a line of the log under its name");
+    }
+
+    /* Words that name no operation, or nothing after it, stay as they are */
+    DirectGate_Remote_Tell(&rem, "dg: remote: %s\n", "unknown");
+    DirectGate_Remote_Tell(&rem, "dg: exec: \n");
+    CHECK(count_of(&g_log, "\n") == 12 && has(&g_log, "dg: remote: unknown\n") && has(&g_log, "dg: exec: \n"),
+        "and the rest of dg's words keep their own");
 
     /* stdout here is not the terminal the log is on: a program may read it */
     char sText[64];
@@ -944,7 +965,7 @@ static int check_log_words(void)
         "the log takes dg's stderr, not a stdout that is not its terminal");
     DirectGate_Remote_Say(&rem, XFALSE, "127.0.0.1:1 -> localhost:2\n", 27);
     CHECK(read_all(pipeFds[0], sText, sizeof(sText)) == 27 && !strcmp(sText, "127.0.0.1:1 -> localhost:2\n") &&
-        count_of(&g_log, "\n") == 4, "what goes elsewhere than stderr and the terminal goes as it is");
+        count_of(&g_log, "\n") == 12, "what goes elsewhere than stderr and the terminal goes as it is");
     rem.nOutFd = 1;
 
     xbyte_buffer_t capture;
@@ -952,14 +973,14 @@ static int check_log_words(void)
     rem.pErrCapture = &capture;
     rem.nCaptureMax = 1024;
     DirectGate_Remote_Tell(&rem, "dg: forward: %s\n", "captured");
-    CHECK(capture.nUsed == 22 && count_of(&g_log, "\n") == 4, "and so does what a session captures");
+    CHECK(capture.nUsed == 22 && count_of(&g_log, "\n") == 12, "and so does what a session captures");
     rem.pErrCapture = NULL;
     XByteBuffer_Clear(&capture);
 
     rem.nErrFd = pipeFds[1];
     DirectGate_Remote_Tell(&rem, "dg: forward: %s\n", "elsewhere");
     CHECK(read_all(pipeFds[0], sText, sizeof(sText)) == 23 && !strcmp(sText, "dg: forward: elsewhere\n") &&
-        count_of(&g_log, "\n") == 4, "and what goes to a stream that is not dg's stderr, in its own words");
+        count_of(&g_log, "\n") == 12, "and what goes to a stream that is not dg's stderr, in its own words");
     log_off();
 
     log_on(XLOG_DEFAULT);

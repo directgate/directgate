@@ -241,9 +241,10 @@ one-line pointer to `dg -h` on stderr and exit `255`.
 connection: the relay, authentication, the WebRTC route with its candidates' types, the data channel. 3 details each
 step and each connection `dg forward` carries, 4 adds debugging, and 5 everything down to each frame and file chunk.
 From 2 on, stderr is that log, so `dg`'s own words there - a failure, a warning, a note about the relay - are lines of
-it, timestamped and tagged `<note>` like the steps around them, in the same words; a forward's begin with `Forward:`
-where they would begin with `dg: forward:`. So is what `dg` would print on stdout when stdout is the terminal the log
-is on, `dg forward`'s listening line for one. A stdout that is piped or redirected always gets its output as it is.
+it, timestamped and tagged `<note>` like the steps around them, in the same words, but under the operation's name:
+`Forward:`, `Exec:`, `Copy:`, `Move:`, `Remove:`, `Mkdir:`, `List:` or `Session:` where they would begin with
+`dg: forward:`, `dg: exec:`, `dg: cp:` and so on. So is what `dg` would print on stdout when stdout is the terminal
+the log is on, `dg forward`'s listening line for one. A stdout that is piped or redirected always gets its output as it is.
 
 ### Signing in
 

@@ -33,8 +33,20 @@
 #define DIRECTGATE_REMOTE_READ(fd, buf, len) read(fd, buf, len)
 #endif
 
-/* How dg's own words on a forward begin: a line of the log has the operation's name instead */
-#define DIRECTGATE_REMOTE_FORWARD_WORDS     "dg: forward: "
+/* How dg's own words on an operation begin, and the operation's name a line of the log has instead */
+static const struct {
+    const char *pWords;
+    const char *pLabel;
+} g_remoteLabels[] = {
+    { "dg: exec: ", "Exec" },
+    { "dg: cp: ", "Copy" },
+    { "dg: mv: ", "Move" },
+    { "dg: rm: ", "Remove" },
+    { "dg: mkdir: ", "Mkdir" },
+    { "dg: ls: ", "List" },
+    { "dg: session: ", "Session" },
+    { "dg: forward: ", "Forward" }
+};
 
 static const struct {
     const char *pName;
@@ -149,6 +161,21 @@ xbool_t DirectGate_Remote_LogTakes(const directgate_remote_t *pRemote, xbool_t b
     return bStdErr ? XTRUE : DirectGate_Remote_OneTerminal(1, 2);
 }
 
+/* The log's name for the operation a line of dg's words is about, with the length of the words it stands for */
+static const char* DirectGate_Remote_LogLabel(const char *pLine, size_t nLine, size_t *pWords)
+{
+    for (size_t i = 0; i < XARR_SIZE(g_remoteLabels); i++)
+    {
+        size_t nWords = strlen(g_remoteLabels[i].pWords);
+        if (nLine <= nWords || strncmp(pLine, g_remoteLabels[i].pWords, nWords)) continue;
+
+        *pWords = nWords;
+        return g_remoteLabels[i].pLabel;
+    }
+
+    return NULL;
+}
+
 void DirectGate_Remote_Say(directgate_remote_t *pRemote, xbool_t bStdErr, const char *pText, size_t nLength)
 {
     XCHECK_VOID_NL((pRemote != NULL && pText != NULL));
@@ -159,15 +186,15 @@ void DirectGate_Remote_Say(directgate_remote_t *pRemote, xbool_t bStdErr, const 
         return;
     }
 
-    /* Notes of the log line by line, in the same words; a forward's under its name, as the log's own lines are */
-    size_t nForward = sizeof(DIRECTGATE_REMOTE_FORWARD_WORDS) - 1;
+    /* Notes of the log line by line, in the same words; an operation's under its name, as the log's own lines are */
     while (nLength > 0)
     {
         const char *pEnd = memchr(pText, '\n', nLength);
         size_t nLine = pEnd != NULL ? (size_t)(pEnd - pText) : nLength;
 
-        if (nLine > nForward && !strncmp(pText, DIRECTGATE_REMOTE_FORWARD_WORDS, nForward))
-            xlogn("Forward: %.*s", (int)(nLine - nForward), pText + nForward);
+        size_t nWords = 0;
+        const char *pLabel = DirectGate_Remote_LogLabel(pText, nLine, &nWords);
+        if (pLabel != NULL) xlogn("%s: %.*s", pLabel, (int)(nLine - nWords), pText + nWords);
         else if (nLine > 0) xlogn("%.*s", (int)nLine, pText);
 
         size_t nNext = pEnd != NULL ? nLine + 1 : nLine;

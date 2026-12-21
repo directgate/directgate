@@ -3978,6 +3978,15 @@ static int scenario_forward(tty_t *pTty, const char *pCfg, const char *pRoot)
     CHECK(strstr(out_of(&res.errors), "dg: forward:") == NULL, "and not a line of its own among the log's");
     XExec_ResultClear(&res);
 
+    /* Another operation's words are lines of the log under its own name */
+    reset_outputs();
+    const char *execLogged[] = { "exec", "-v", "2", "-c", pCfg, CLI_DEVICE_ID, "echo-input", NULL };
+    nCode = cli_run_stdin(pTty, execLogged, "/", &res);
+    CHECK(nCode == 255 && framed_words(out_of(&res.errors), "cannot read stdin", "Exec: cannot read stdin"),
+        "a command's stdin that cannot be read is said under Exec:");
+    CHECK(strstr(out_of(&res.errors), "dg: exec:") == NULL, "and not in dg's own words");
+    XExec_ResultClear(&res);
+
     /* Over the data channel, with dg's log on stderr; Ctrl-C ends it */
     reset_outputs();
     if (fwd_round_trip(pTty, pCfg, sSpec, "2", nTarget, nTargetPort, SIGINT, sErrors, sizeof(sErrors))) return 1;
