@@ -8,8 +8,8 @@
  * lines on stdout once they passed; connections both ways over TCP and over a local socket; refusals said once;
  * a transport that backs up and drains; the stream limit; a device that breaks the protocol in each way it can;
  * a transport that fails; deadlines for the device's answers; a listener out of descriptors; the socket file
- * removed at the end only when it is still dg's; and what dg's log says: its own words, from -v 2 lines of the log,
- * and each connection with who made it.
+ * removed at the end only when it is still dg's, and only in the directory it was made in; and what dg's log
+ * says: its own words, from -v 2 lines of the log, and each connection with who made it.
  */
 
 #ifndef _GNU_SOURCE
@@ -547,6 +547,54 @@ static int app_unix(const char *pPath)
     return -1;
 }
 
+/* A local socket of another program's, bound at pPath */
+static int other_unix(const char *pPath)
+{
+    int nFd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (nFd < 0) return -1;
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    xstrncpy(addr.sun_path, sizeof(addr.sun_path), pPath);
+
+    if (bind(nFd, (struct sockaddr*)&addr, sizeof(addr)) == 0) return nFd;
+    close(nFd);
+    return -1;
+}
+
+/* The lowest descriptor free: a case that leaves one open moves it up */
+static int lowest_free_fd(void)
+{
+    int nFd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (nFd >= 0) close(nFd);
+    return nFd;
+}
+
+#define FD_SCAN 1024
+
+static xbool_t is_dir_fd(int nFd)
+{
+    struct stat st;
+    return (fstat(nFd, &st) == 0 && S_ISDIR(st.st_mode)) ? XTRUE : XFALSE;
+}
+
+/* The directories held open now and not at the mark, and whether a program started meanwhile gets any of them */
+static int new_dir_fds(const xbool_t *pMark, xbool_t *pCloseOnExec)
+{
+    int nCount = 0;
+    *pCloseOnExec = XTRUE;
+
+    for (int nFd = 0; nFd < FD_SCAN; nFd++)
+    {
+        if (pMark[nFd] || !is_dir_fd(nFd)) continue;
+        if (!(fcntl(nFd, F_GETFD) & FD_CLOEXEC)) *pCloseOnExec = XFALSE;
+        nCount++;
+    }
+
+    return nCount;
+}
+
 /* The target's end of a connection the device made */
 static int target_accept(int nListener)
 {
@@ -743,6 +791,7 @@ static int check_listen_failures(void)
     fwd_end();
 
     /* A local socket dg would make over something already there - a file of the user's - is refused, the file left */
+    int nFree = lowest_free_fd();
     char sPath[128], sArg[160];
     snprintf(sPath, sizeof(sPath), "%s/taken", g_sDir);
     FILE *pFile = fopen(sPath, "w");
@@ -762,6 +811,27 @@ static int check_listen_failures(void)
     CHECK(fwd_begin(noDir, 1, XFALSE) == XSTDERR && has(&g_err, "dg: forward: cannot listen on ") && has(&g_err, "dir.sock: "),
         "a path that cannot be made fails, with the system's word for it");
     fwd_end();
+
+    snprintf(sArg, sizeof(sArg), "%s/:22", g_sDir);
+    const char *slash[] = { sArg };
+    CHECK(fwd_begin(slash, 1, XFALSE) == XSTDERR && has(&g_err, "something is there already"),
+        "a path that ends in a slash names its directory, which is there already");
+    fwd_end();
+
+    /* A directory dg may look in but not make anything in; root makes it anywhere */
+    snprintf(sPath, sizeof(sPath), "%s/ro", g_sDir);
+    snprintf(sArg, sizeof(sArg), "%s/ro/x.sock:22", g_sDir);
+    const char *readOnly[] = { sArg };
+    CHECK(mkdir(sPath, 0500) == 0, "a directory that cannot be written");
+    if (geteuid() != 0)
+    {
+        CHECK(fwd_begin(readOnly, 1, XFALSE) == XSTDERR && has(&g_err, "ro/x.sock: permission denied"),
+            "a socket that cannot be made there fails");
+        fwd_end();
+    }
+
+    rmdir(sPath);
+    CHECK(lowest_free_fd() == nFree, "a local socket that failed leaves no descriptor open");
     return 0;
 }
 
@@ -1472,6 +1542,82 @@ static int check_socket_file(void)
     struct stat st;
     CHECK(stat(sPath, &st) == 0 && S_ISREG(st.st_mode), "which dg leaves alone at the end");
     unlink(sPath);
+
+    /* ... and a socket of another program's, which is a socket all the same */
+    CHECK(fwd_begin(specs, 1, XFALSE) == XSTDOK, "a local socket binds again");
+    CHECK(unlink(sPath) == 0, "something removes dg's socket file");
+    int nOther = other_unix(sPath);
+    CHECK(nOther >= 0, "and binds a socket of its own there");
+    fwd_end();
+
+    CHECK(lstat(sPath, &st) == 0 && S_ISSOCK(st.st_mode), "which dg leaves alone at the end too");
+    close(nOther);
+    unlink(sPath);
+    return 0;
+}
+
+/* dg's socket file is looked at and removed in the directory it was made in, whatever its path leads to by then */
+static int check_socket_dir(void)
+{
+    char sDir[96], sMoved[96], sOther[96], sPath[128], sArg[160];
+    snprintf(sDir, sizeof(sDir), "%s/sub", g_sDir);
+    snprintf(sMoved, sizeof(sMoved), "%s/sub.moved", g_sDir);
+    snprintf(sOther, sizeof(sOther), "%s/other", g_sDir);
+    CHECK(mkdir(sDir, 0700) == 0 && mkdir(sOther, 0700) == 0, "directories for local sockets");
+
+    xbool_t held[FD_SCAN], bCloseOnExec = XFALSE;
+    for (int nFd = 0; nFd < FD_SCAN; nFd++) held[nFd] = is_dir_fd(nFd);
+    int nFree = lowest_free_fd();
+
+    snprintf(sArg, sizeof(sArg), "%s/s.sock:22", sDir);
+    const char *specs[] = { sArg };
+    CHECK(fwd_begin(specs, 1, XFALSE) == XSTDOK, "a local socket binds");
+    CHECK(new_dir_fds(held, &bCloseOnExec) == 1 && bCloseOnExec,
+        "dg holds its directory open, and a program started meanwhile does not get it");
+
+    /* The directory moves, and its old path leads through a link to another one, with a socket of the same name */
+    CHECK(rename(sDir, sMoved) == 0 && symlink("other", sDir) == 0, "the socket's directory is moved and its path linked");
+    snprintf(sPath, sizeof(sPath), "%s/s.sock", sOther);
+    int nOther = other_unix(sPath);
+    CHECK(nOther >= 0, "another program's socket where the path leads now");
+    fwd_end();
+
+    struct stat st;
+    CHECK(lstat(sPath, &st) == 0 && S_ISSOCK(st.st_mode), "dg leaves the socket its path leads to now");
+    snprintf(sPath, sizeof(sPath), "%s/s.sock", sMoved);
+    CHECK(lstat(sPath, &st) != 0 && errno == ENOENT, "and removes its own, in the directory it made it in");
+    CHECK(lowest_free_fd() == nFree, "which it holds no more");
+
+    close(nOther);
+    snprintf(sPath, sizeof(sPath), "%s/s.sock", sOther);
+    unlink(sPath);
+    unlink(sDir);
+    rmdir(sMoved);
+    rmdir(sOther);
+
+    /* A bare name is in the working directory */
+    char sCwd[4096];
+    CHECK(getcwd(sCwd, sizeof(sCwd)) != NULL && chdir(g_sDir) == 0, "dg runs in the sockets' directory");
+    const char *bare[] = { "bare\\name.sock:22" };
+    CHECK(fwd_begin(bare, 1, XFALSE) == XSTDOK, "a local socket by a bare name binds");
+    CHECK(lstat("bare\\name.sock", &st) == 0 && S_ISSOCK(st.st_mode), "in the working directory");
+    fwd_end();
+    CHECK(lstat("bare\\name.sock", &st) != 0 && errno == ENOENT, "and is removed there at the end");
+    CHECK(chdir(sCwd) == 0, "dg goes back where it ran");
+
+#ifdef __linux__
+    /* A directory the user may write and search, but not read, is held open all the same */
+    snprintf(sDir, sizeof(sDir), "%s/wx", g_sDir);
+    snprintf(sPath, sizeof(sPath), "%s/s.sock", sDir);
+    snprintf(sArg, sizeof(sArg), "%s:22", sPath);
+    CHECK(mkdir(sDir, 0300) == 0, "a directory that cannot be read");
+    CHECK(fwd_begin(specs, 1, XFALSE) == XSTDOK && lstat(sPath, &st) == 0 && S_ISSOCK(st.st_mode),
+        "a local socket binds in it");
+    fwd_end();
+    CHECK(lstat(sPath, &st) != 0 && errno == ENOENT, "and is removed from it at the end");
+    rmdir(sDir);
+#endif
+
     return 0;
 }
 
@@ -1640,7 +1786,8 @@ int main(void)
     int nFailed = check_specs() || check_listen_failures() || check_forwarding(nTarget, nTargetPort) ||
         check_refusals(nTarget, nTargetPort) || check_limit(nTargetPort) || check_checks() ||
         check_breaks(nTarget, nTargetPort) || check_transport(nTarget, nTargetPort) || check_mode() || check_socket_file() ||
-        check_log_words() || check_log_connections(nTarget, nTargetPort) || check_restart(nTarget, nTargetPort);
+        check_socket_dir() || check_log_words() || check_log_connections(nTarget, nTargetPort) ||
+        check_restart(nTarget, nTargetPort);
 #ifdef FWD_SMOKE_CLOCK
     if (!nFailed) nFailed = check_clock(nTargetPort);
 #endif

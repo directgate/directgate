@@ -5,8 +5,8 @@ released yet, the fix lives here as a patch, and the build applies it to the sub
 itself stays pinned to an upstream commit and is never committed to. Paths below are relative to the agent
 repository.
 
-| Directory   | Applied to                         | Patch                             | What it fixes                                                                                                                                                                                                                                                                                                                             | Upstream           |
-|-------------|------------------------------------|-----------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------|
+| Directory   | Applied to | Patch | What it fixes | Upstream |
+|-------------|------------|-------|---------------|----------|
 | `libjuice/` | `libdatachannel/deps/libjuice`     | `0001-follow-nat-rebinding.patch` | A NAT rebinding on the direct route: neither ICE agent followed the flow's move to a new outside port, and the data channel died about 13.6 s later with ICE still `connected` ([webrtc.md](../docs/webrtc.md#fallback)). Adds libjuice's `test/rebinding.c`. | not submitted yet  |
 
 ## How the build applies them
@@ -34,12 +34,12 @@ expected. Do not commit them there: the patch file is what gets committed.
 
 Every way the agent is built goes through that configure step:
 
-| Build                                                   | What it configures                                                                                                                                                  |
-|---------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `./build.sh`, `cmake -B build`, `tests/run-*.sh`, CI    | the agent checkout                                                                                                                                                  |
-| `.deb` / `.rpm` (`pkg/apt`, `pkg/dnf`)                  | a copy of the checkout without `.git`, in the build image, which has git                                                                                           |
+| Build | What it configures                              |
+|-------|-------------------------------------------------|
+| `./build.sh`, `cmake -B build`, `tests/run-*.sh`, CI    | the agent checkout |
+| `.deb` / `.rpm` (`pkg/apt`, `pkg/dnf`)                  | a copy of the checkout without `.git`, in the build image, which has git |
 | Homebrew (`pkg/brew`)                                   | the public tarball, which carries `patches/`, with libdatachannel staged into it from upstream at the commit the agent pins (`agent_libdatachannel_commit`), pristine |
-| Windows (`.github/workflows/windows.yml`)               | the checkout under MSYS2, where the workflow installs MSYS2's `git`                                                                                                  |
+| Windows (`.github/workflows/windows.yml`)               | the checkout under MSYS2, where the workflow installs MSYS2's `git` |
 
 ## What checks them
 

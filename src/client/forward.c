@@ -19,11 +19,18 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+/* For O_PATH: a directory held open to look and remove in, with no right to read it needed */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "forward.h"
 #include "common.h"
 
 #ifndef _WIN32
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #define DIRECTGATE_FORWARD_FIELDS       4
@@ -50,6 +57,8 @@ typedef struct directgate_forward_listener_ {
     char sRefusal[XSTR_MICRO];              /* The last refusal said for it: not said again before one opens */
 #ifndef _WIN32
     xbool_t bUnlink;                        /* A socket file dg made: removed when it ends, if it is still that one */
+    int nDirFd;                             /* ... the directory dg made it in, held open since */
+    char sName[DIRECTGATE_FORWARD_LISTEN_MAX];  /* ... its name there */
     dev_t nDev;
     ino_t nIno;
 #endif
@@ -333,14 +342,43 @@ static void DirectGate_Forward_BindError(int nError, char *pOut, size_t nSize)
 }
 
 #ifndef _WIN32
-/* A local socket: made where nothing is, private to the user from its first instant, and never over a file */
+/* A directory opened only to look and remove in, without the right to read it where the system allows that */
+#if defined(O_PATH)
+#define DIRECTGATE_FORWARD_DIR_FLAGS    (O_PATH | O_DIRECTORY | O_CLOEXEC)
+#elif defined(O_SEARCH)
+#define DIRECTGATE_FORWARD_DIR_FLAGS    (O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+#else
+#define DIRECTGATE_FORWARD_DIR_FLAGS    (O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+#endif
+
+/* A local socket: made where nothing is, private to the user from its first instant, and never
+   over a file. Its directory is held open from before it is made, so the socket is looked at,
+   and removed at the end, in that directory alone, whatever the path leads to by then. */
 static XSOCKET DirectGate_Forward_ListenUnix(directgate_forward_listener_t *pListener,
                                             const char *pPath, char *pError, size_t nSize)
 {
+    /* The directory keeps its slash, so that a socket under the root is in "/"; a bare name is in the working one */
+    const char *pSlash = strrchr(pPath, '/');
+    const char *pName = pSlash != NULL ? pSlash + 1 : pPath;
+    char sDir[DIRECTGATE_FORWARD_LISTEN_MAX];
+    if (pSlash != NULL) xstrncpys(sDir, sizeof(sDir), pPath, (size_t)(pSlash - pPath) + 1);
+    else xstrncpy(sDir, sizeof(sDir), ".");
+
+    /* A path that ends in a slash names the directory itself, which is something already there */
+    if (!*pName) pName = ".";
+
+    int nDirFd = open(sDir, DIRECTGATE_FORWARD_DIR_FLAGS);
+    if (nDirFd < 0)
+    {
+        DirectGate_Forward_BindError(errno, pError, nSize);
+        return XSOCK_INVALID;
+    }
+
     struct stat st;
-    if (lstat(pPath, &st) == 0 || errno != ENOENT)
+    if (fstatat(nDirFd, pName, &st, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT)
     {
         xstrncpy(pError, nSize, "something is there already; dg makes the socket itself and replaces nothing");
+        close(nDirFd);
         return XSOCK_INVALID;
     }
 
@@ -352,17 +390,22 @@ static XSOCKET DirectGate_Forward_ListenUnix(directgate_forward_listener_t *pLis
     if (nFd == XSOCK_INVALID)
     {
         DirectGate_Forward_BindError(XSock_GetSysError(&sock), pError, nSize);
+        close(nDirFd);
         return XSOCK_INVALID;
     }
 
     /* What is removed at the end is this socket, and not whatever another took its place with */
-    if (lstat(pPath, &st) == 0)
+    if (fstatat(nDirFd, pName, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISSOCK(st.st_mode))
     {
         pListener->bUnlink = XTRUE;
+        pListener->nDirFd = nDirFd;
         pListener->nDev = st.st_dev;
         pListener->nIno = st.st_ino;
+        xstrncpy(pListener->sName, sizeof(pListener->sName), pName);
+        nDirFd = -1;
     }
 
+    if (nDirFd >= 0) close(nDirFd);
     return nFd;
 }
 #endif
@@ -1114,10 +1157,17 @@ void DirectGate_Forward_Clear(directgate_remote_t *pRemote)
         pListener->nFd = XSOCK_INVALID;
 
 #ifndef _WIN32
-        struct stat st;
-        const char *pPath = pRemote->pReq->forwards[i].sListen;
-        if (pListener->bUnlink && lstat(pPath, &st) == 0 && S_ISSOCK(st.st_mode) &&
-            st.st_dev == pListener->nDev && st.st_ino == pListener->nIno) unlink(pPath);
+        if (pListener->bUnlink)
+        {
+            /* In the directory it was made in. Only one that may write there can swap the name
+               between the look and the removal, and that one could as well remove the socket itself. */
+            struct stat st;
+            if (fstatat(pListener->nDirFd, pListener->sName, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISSOCK(st.st_mode) &&
+                st.st_dev == pListener->nDev && st.st_ino == pListener->nIno) unlinkat(pListener->nDirFd, pListener->sName, 0);
+
+            close(pListener->nDirFd);
+            pListener->bUnlink = XFALSE;
+        }
 #endif
     }
 
