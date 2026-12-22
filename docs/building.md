@@ -73,6 +73,8 @@ cmake -B build
 cmake --build build -j
 ```
 
+The configure step applies the fixes in [patches/](../patches/README.md) to the bundled libjuice before building it, which is one reason git is needed. The git program is needed, not a repository: a copy of the checkout, whose submodules' `.git` files point at nothing, is patched too. Afterwards `git status` shows `libdatachannel` with modified content; that is the patch, and it is expected.
+
 This produces:
 
 | Binary | Path               | Description                      |
@@ -222,6 +224,8 @@ The tests labeled `e2e` run the real `directgate` and `dg` binaries against an e
 `transfer_digest_smoke` sends files of every size that matters to SHA-256 - empty, one byte, either side of the 55/56/64 byte padding edges, either side of a 64 KB chunk and across several - from a sender into a receiver, checks the digest in `file/end` and the bytes the receiver keeps, and has the receiver refuse each size with one bit of the digest flipped. On Linux it also wraps OpenSSL's digest calls with the linker: a context or an init that fails leaves the transfer to libxutils with nothing changed on the wire, an update or a final that fails fails the transfer, and every context a transfer takes is counted back. `openssl_alloc_smoke` runs a whole transfer with each of libcrypto's allocations failed in turn, and the file has to arrive whole every time.
 
 `hwenc_smoke` drives whatever GPU encoders the machine has, and is labeled `gpu`. Valgrind cannot follow memory a GPU driver fills through its ioctls and reports reads inside the closed NVIDIA and Intel libraries as uninitialised, so the valgrind lane leaves `gpu` tests out; they run in the other lanes. Under the sanitizers the test keeps memory-error checking but not the leak report: NVIDIA's CUDA and VAAPI stack keeps frames and state for the life of the process from code without symbols. Run it with `LIBVA_DRIVER_NAME=iHD DIRECTGATE_HWENC_ENCODER=h264_vaapi` to see the agent's own encoder path leak-free on an Intel GPU.
+
+`juice_rebinding_smoke` runs libjuice's NAT rebinding tests, which [patches/libjuice](../patches/README.md) adds, against the libjuice the agent links, and is labeled `external-webrtc` too. `patches_smoke` checks the configure step that applies the patches; it is a CMake script, labeled `script`, which the valgrind lane leaves out since valgrind would only be looking at CMake.
 
 `webrtc_peer_smoke` creates two local peers and is labeled `external-webrtc`. It remains part of the default suite. At the pinned dependency revisions it exposes sanitizer defects in the unmodified `libdatachannel` dependency tree. To report the other tests separately, use `ctest --test-dir build-sanitizers -LE external-webrtc --output-on-failure`. An excluded peer test is not evidence that the full transport is sanitizer clean.
 

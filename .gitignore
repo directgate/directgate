@@ -36,3 +36,6 @@ core.*
 .cache/
 .idea/
 .todo/
+
+# Taken while cmake/patches.cmake patches a third-party tree
+/patches/*/.lock

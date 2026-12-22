@@ -162,6 +162,14 @@ if(WIN32)
     # code must not fail our cross-build over its own warnings.
     set(ENABLE_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
 endif()
+# The bundled libjuice carries fixes upstream does not have yet (patches/README.md). They go into the checkout
+# before libdatachannel adds it, so every build - build.sh, the packages, CI - compiles the patched code, and a
+# system libjuice or libnice, which would not have them, is never used instead.
+set(USE_SYSTEM_JUICE OFF CACHE BOOL "" FORCE)
+set(USE_NICE OFF CACHE BOOL "" FORCE)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches.cmake)
+directgate_apply_patches("${DATACHANNEL_DIR}/deps/libjuice" "${CMAKE_CURRENT_SOURCE_DIR}/patches/libjuice" _dg_patch_inputs)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_dg_patch_inputs})
 add_subdirectory(${DATACHANNEL_DIR} EXCLUDE_FROM_ALL)
 
 # Since v0.25.0 libdatachannel defines NOMINMAX for every Windows compiler, not

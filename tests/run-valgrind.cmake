@@ -22,8 +22,9 @@ ctest_start(Experimental)
 # "gpu" tests drive real GPU drivers. Valgrind cannot see memory a driver fills
 # through its ioctls, so it reports reads inside the closed NVIDIA and Intel
 # libraries as uninitialised, and runs them too slowly to finish. They are run
-# in the smoke and sanitizer lanes instead.
-ctest_memcheck(EXCLUDE_LABEL "gpu" RETURN_VALUE test_result DEFECT_COUNT defects)
+# in the smoke and sanitizer lanes instead. "script" tests are CMake scripts,
+# where valgrind would only be checking CMake itself.
+ctest_memcheck(EXCLUDE_LABEL "gpu|script" RETURN_VALUE test_result DEFECT_COUNT defects)
 # Check both: a test may return success while Valgrind reports errors from a
 # forked child, or return a skip code despite a memory error in its log.
 if(NOT test_result EQUAL 0 OR NOT defects EQUAL 0)

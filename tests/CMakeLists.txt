@@ -141,6 +141,28 @@ set_tests_properties(trust_store_smoke PROPERTIES SKIP_RETURN_CODE 77)
 # Keep it in the default suite and separately selectable for sanitizer reports.
 set_tests_properties(webrtc_peer_smoke webrtc_order_smoke webrtc_media_smoke PROPERTIES LABELS "external-webrtc")
 
+# libjuice's NAT rebinding tests against the libjuice the agent links, which carries patches/libjuice. The test
+# source is libjuice's own and keeps its own warnings to itself.
+set(_dg_juice_rebinding_test "${DATACHANNEL_DIR}/deps/libjuice/test/rebinding.c")
+add_executable(juice_rebinding_smoke juice_rebinding_smoke.c "${_dg_juice_rebinding_test}")
+target_include_directories(juice_rebinding_smoke PRIVATE
+    "${DATACHANNEL_DIR}/deps/libjuice/include/juice"
+    "${DATACHANNEL_DIR}/deps/libjuice/src")
+target_compile_definitions(juice_rebinding_smoke PRIVATE JUICE_STATIC)
+target_link_libraries(juice_rebinding_smoke PRIVATE juice-static)
+set_source_files_properties("${_dg_juice_rebinding_test}" PROPERTIES COMPILE_OPTIONS "-w")
+add_test(NAME juice_rebinding_smoke COMMAND juice_rebinding_smoke)
+set_tests_properties(juice_rebinding_smoke PROPERTIES TIMEOUT 180 LABELS "external-webrtc")
+
+# The configure-time patching itself (cmake/patches.cmake), run as a CMake script. Valgrind would only be
+# looking at CMake, so its lane leaves "script" tests out.
+add_test(NAME patches_smoke COMMAND "${CMAKE_COMMAND}"
+    "-DDIRECTGATE_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
+    "-DDIRECTGATE_WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/patches_smoke"
+    "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/patches_smoke.cmake")
+set_tests_properties(patches_smoke PROPERTIES TIMEOUT 120 LABELS "script")
+
 # OpenSSL 3 exposes AES-SIV through EVP. When available, use it as an
 # independent differential oracle for the bundled portable implementation.
 if(OPENSSL_VERSION VERSION_GREATER_EQUAL "3.0")

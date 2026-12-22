@@ -1,0 +1,693 @@
+Follow a NAT rebinding on the nominated pair
+
+Made against libjuice v1.7.6 (9924b454794e00237192c799b7d07d9c7b00af2e), the version
+agent/libdatachannel pins. DirectGate applies it to agent/libdatachannel/deps/libjuice when the
+agent is configured (agent/cmake/patches.cmake); agent/patches/README.md says how to bring it up
+to date when libjuice moves.
+
+A NAT on the path can move a flow to a new outside port in the middle of a session. The agent
+that stayed put then sees the moved agent's checks arrive from an unknown address, as a new peer
+reflexive pair, and libjuice kept both agents on the old one:
+
+- The controlled agent selected the first nominated pair in priority order. A peer reflexive
+  pair has a priority equal to or lower than the old pair's, so the controlling agent's
+  nomination of it was never followed, and the old pair failing meant "Lost connectivity".
+- The controlling agent never nominates a second pair (RFC 8445 8.1.1), and there is no ICE
+  restart to fall back on.
+
+Data then stopped with ICE still connected, until SCTP gave up about 13.6 s later, long before
+consent (30 s) would have said anything.
+
+Now a nomination made later than the others replaces them; nominations less than
+NOMINATION_TIMEOUT apart still go by priority. Once consent on the nominated pair has had no
+answer for a check period and a round trip (CONSENT_STALE_TIMEOUT), the controlling agent
+nominates the pair the peer's checks arrive on, and tries again only on a newer check from the
+peer. test/rebinding.c puts each agent behind a userspace NAT in turn, rebinds it, and drops
+the first nomination to make it be retransmitted.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2c2b0e8517f41c626279bfb489ffd01b8a25192f..03fa66580390711ecfa1bbd253565c4ac1301554 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -84,6 +84,7 @@ set(TESTS_SOURCES
+     ${CMAKE_CURRENT_SOURCE_DIR}/test/server.c
+     ${CMAKE_CURRENT_SOURCE_DIR}/test/conflict.c
+     ${CMAKE_CURRENT_SOURCE_DIR}/test/nomination.c
++    ${CMAKE_CURRENT_SOURCE_DIR}/test/rebinding.c
+     ${CMAKE_CURRENT_SOURCE_DIR}/test/bind.c
+ 	${CMAKE_CURRENT_SOURCE_DIR}/test/ufrag.c
+ 	${CMAKE_CURRENT_SOURCE_DIR}/test/tcp.c
+diff --git a/src/agent.c b/src/agent.c
+index c5636dfd6764ef7156b8ebc4e67e4f748fe4cb3f..85f88375a66277be7a69326318adf75341882a84 100644
+--- a/src/agent.c
++++ b/src/agent.c
+@@ -911,6 +911,65 @@ int agent_conn_tcp_state(juice_agent_t *agent, const addr_record_t *dst, tcp_sta
+ 	return -1;
+ }
+ 
++// A nomination, first or repeated, makes the pair the latest one nominated: see the selection in
++// agent_bookkeeping()
++static void agent_set_nominated(ice_candidate_pair_t *pair) {
++	pair->nominated = true;
++	pair->nominated_timestamp = current_timestamp();
++}
++
++#if !(defined(JUICE_DISABLE_CONSENT_FRESHNESS) && JUICE_DISABLE_CONSENT_FRESHNESS)
++// RFC 8445 8.1.1 does not let the controlling agent nominate another pair, the way out it offers
++// being an ICE restart, which is not supported. A peer whose NAT mapping changed (NAT rebinding)
++// cannot be reached on the nominated pair anymore, while its consent checks arrive on a new peer
++// reflexive pair. Once consent on the nominated pair is stale, the pair the peer's checks now
++// arrive on is nominated in its place, and the controlled agent follows the later nomination.
++static void agent_renominate_moved_peer(juice_agent_t *agent, ice_candidate_pair_t *nominated_pair,
++                                        timestamp_t now, timestamp_t *next_timestamp) {
++	timestamp_t last_consent = nominated_pair->consent_expiry - CONSENT_TIMEOUT;
++	timestamp_t stale_timestamp = last_consent + CONSENT_STALE_TIMEOUT;
++	if (now < stale_timestamp) {
++		if (*next_timestamp > stale_timestamp)
++			*next_timestamp = stale_timestamp;
++		return;
++	}
++
++	// A nomination that failed is tried again on the peer's next check only, not in a loop
++	ice_candidate_pair_t *moved_pair = NULL;
++	for (int i = 0; i < agent->candidate_pairs_count; ++i) {
++		ice_candidate_pair_t *pair = agent->candidate_pairs + i;
++		if (pair == nominated_pair || pair->peer_request_timestamp <= last_consent ||
++		    pair->peer_request_timestamp <= pair->renomination_timestamp)
++			continue;
++		if (!moved_pair || pair->peer_request_timestamp > moved_pair->peer_request_timestamp)
++			moved_pair = pair;
++	}
++	if (!moved_pair)
++		return;
++
++	for (int i = 0; i < agent->entries_count; ++i) {
++		agent_stun_entry_t *entry = agent->entries + i;
++		if (entry->type != AGENT_STUN_ENTRY_TYPE_CHECK || entry->pair != moved_pair)
++			continue;
++
++		if (moved_pair->nomination_requested && entry->state == AGENT_STUN_ENTRY_STATE_PENDING)
++			return; // the nomination is under way
++
++		JLOG_INFO("Consent on the nominated pair is stale and the remote peer moved, nominating "
++		          "the pair it uses now");
++		moved_pair->nomination_requested = true;
++		moved_pair->renomination_timestamp = now;
++		// A frozen pair would have its check cancelled
++		if (moved_pair->state != ICE_CANDIDATE_PAIR_STATE_SUCCEEDED)
++			moved_pair->state = ICE_CANDIDATE_PAIR_STATE_PENDING;
++		entry->state = AGENT_STUN_ENTRY_STATE_PENDING; // we don't want keepalives
++		entry->transaction_id_expired = true;          // this is a new request
++		agent_arm_transmission(agent, entry, 0);       // transmit now
++		return;
++	}
++}
++#endif
++
+ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 	JLOG_VERBOSE("Bookkeeping...");
+ 
+@@ -1076,6 +1135,21 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 		}
+ 	}
+ 
++	// A nomination made later than the others replaces them: the controlling agent nominates again
++	// when the pair it nominated stopped working, as after a NAT rebinding, and both agents must
++	// follow. A pair whose consent expired is not used, as long as another nominated pair works.
++	timestamp_t latest_nomination = 0;
++	bool nominated_failed = false;
++	for (int i = 0; i < agent->candidate_pairs_count; ++i) {
++		ice_candidate_pair_t *pair = agent->ordered_pairs[i];
++		if (!pair->nominated)
++			continue;
++		if (pair->state == ICE_CANDIDATE_PAIR_STATE_FAILED)
++			nominated_failed = true;
++		else if (pair->nominated_timestamp > latest_nomination)
++			latest_nomination = pair->nominated_timestamp;
++	}
++
+ 	int pending_count = 0;
+ 	ice_candidate_pair_t *nominated_pair = NULL;
+ 	ice_candidate_pair_t *selected_pair = NULL;
+@@ -1086,7 +1160,9 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 			// If more than one candidate pair is nominated by the controlling agent, and if the
+ 			// controlled agent accepts multiple nominations requests, the agents MUST produce the
+ 			// selected pairs and use the pairs with the highest priority.
+-			if (!nominated_pair) {
++			// Nominations close enough in time to the latest one count as made at once.
++			if (!nominated_pair && pair->state != ICE_CANDIDATE_PAIR_STATE_FAILED &&
++			    pair->nominated_timestamp + NOMINATION_TIMEOUT >= latest_nomination) {
+ 				nominated_pair = pair;
+ 				selected_pair = pair;
+ 			}
+@@ -1094,7 +1170,8 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 			if (!selected_pair)
+ 				selected_pair = pair;
+ 		} else if (pair->state == ICE_CANDIDATE_PAIR_STATE_PENDING) {
+-			if (agent->mode == AGENT_MODE_CONTROLLING && selected_pair) {
++			if (agent->mode == AGENT_MODE_CONTROLLING && selected_pair &&
++			    !pair->nomination_requested) {
+ 				// A higher-priority pair will be used, we can stop checking.
+ 				// Entries will be synchronized after the current loop.
+ 				JLOG_VERBOSE("Cancelling check for lower-priority pair");
+@@ -1109,9 +1186,11 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 		// RFC 8445 8.1.1. Nominating Pairs:
+ 		// Once the controlling agent has successfully nominated a candidate pair, the agent MUST
+ 		// NOT nominate another pair for same component of the data stream within the ICE session.
++		// A pair being nominated in place of a pair that stopped working is not cancelled.
+ 		for (int i = 0; i < agent->candidate_pairs_count; ++i) {
+ 			ice_candidate_pair_t *pair = agent->ordered_pairs[i];
+-			if (pair != nominated_pair && pair->state == ICE_CANDIDATE_PAIR_STATE_PENDING) {
++			if (pair != nominated_pair && pair->state == ICE_CANDIDATE_PAIR_STATE_PENDING &&
++			    !pair->nomination_requested) {
+ 				// Entries will be synchronized after the current loop.
+ 				JLOG_VERBOSE("Cancelling check for non-nominated pair");
+ 				pair->state = ICE_CANDIDATE_PAIR_STATE_FROZEN;
+@@ -1132,7 +1211,7 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 		}
+ 	}
+ 
+-	if (nominated_pair && nominated_pair->state == ICE_CANDIDATE_PAIR_STATE_FAILED) {
++	if (!nominated_pair && nominated_failed) {
+ 		JLOG_WARN("Lost connectivity");
+ 		agent_change_state(agent, JUICE_STATE_FAILED);
+ 		atomic_store(&agent->selected_entry, NULL); // disallow sending
+@@ -1144,6 +1223,13 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 		if (agent->selected_pair != selected_pair) {
+ 			JLOG_DEBUG(selected_pair->nominated ? "New selected and nominated pair"
+ 			                                    : "New selected pair");
++			if (agent->state == JUICE_STATE_COMPLETED && JLOG_INFO_ENABLED) {
++				char remote_str[ADDR_MAX_STRING_LEN] = "unknown";
++				if (selected_pair->remote)
++					addr_record_to_string(&selected_pair->remote->resolved, remote_str,
++					                      ADDR_MAX_STRING_LEN);
++				JLOG_INFO("Following a later nomination, the remote address is now %s", remote_str);
++			}
+ 			agent->selected_pair = selected_pair;
+ 
+ 			// Start nomination timer if controlling
+@@ -1201,6 +1287,11 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 					entry->state = AGENT_STUN_ENTRY_STATE_SUCCEEDED;
+ 			}
+ 
++#if !(defined(JUICE_DISABLE_CONSENT_FRESHNESS) && JUICE_DISABLE_CONSENT_FRESHNESS)
++			if (agent->mode == AGENT_MODE_CONTROLLING)
++				agent_renominate_moved_peer(agent, nominated_pair, now, next_timestamp);
++#endif
++
+ 		} else {
+ 			// Connected
+ 			agent_change_state(agent, JUICE_STATE_CONNECTED);
+@@ -1494,6 +1585,7 @@ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
+ 			}
+ 			break;
+ 		}
++		pair->peer_request_timestamp = current_timestamp();
+ 		if (msg->use_candidate) {
+ 			if (!msg->has_ice_controlling) {
+ 				JLOG_WARN("STUN message use_candidate missing ice_controlling attribute");
+@@ -1505,9 +1597,13 @@ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
+ 			// If the state of this pair is Succeeded, it means that the check previously sent by
+ 			// this pair produced a successful response and generated a valid pair. The agent sets
+ 			// the nominated flag value of the valid pair to true.
++			// A nomination arriving on a pair other than the selected one, as after the controlling
++			// peer's NAT mapping changed, is a later nomination the selection follows.
+ 			if (pair->state == ICE_CANDIDATE_PAIR_STATE_SUCCEEDED) {
+-				JLOG_DEBUG("Got a nominated pair (controlled)");
+-				pair->nominated = true;
++				if (!pair->nominated || pair != agent->selected_pair) {
++					JLOG_DEBUG("Got a nominated pair (controlled)");
++					agent_set_nominated(pair);
++				}
+ 			} else if (!pair->nomination_requested) {
+ 				JLOG_DEBUG("Pair nomination requested (controlled)");
+ 				pair->nomination_requested = true;
+@@ -1602,10 +1698,10 @@ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
+ 			// RFC 8445 7.3.1.5. Updating the Nominated Flag:
+ 			// [...] once the check is sent and if it generates a successful response, and
+ 			// generates a valid pair, the agent sets the nominated flag of the pair to true.
+-			if (pair->nomination_requested) {
++			if (pair->nomination_requested && (!pair->nominated || pair != agent->selected_pair)) {
+ 				JLOG_DEBUG("Got a nominated pair (%s)",
+ 				           agent->mode == AGENT_MODE_CONTROLLING ? "controlling" : "controlled");
+-				pair->nominated = true;
++				agent_set_nominated(pair);
+ 			}
+ 		} else if (entry->type == AGENT_STUN_ENTRY_TYPE_SERVER) {
+ 			agent_update_gathering_done(agent);
+diff --git a/src/agent.h b/src/agent.h
+index 0a4fa11917814a32cba1439e9044de55d35ae878..b754915c9f829e78b48a93ce054c065ee488d2c0 100644
+--- a/src/agent.h
++++ b/src/agent.h
+@@ -56,6 +56,10 @@
+ // Nomination timeout for the controlling agent to settle for the selected pair
+ #define NOMINATION_TIMEOUT 2000
+ 
++// Consent on the nominated pair is stale once a whole check period and a round trip have passed
++// without a response. A controlling agent then nominates the pair the peer's checks now arrive on.
++#define CONSENT_STALE_TIMEOUT (MAX_CONSENT_CHECK_PERIOD + 1000) // msecs
++
+ // TURN refresh period
+ #define TURN_LIFETIME 600000                        // msecs (10 min)
+ #define TURN_REFRESH_PERIOD (TURN_LIFETIME - 60000) // msecs (lifetime - 1 min)
+diff --git a/src/ice.h b/src/ice.h
+index 7600d66f704690ccb4c6cd223ee5189090016756..af7376d72ce2f4027109362c191579d83ce6c579 100644
+--- a/src/ice.h
++++ b/src/ice.h
+@@ -79,7 +79,10 @@ typedef struct ice_candidate_pair {
+ 	ice_candidate_pair_state_t state;
+ 	bool nominated;
+ 	bool nomination_requested;
++	timestamp_t nominated_timestamp; // latest nomination, 0 if never nominated
+ 	timestamp_t consent_expiry;
++	timestamp_t peer_request_timestamp; // latest valid Binding request from the peer, 0 if none
++	timestamp_t renomination_timestamp; // latest nomination in place of a stale pair, 0 if none
+ } ice_candidate_pair_t;
+ 
+ typedef enum ice_resolve_mode {
+diff --git a/test/main.c b/test/main.c
+index 47097e7d920257df8715b4e0379749535ff21ee9..215683b4fd9cb2075d6049bf28b10af068d64b16 100644
+--- a/test/main.c
++++ b/test/main.c
+@@ -22,6 +22,8 @@ int test_gathering(void);
+ int test_turn(void);
+ int test_conflict(void);
+ int test_nomination_repeated(void);
++int test_rebinding_controlled(void);
++int test_rebinding_controlling(void);
+ int test_bind(void);
+ int test_ufrag(void);
+ int test_stun_unhandled(void);
+@@ -113,6 +115,18 @@ int main(int argc, char **argv) {
+ 		return -1;
+ 	}
+ 
++	printf("\nRunning NAT rebinding test with the controlling agent behind the NAT...\n");
++	if (test_rebinding_controlled()) {
++		fprintf(stderr, "NAT rebinding test with the controlling agent behind the NAT failed\n");
++		return -1;
++	}
++
++	printf("\nRunning NAT rebinding test with the controlled agent behind the NAT...\n");
++	if (test_rebinding_controlling()) {
++		fprintf(stderr, "NAT rebinding test with the controlled agent behind the NAT failed\n");
++		return -1;
++	}
++
+ 	printf("\nRunning connectivity test with bind address...\n");
+ 	if (test_bind()) {
+ 		fprintf(stderr, "Connectivity test with bind address failed\n");
+diff --git a/test/rebinding.c b/test/rebinding.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdb79ca10349083186a3d50164123fc6ed067381
+--- /dev/null
++++ b/test/rebinding.c
+@@ -0,0 +1,388 @@
++/**
++ * Copyright (c) 2026
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
++ */
++
++#include "juice/juice.h"
++
++#include "socket.h"
++#include "stun.h"
++#include "timestamp.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#ifdef _WIN32
++#include <windows.h>
++static void sleep_ms(unsigned int msecs) { Sleep(msecs); }
++#else
++#include <unistd.h>
++static void sleep_ms(unsigned int msecs) { usleep(msecs * 1000); }
++#endif
++
++#define BIND_ADDRESS "127.0.0.1"
++#define BUFFER_SIZE 4096
++#define SEND_PERIOD 100    // msecs
++#define CONNECT_TIME 15000 // msecs
++// Recovery takes a consent check period, plus the stale timeout on the controlling side. It has to
++// come well before consent on the old pair expires after 30 seconds, which is what used to happen.
++#define RECOVERY_TIME 20000 // msecs
++// The NAT delays packets each way, as a network does: a check's response comes a round trip later
++#define NAT_DELAY 25 // msecs
++#define NAT_QUEUE_SIZE 256
++
++// A NAT in front of the inner agent. The inner agent only knows the outer one as the NAT's inside
++// socket, and the outer agent only knows the inner one as the NAT's outside socket, a peer
++// reflexive candidate. Rebinding moves the mapping to a new outside socket, and the old one drops
++// whatever still arrives on it, as a real NAT does with a mapping it has given up.
++typedef struct nat_packet {
++	timestamp_t release;
++	bool inbound; // from the outer agent to the inner one
++	int size;
++	char data[BUFFER_SIZE];
++} nat_packet_t;
++
++typedef struct nat {
++	socket_t in;
++	socket_t out;
++	socket_t old_out;
++	struct sockaddr_storage inner;
++	socklen_t inner_len;
++	struct sockaddr_in outer;
++	nat_packet_t *queue;
++	int head;
++	int count;
++	// Drops the first nomination check towards the inner agent, which must then be retransmitted
++	bool drop_nomination;
++	bool nomination_dropped;
++	bool nomination_retransmitted;
++	uint8_t nomination_id[STUN_TRANSACTION_ID_SIZE];
++} nat_t;
++
++static nat_packet_t nat_queue[NAT_QUEUE_SIZE];
++
++typedef struct side {
++	juice_agent_t *agent;
++	volatile int completed;
++	volatile int failed;
++	volatile int generation_received; // highest generation received, -1 if none
++	volatile unsigned short port;     // the host candidate's port
++} side_t;
++
++static side_t inner_side;
++static side_t outer_side;
++
++static socket_t open_socket(struct sockaddr_in *bound) {
++	socket_t sock = socket(AF_INET, SOCK_DGRAM, 0);
++	if (sock == INVALID_SOCKET)
++		return INVALID_SOCKET;
++
++	memset(bound, 0, sizeof(*bound));
++	bound->sin_family = AF_INET;
++	inet_pton(AF_INET, BIND_ADDRESS, &bound->sin_addr);
++	socklen_t bound_len = sizeof(*bound);
++	if (bind(sock, (struct sockaddr *)bound, sizeof(*bound)) != 0 ||
++	    getsockname(sock, (struct sockaddr *)bound, &bound_len) != 0) {
++		closesocket(sock);
++		return INVALID_SOCKET;
++	}
++	return sock;
++}
++
++static void on_state_changed(juice_agent_t *agent, juice_state_t state, void *user_ptr) {
++	side_t *side = user_ptr;
++	printf("State %s: %s\n", side == &inner_side ? "inner" : "outer", juice_state_to_string(state));
++	if (state == JUICE_STATE_COMPLETED)
++		side->completed = 1;
++	else if (state == JUICE_STATE_FAILED)
++		side->failed = 1;
++}
++
++static void on_candidate(juice_agent_t *agent, const char *sdp, void *user_ptr) {
++	side_t *side = user_ptr;
++	char address[64];
++	unsigned short port = 0;
++	if (sscanf(sdp, "a=candidate:%*s %*s %*s %*s %63s %hu typ host", address, &port) == 2 &&
++	    strcmp(address, BIND_ADDRESS) == 0)
++		side->port = port;
++}
++
++static void on_recv(juice_agent_t *agent, const char *data, size_t size, void *user_ptr) {
++	side_t *side = user_ptr;
++	char message[BUFFER_SIZE];
++	if (size >= sizeof(message))
++		return;
++	memcpy(message, data, size);
++	message[size] = '\0';
++
++	int generation = -1;
++	if (sscanf(message, "generation %d", &generation) == 1 &&
++	    generation > side->generation_received)
++		side->generation_received = generation;
++}
++
++// Whether to drop a packet from the outer agent: the first nomination check, if asked to
++static bool drop_inbound(nat_t *nat, const char *data, int size) {
++	if (!nat->drop_nomination || !is_stun_datagram(data, size))
++		return false;
++
++	char copy[BUFFER_SIZE];
++	memcpy(copy, data, size);
++	stun_message_t msg;
++	memset(&msg, 0, sizeof(msg));
++	if (stun_read(copy, size, &msg) < 0 || msg.msg_class != STUN_CLASS_REQUEST ||
++	    msg.msg_method != STUN_METHOD_BINDING || !msg.use_candidate)
++		return false;
++
++	if (!nat->nomination_dropped) {
++		memcpy(nat->nomination_id, msg.transaction_id, STUN_TRANSACTION_ID_SIZE);
++		nat->nomination_dropped = true;
++		return true;
++	}
++	if (memcmp(nat->nomination_id, msg.transaction_id, STUN_TRANSACTION_ID_SIZE) == 0)
++		nat->nomination_retransmitted = true;
++	return false;
++}
++
++// Takes a packet in, to be sent on NAT_DELAY later. What arrives on a given up outside socket, or
++// when the queue is full, is dropped.
++static void receive(nat_t *nat, socket_t from) {
++	char buffer[BUFFER_SIZE];
++	struct sockaddr_storage source;
++	socklen_t source_len = sizeof(source);
++	int size =
++	    (int)recvfrom(from, buffer, sizeof(buffer), 0, (struct sockaddr *)&source, &source_len);
++	if (size <= 0 || from == nat->old_out || nat->count == NAT_QUEUE_SIZE)
++		return;
++
++	bool inbound = from == nat->out;
++	if (!inbound) {
++		memcpy(&nat->inner, &source, source_len);
++		nat->inner_len = source_len;
++	} else if (!nat->inner_len || drop_inbound(nat, buffer, size)) {
++		return;
++	}
++
++	nat_packet_t *packet = nat->queue + (nat->head + nat->count) % NAT_QUEUE_SIZE;
++	packet->release = current_timestamp() + NAT_DELAY;
++	packet->inbound = inbound;
++	packet->size = size;
++	memcpy(packet->data, buffer, size);
++	++nat->count;
++}
++
++// Sends the packets that are due, returns the time until the next one is
++static int send_due(nat_t *nat) {
++	while (nat->count) {
++		nat_packet_t *packet = nat->queue + nat->head;
++		timestamp_t now = current_timestamp();
++		if (packet->release > now)
++			return (int)(packet->release - now);
++
++		if (packet->inbound)
++			sendto(nat->in, packet->data, packet->size, 0, (struct sockaddr *)&nat->inner,
++			       nat->inner_len);
++		else
++			sendto(nat->out, packet->data, packet->size, 0, (struct sockaddr *)&nat->outer,
++			       sizeof(nat->outer));
++
++		nat->head = (nat->head + 1) % NAT_QUEUE_SIZE;
++		--nat->count;
++	}
++	return 10;
++}
++
++// Runs the NAT and has both agents send a message tagged with the generation every SEND_PERIOD
++// until done() or the deadline
++static bool run(nat_t *nat, int generation, timestamp_t deadline, bool (*done)(int)) {
++	char message[64];
++	snprintf(message, sizeof(message), "generation %d", generation);
++	timestamp_t next_send = 0;
++	while (current_timestamp() < deadline) {
++		if (inner_side.failed || outer_side.failed)
++			return false;
++		if (done(generation))
++			return true;
++
++		timestamp_t now = current_timestamp();
++		if (now >= next_send) {
++			if (inner_side.completed)
++				juice_send(inner_side.agent, message, strlen(message));
++			if (outer_side.completed)
++				juice_send(outer_side.agent, message, strlen(message));
++			next_send = now + SEND_PERIOD;
++		}
++
++		struct pollfd pfds[3];
++		memset(pfds, 0, sizeof(pfds));
++		pfds[0].fd = nat->in;
++		pfds[1].fd = nat->out;
++		pfds[2].fd = nat->old_out;
++		int count = nat->old_out != INVALID_SOCKET ? 3 : 2;
++		for (int i = 0; i < count; ++i)
++			pfds[i].events = POLLIN;
++
++		int timeout = send_due(nat);
++		if (poll(pfds, count, timeout < 10 ? timeout : 10) <= 0)
++			continue;
++
++		for (int i = 0; i < count; ++i)
++			if (pfds[i].revents & POLLIN)
++				receive(nat, pfds[i].fd);
++	}
++	return false;
++}
++
++static bool both_received(int generation) {
++	return inner_side.generation_received >= generation &&
++	       outer_side.generation_received >= generation;
++}
++
++static juice_agent_t *create_agent(side_t *side) {
++	memset(side, 0, sizeof(*side));
++	side->generation_received = -1;
++
++	juice_config_t config;
++	memset(&config, 0, sizeof(config));
++	config.bind_address = BIND_ADDRESS;
++	config.cb_state_changed = on_state_changed;
++	config.cb_candidate = on_candidate;
++	config.cb_recv = on_recv;
++	config.user_ptr = side;
++	side->agent = juice_create(&config);
++	return side->agent;
++}
++
++// Connects the agents through the NAT, then moves the NAT's mapping and waits for data to flow
++// both ways again
++static int connect_and_rebind(nat_t *nat, bool inner_controlling) {
++	// The agent asking for its local description first is the controlling one. The descriptions
++	// carry no candidates yet, and none of the inner agent's are ever given to the outer one.
++	side_t *first = inner_controlling ? &inner_side : &outer_side;
++	side_t *second = inner_controlling ? &outer_side : &inner_side;
++	char sdp[JUICE_MAX_SDP_STRING_LEN];
++	juice_get_local_description(first->agent, sdp, sizeof(sdp));
++	juice_set_remote_description(second->agent, sdp);
++	juice_get_local_description(second->agent, sdp, sizeof(sdp));
++	juice_set_remote_description(first->agent, sdp);
++
++	juice_gather_candidates(outer_side.agent);
++	juice_gather_candidates(inner_side.agent);
++
++	timestamp_t deadline = current_timestamp() + CONNECT_TIME;
++	while (!outer_side.port && current_timestamp() < deadline)
++		sleep_ms(10);
++	if (!outer_side.port) {
++		fprintf(stderr, "The outer agent has no host candidate\n");
++		return -1;
++	}
++
++	memset(&nat->outer, 0, sizeof(nat->outer));
++	nat->outer.sin_family = AF_INET;
++	inet_pton(AF_INET, BIND_ADDRESS, &nat->outer.sin_addr);
++	nat->outer.sin_port = htons(outer_side.port);
++
++	struct sockaddr_in address;
++	socklen_t address_len = sizeof(address);
++	if (getsockname(nat->in, (struct sockaddr *)&address, &address_len) != 0) {
++		fprintf(stderr, "Could not read the NAT's inside address\n");
++		return -1;
++	}
++
++	char candidate[128];
++	snprintf(candidate, sizeof(candidate), "a=candidate:1 1 UDP 2130706431 %s %hu typ host",
++	         BIND_ADDRESS, (unsigned short)ntohs(address.sin_port));
++	juice_add_remote_candidate(inner_side.agent, candidate);
++	juice_set_remote_gathering_done(inner_side.agent);
++	juice_set_remote_gathering_done(outer_side.agent);
++
++	if (!run(nat, 0, current_timestamp() + CONNECT_TIME, both_received)) {
++		fprintf(stderr, "The agents did not connect through the NAT\n");
++		return -1;
++	}
++
++	nat->old_out = nat->out;
++	nat->out = open_socket(&address);
++	if (nat->out == INVALID_SOCKET) {
++		fprintf(stderr, "Could not open the new outside socket\n");
++		return -1;
++	}
++	printf("NAT rebinding, outside port is now %hu\n", (unsigned short)ntohs(address.sin_port));
++
++	// The controlling agent's nomination in place of the stale pair is lost once, as a packet can
++	// be, and has to be retransmitted rather than cancelled
++	nat->drop_nomination = !inner_controlling;
++
++	timestamp_t rebinding = current_timestamp();
++	if (!run(nat, 1, rebinding + RECOVERY_TIME, both_received)) {
++		fprintf(stderr,
++		        "Data did not flow both ways after the NAT rebinding: inner(%d), outer(%d), "
++		        "failed(%d)\n",
++		        inner_side.generation_received, outer_side.generation_received,
++		        inner_side.failed || outer_side.failed);
++		return -1;
++	}
++
++	if (nat->drop_nomination && (!nat->nomination_dropped || !nat->nomination_retransmitted)) {
++		fprintf(stderr,
++		        "The nomination check was not retransmitted: dropped(%d), retransmitted(%d)\n",
++		        nat->nomination_dropped, nat->nomination_retransmitted);
++		return -1;
++	}
++
++	printf("Data flows both ways again after %d ms\n", (int)(current_timestamp() - rebinding));
++	return 0;
++}
++
++// The inner agent sits behind a NAT whose mapping changes once the agents are connected. Whether
++// it is the controlling agent or the controlled one, data must flow both ways again, long before
++// consent on the pair the NAT gave up expires.
++static int test_rebinding(bool inner_controlling) {
++	juice_set_log_level(JUICE_LOG_LEVEL_INFO);
++
++	memset(&inner_side, 0, sizeof(inner_side));
++	memset(&outer_side, 0, sizeof(outer_side));
++
++	nat_t nat;
++	memset(&nat, 0, sizeof(nat));
++	nat.queue = nat_queue;
++	struct sockaddr_in address;
++	nat.in = open_socket(&address);
++	nat.out = open_socket(&address);
++	nat.old_out = INVALID_SOCKET;
++
++	int result = -1;
++	if (nat.in == INVALID_SOCKET || nat.out == INVALID_SOCKET)
++		fprintf(stderr, "Could not open the NAT sockets\n");
++	else if (!create_agent(&inner_side) || !create_agent(&outer_side))
++		fprintf(stderr, "Could not create the agents\n");
++	else
++		result = connect_and_rebind(&nat, inner_controlling);
++
++	if (inner_side.agent)
++		juice_destroy(inner_side.agent);
++	if (outer_side.agent)
++		juice_destroy(outer_side.agent);
++	if (nat.in != INVALID_SOCKET)
++		closesocket(nat.in);
++	if (nat.out != INVALID_SOCKET)
++		closesocket(nat.out);
++	if (nat.old_out != INVALID_SOCKET)
++		closesocket(nat.old_out);
++
++	printf(result == 0 ? "Success\n" : "Failure\n");
++	return result;
++}
++
++// The controlling agent's NAT changed: the controlled agent follows the nomination that now
++// arrives on a new peer reflexive pair
++int test_rebinding_controlled(void) { return test_rebinding(true); }
++
++// The controlled agent's NAT changed: the controlling agent nominates the pair the peer's checks
++// now arrive on, once consent on the nominated one is stale
++int test_rebinding_controlling(void) { return test_rebinding(false); }
