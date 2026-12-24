@@ -1,8 +1,9 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "src/common/includes.h"
-#include "src/client/webapi.h"
+/* The answer that never comes is waited for once here, and not for long */
+#define DIRECTGATE_WEBAPI_TIMEOUT 3
+#include "src/client/webapi.c"
 
 #include "fake_https.h"
 
@@ -239,6 +240,124 @@ static int test_live_requests(void)
     return 0;
 }
 
+static int ask(directgate_webapi_res_t *pRes, const char *pUrl, const char *pPath)
+{
+    xbool_t bOk = DirectGate_WebApi_Request(pRes, XHTTP_POST, pUrl, pPath, "bearer-1", NULL, "{\"a\":1}");
+    DirectGate_WebApi_Clear(pRes);
+    return bOk ? 1 : 0;
+}
+
+/* The requests of one connect go over one connection, for as long as that is safe */
+static int test_connection_reuse(void)
+{
+    fake_https_t api, last;
+    directgate_webapi_res_t res;
+    CHECK(fake_https_begin(&api), "start the API");
+    fake_https_keep(&api, 1, NULL, NULL);
+
+    CHECK(ask(&res, api.sUrl, "/first") && ask(&res, api.sUrl, "/second") && ask(&res, api.sUrl, "/third"),
+        "three requests are answered");
+    CHECK(fake_https_last(&api, &last) == 3 && strcmp(last.sUri, "/third") == 0 && strcmp(last.sBody, "{\"a\":1}") == 0 &&
+          strcmp(last.sAuth, "Bearer bearer-1") == 0, "each as it was asked");
+    CHECK(strcmp(last.sVersion, "1.1") == 0, "in the version that leaves a connection open");
+    CHECK(fake_https_connections(&api) == 1, "all of them over one connection");
+
+    /* An error is an answer like any other: the connection it came on is as good as before */
+    fake_https_reply(&api, 401, "application/json", "{\"message\":\"expired\"}");
+    CHECK(!ask(&res, api.sUrl, "/refused") && res.nStatusCode == 401, "a refusal is reported");
+    fake_https_reply(&api, 200, "application/json", "{}");
+    CHECK(ask(&res, api.sUrl, "/again") && fake_https_connections(&api) == 1, "and the next goes over the same one");
+
+    /* Another request under way has it: this one makes a connection of its own, and leaves that one alone */
+    XSYNC_ATOMIC_SET(&g_apiLink.nBusy, 1);
+    CHECK(ask(&res, api.sUrl, "/meanwhile") && fake_https_connections(&api) == 2, "a request at the same time has its own");
+    DirectGate_WebApi_Close();
+    CHECK(g_apiLink.bOpen, "nor is it closed under the request that has it");
+    XSYNC_ATOMIC_SET(&g_apiLink.nBusy, 0);
+    CHECK(ask(&res, api.sUrl, "/after") && fake_https_connections(&api) == 2, "and it is there for the next");
+
+    /* Idle for too long, it may be gone without a word: not even tried */
+    g_apiLink.nIdleMs -= DIRECTGATE_WEBAPI_REUSE_MS;
+    CHECK(ask(&res, api.sUrl, "/late") && fake_https_connections(&api) == 3, "a connection idle for too long is made again");
+
+    /* Closed once the last request is through */
+    DirectGate_WebApi_Close();
+    CHECK(!g_apiLink.bOpen && !XSock_IsOpen(&g_apiLink.sock), "nothing is held after the last request");
+    DirectGate_WebApi_Close();
+    CHECK(ask(&res, api.sUrl, "/anew") && fake_https_connections(&api) == 4, "and a later one connects again");
+
+    /* Taken down by the server under the request, with nothing of an answer: sent again, once, on a new one */
+    int nBefore = fake_https_last(&api, NULL);
+    XSync_Lock(&api.lock);
+    api.bDropReused = 1;
+    XSync_Unlock(&api.lock);
+    CHECK(ask(&res, api.sUrl, "/dropped"), "a request the server dropped the connection under is sent again");
+    CHECK(fake_https_last(&api, &last) == nBefore + 2 && strcmp(last.sUri, "/dropped") == 0 &&
+          strcmp(last.sBody, "{\"a\":1}") == 0 && fake_https_connections(&api) == 5, "whole, on a new connection");
+    XSync_Lock(&api.lock);
+    api.bDropReused = 0;
+    api.bIgnoreNext = 1;
+    XSync_Unlock(&api.lock);
+
+    /* Not answered in time is not dropped: the server may be at work on it, and twice is not what was asked */
+    nBefore = fake_https_last(&api, NULL);
+    CHECK(!ask(&res, api.sUrl, "/ignored") && !g_apiLink.bOpen, "a request left unanswered fails");
+    CHECK(fake_https_last(&api, NULL) == nBefore + 1 && fake_https_connections(&api) == 5, "and is not sent again");
+
+    /* What the server says of the connection holds: closed after this answer, or carrying more than the answer */
+    fake_https_keep(&api, 1, "close", NULL);
+    CHECK(ask(&res, api.sUrl, "/last") && !g_apiLink.bOpen, "an answer that ends the connection ends it");
+    fake_https_keep(&api, 1, NULL, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}HTTP/1.1 200 OK\r\n");
+    CHECK(!ask(&res, api.sUrl, "/more") && !g_apiLink.bOpen, "nor is one kept with something behind the answer");
+    CHECK(DirectGate_WebApi_CanKeep(&(xhttp_t){ .eFraming = XHTTP_FRAME_CLOSE, .nComplete = XTRUE, .sVersion = "1.1" }) == XFALSE,
+        "nor one whose end is the end of the answer");
+    CHECK(DirectGate_WebApi_CanKeep(&(xhttp_t){ .eFraming = XHTTP_FRAME_LENGTH, .sVersion = "1.1" }) == XFALSE,
+        "nor one whose answer is not all there");
+
+    /* Sent again only when the server cannot have read it: not with a part of an answer in hand */
+    xhttp_t part = { .rawData = { .nUsed = 1 } };
+    CHECK(DirectGate_WebApi_WasDropped(&part, &g_apiLink.sock, XHTTP_EWRITE), "one that could not be written is sent again");
+    CHECK(!DirectGate_WebApi_WasDropped(&part, &g_apiLink.sock, XHTTP_EREAD), "one answered in part is not");
+
+    /* A 1.1 server may send the answer in chunks: read whole, and the connection is good for the next */
+    fake_https_keep(&api, 1, NULL, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "6\r\n{\"id\":\r\n3\r\n\"7\"\r\n1\r\n}\r\n0\r\n\r\n");
+    int nChunkedAt = fake_https_connections(&api);
+    CHECK(DirectGate_WebApi_Request(&res, XHTTP_GET, api.sUrl, "/chunked", NULL, NULL, NULL) &&
+          xstrcmp(XJSON_GetString(XJSON_GetObject(res.pRoot, "id")), "7"), "an answer in chunks is read whole");
+    DirectGate_WebApi_Clear(&res);
+    CHECK(ask(&res, api.sUrl, "/chunked") && fake_https_connections(&api) == nChunkedAt + 1, "and does not end the connection");
+
+    /* Promised open and closed all the same: seen before the next request goes out, or by its failing */
+    fake_https_keep(&api, 1, NULL, NULL);
+    CHECK(ask(&res, api.sUrl, "/open") && g_apiLink.bOpen, "a connection is left open");
+    fake_https_t other;
+    CHECK(fake_https_begin(&other), "start another API");
+    CHECK(ask(&res, other.sUrl, "/elsewhere") && fake_https_connections(&other) == 1, "another server is never asked over it");
+    fake_https_end(&other);
+    setenv("SSL_CERT_FILE", api.tls.sCert, 1);
+
+    /* The request carries the account's token: over the open connection it goes to that very server or not at all */
+    CHECK(ask(&res, api.sUrl, "/open") && g_apiLink.bOpen, "a connection is open again");
+    xlink_t link = g_apiLink.link;
+    CHECK(DirectGate_WebApi_CanReuse(&link), "which is good for the server it leads to");
+    xstrncpy(link.sAddr, sizeof(link.sAddr), "elsewhere.example");
+    CHECK(!DirectGate_WebApi_CanReuse(&link), "but not for another name on the same port");
+    link = g_apiLink.link;
+    xstrncpy(link.sProtocol, sizeof(link.sProtocol), "http");
+    CHECK(!DirectGate_WebApi_CanReuse(&link), "nor for another protocol");
+    link = g_apiLink.link;
+    link.nPort++;
+    CHECK(!DirectGate_WebApi_CanReuse(&link), "nor for another port");
+
+    /* A 1.0 answer promises nothing */
+    fake_https_keep(&api, 0, NULL, NULL);
+    CHECK(ask(&res, api.sUrl, "/old") && !g_apiLink.bOpen, "nor is a connection a 1.0 server answered on kept");
+
+    fake_https_end(&api);
+    return 0;
+}
+
 int main(void)
 {
     xlog_setfl(XLOG_NONE);
@@ -256,6 +375,9 @@ int main(void)
     if (nStatus) return nStatus;
 
     nStatus = test_live_requests();
+    if (nStatus) return nStatus;
+
+    nStatus = test_connection_reuse();
     if (nStatus) return nStatus;
 
     puts("client_webapi_smoke: OK");

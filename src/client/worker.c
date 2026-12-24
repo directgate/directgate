@@ -38,6 +38,10 @@
 #include <sys/prctl.h>
 #endif
 
+#ifdef _WIN32
+#include <werapi.h>
+#endif
+
 #define DIRECTGATE_WORKER_MAGIC     0x44474b50U
 #define DIRECTGATE_WORKER_DIR       ".config/directgate/run"
 #define DIRECTGATE_WORKER_SUFFIX    ".sock"
@@ -1677,7 +1681,36 @@ void DirectGate_Worker_OnHeard(directgate_worker_t *pWorker) { (void)pWorker; }
 void DirectGate_Worker_Destroy(directgate_worker_t *pWorker) { (void)pWorker; }
 void DirectGate_Worker_Retire(directgate_worker_t *pWorker) { (void)pWorker; }
 xbool_t DirectGate_Worker_IsOrphan(void) { return XFALSE; }
-void DirectGate_Worker_Seal(void) { }
+
+/* What is left to the other processes of this user: to see that this one runs, to wait for it and to end it. Not to
+   read or write its memory, to take over its handles, or to start a thread in it. */
+#define DIRECTGATE_WORKER_OTHERS_ACCESS (PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE | READ_CONTROL)
+
+void DirectGate_Worker_Seal(void)
+{
+    /* A crash is not written out: no report of it is made, and one made all the same goes without the heap */
+    SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    HRESULT hReports = WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP);
+    if (FAILED(hReports)) xlogd("Cannot keep the heap out of crash reports: hresult(0x%lx)", (unsigned long)hReports);
+
+    /* OW is the owner of the process, which is this user: without an entry of its own the owner may always
+       rewrite the list. The system keeps its access, and an administrator can take it, as with any process. */
+    char sSDDL[XSTR_TINY];
+    xstrncpyf(sSDDL, sizeof(sSDDL), "D:P(A;;0x%lx;;;SY)(A;;0x%lx;;;OW)",
+        (unsigned long)PROCESS_ALL_ACCESS, (unsigned long)DIRECTGATE_WORKER_OTHERS_ACCESS);
+
+    PSECURITY_DESCRIPTOR pDescriptor = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(sSDDL, SDDL_REVISION_1, &pDescriptor, NULL))
+    {
+        xlogw("Cannot build the access list of this process: error(%lu)", GetLastError());
+        return;
+    }
+
+    if (!SetKernelObjectSecurity(GetCurrentProcess(), DACL_SECURITY_INFORMATION, pDescriptor))
+        xlogw("Cannot keep others from reading this process: error(%lu)", GetLastError());
+
+    LocalFree(pDescriptor);
+}
 
 xbool_t DirectGate_Worker_Owns(const directgate_worker_t *pWorker, const xapi_session_t *pSession)
 {

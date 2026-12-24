@@ -316,6 +316,21 @@ static int file_has(const char *pPath, const char *pNeedle)
     return strstr(sBuffer, pNeedle) != NULL;
 }
 
+/* The loop passes after a refresh, until the save it left behind has landed */
+static int saved_with(fixture_t *pFix, const char *pNeedle)
+{
+    uint64_t nDeadlineMs = XTime_GetMonoMs() + WAIT_MS;
+    DirectGate_TestCheckPendingSave(&pFix->conn);
+
+    while (pFix->conn.pSaveJob != NULL && XTime_GetMonoMs() < nDeadlineMs)
+    {
+        xusleep(1000);
+        DirectGate_TestCheckPendingSave(&pFix->conn);
+    }
+
+    return pFix->conn.pSaveJob == NULL && !pFix->cfg.bSavePending && file_has(pFix->cfg.sCfgPath, pNeedle);
+}
+
 /* Threads of this process, where the platform can say; -1 where it cannot. */
 static int thread_count(void)
 {
@@ -367,7 +382,8 @@ static int test_off_the_loop(const char *pRoot, uint16_t nPort)
     CHECK(fix.cfg.enroll.nAccessTokenExp > (uint64_t)time(NULL) + 3000U, "with its new expiry");
     CHECK(fix.conn.nTokenRefreshFailures == 0 && fix.conn.nNextTokenRefreshMs == 0, "the back-off is reset");
     CHECK(fix.relay.txBuffer.nUsed > 0, "the relay gets the new token in a verify update");
-    CHECK(file_has(fix.cfg.sCfgPath, "access-new"), "the new token is saved");
+    CHECK(fix.cfg.bSavePending, "saving it is left to a worker too");
+    CHECK(saved_with(&fix, "access-new"), "the new token is saved");
 
     size_t nSent = fix.relay.txBuffer.nUsed;
     CHECK(DirectGate_TestCheckTokenRefresh(&fix.conn), "a pass after it keeps the session");
@@ -402,7 +418,7 @@ static int test_relay_lost(const char *pRoot, uint16_t nPort)
     CHECK(fix.conn.pRefreshJob == NULL, "and the refresh is over");
     CHECK(!strcmp(fix.cfg.enroll.sRefreshToken, "refresh-rotated"), "the rotated refresh token is applied");
     CHECK(!strcmp(fix.cfg.enroll.sAccessToken, "access-new"), "so is the access token the reconnect will present");
-    CHECK(file_has(fix.cfg.sCfgPath, "refresh-rotated"), "and the rotated refresh token reaches the disk");
+    CHECK(saved_with(&fix, "refresh-rotated"), "and the rotated refresh token reaches the disk");
 
     fixture_close(&fix);
     return 0;
@@ -450,6 +466,7 @@ static int test_shutdown(const char *pRoot, uint16_t nPort)
 
     api_release();
     DirectGate_TestSettleTokenRefresh(&fix.conn, WAIT_MS);
+    DirectGate_TestFlushPendingSave(&fix.conn);
     CHECK(fix.conn.pRefreshJob == NULL, "the stop takes the refresh");
     CHECK(!strcmp(fix.cfg.enroll.sRefreshToken, "refresh-rotated"), "the answer that came in time is applied");
     CHECK(file_has(fix.cfg.sCfgPath, "refresh-rotated"), "and the rotated refresh token is saved for the next start");
@@ -613,6 +630,7 @@ static int test_reconnect_refresh(const char *pRoot, uint16_t nPort)
     CHECK((uint32_t)XSYNC_ATOMIC_GET(&g_api.nRequests) == nRequests + 1U, "the connect asks the API nothing more");
 
     CHECK(reconnect_until_role(&rec), "the link comes up and the agent announces itself");
+    CHECK(rec.conn.nRelayUpMs > 0 && rec.conn.nRelayUpMs <= XTime_GetMonoMs(), "and it is noted since when");
     char sHost[64];
     snprintf(sHost, sizeof(sHost), "127.0.0.1:%u", (unsigned)g_api.nRelayPort);
     CHECK(!strcmp(g_api.sRelayHost, sHost), "to the relay it was told to use");

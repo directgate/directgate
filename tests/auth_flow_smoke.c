@@ -1337,7 +1337,10 @@ static int test_temporary_shares(void)
 
     /* The share code logs a viewer in once, into a desktop-only session. */
     directgate_e2e_t viewer;
+    fix.conn.mgr.nAuthFailures = 3;
     CHECK(srp_login(&fix, 120, pShareSecret, "share-1", XFALSE, &viewer) == 1, "the share code logs a viewer in");
+    CHECK(fix.conn.mgr.nAuthFailures == 3, "a viewer with a share does not clear the count of wrong passwords");
+    fix.conn.mgr.nAuthFailures = 0;
 
     directgate_session_t *pViewer = DirectGate_SessionMgr_Find(&fix.conn.mgr, 120);
     CHECK(pViewer != NULL && pViewer->bAuthenticated && pViewer->bDesktopShare,
@@ -1820,7 +1823,10 @@ static int test_managed_key_login(void)
         "an organization device without a lease refuses a key as unauthorized, not as unconfigured");
 
     CHECK(lease_keys(&fix, keys.sClientPubB64), "install a lease holding the client key");
+    fix.conn.mgr.nAuthFailures = 3;
     CHECK(managed_login(&fix, &keys, 121, &peer, sReason, sizeof(sReason)), "a key in the organization lease logs in");
+    CHECK(fix.conn.mgr.nAuthFailures == 3, "a key the organization manages does not clear the count of wrong passwords");
+    fix.conn.mgr.nAuthFailures = 0;
 
     directgate_session_t *pSession = DirectGate_SessionMgr_Find(&fix.conn.mgr, 121);
     CHECK(pSession != NULL && pSession->bAuthenticated && pSession->bManagedKeySession && !pSession->bManagedKeyPending,
@@ -2012,7 +2018,9 @@ static int test_scoped_keys(void)
     char sReason[XSTR_TINY];
     char sEntry[XSTR_TINY * 2];
 
+    fix.conn.mgr.nAuthFailures = 3;
     CHECK(managed_login(&fix, &runner, 140, &runnerPeer, sReason, sizeof(sReason)), "a scoped key logs in");
+    CHECK(fix.conn.mgr.nAuthFailures == 3, "a key that opens less than the password does not clear the count of wrong ones");
     directgate_session_t *pSession = DirectGate_SessionMgr_Find(&fix.conn.mgr, 140);
     CHECK(pSession != NULL && pSession->bLocalKeySession && !pSession->bManagedKeySession &&
         pSession->nKeyScope == DIRECTGATE_KEY_SCOPE_EXEC &&
@@ -2086,6 +2094,7 @@ static int test_scoped_keys(void)
 
     /* The owner's full key administers: the list holds both keys as the device has them */
     CHECK(managed_login(&fix, &owner, 150, &ownerPeer, sReason, sizeof(sReason)), "the owner logs in");
+    CHECK(fix.conn.mgr.nAuthFailures == 0 && fix.conn.mgr.nAuthAttempts == 0, "a full key clears it, and used up no attempt");
     pSession = DirectGate_SessionMgr_Find(&fix.conn.mgr, 150);
     CHECK(pSession != NULL && pSession->bLocalKeySession && pSession->nKeyScope == DIRECTGATE_KEY_SCOPE_FULL,
         "a full key's login is a full session");

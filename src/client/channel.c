@@ -349,6 +349,7 @@ directgate_channel_event_t DirectGate_Channel_Service(directgate_channel_t *pCha
 {
     XCHECK((pChannel != NULL && pChannel->pRTC != NULL && pPolicy != NULL), DIRECTGATE_CHANNEL_NONE);
     directgate_webrtc_t *pRTC = pChannel->pRTC;
+    DirectGate_WebRTC_Service(pRTC, nNowMs);
 
     /* The queue made the swap: the old channel's end came, or it closed */
     if (DirectGate_WebRTC_TakeSwapped(pRTC))

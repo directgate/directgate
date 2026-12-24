@@ -45,10 +45,6 @@
    logoff, short enough that a genuine crash loop still recovers promptly. */
 #define DIRECTGATE_WIN_LAUNCHER_SETTLE_MS  6000
 
-/* Sanity bound on the capture rectangle an agent may ask a section for; the
-   per-axis caps in elevated.h already keep the slot itself in check. */
-#define DIRECTGATE_WIN_ELEV_MAX_EDGE       16384U
-
 /*
     Windows Service Control Manager integration: the systemd/launchd
     counterpart on Windows. The SCM kills any service process that does
@@ -530,8 +526,8 @@ static XSTATUS DirectGate_WinLauncher_SpawnHelper(HANDLE hAgent, DWORD nAgentPid
     pReady->nStatus = XSTDERR;
 
     if (nCaptureWidth == 0 || nCaptureHeight == 0 ||
-        nCaptureWidth > DIRECTGATE_WIN_ELEV_MAX_EDGE ||
-        nCaptureHeight > DIRECTGATE_WIN_ELEV_MAX_EDGE)
+        nCaptureWidth > DIRECTGATE_ELEV_MAX_EDGE ||
+        nCaptureHeight > DIRECTGATE_ELEV_MAX_EDGE)
     {
         xloge("launcher: refusing an implausible helper capture rectangle: %ux%u",
             nCaptureWidth, nCaptureHeight);

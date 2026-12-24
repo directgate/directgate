@@ -913,9 +913,10 @@ static XSTATUS DirectGate_Term_SendWs(directgate_term_t *pTerm, const uint8_t *p
     XCHECK(nLength, XSTDOK);
     XCHECK((pTerm != NULL), XSTDINV);
     XCHECK((pData != NULL), XSTDINV);
-    XCHECK((pTerm->pWsSession != NULL), XSTDERR);
 
-    if (pTerm->pWsSession->eType == XAPI_WS &&
+    /* No link at all is a detached session, which has its data channel and nothing else */
+    if (pTerm->pWsSession != NULL &&
+        pTerm->pWsSession->eType == XAPI_WS &&
         !pTerm->pWsSession->bHandshakeDone)
         return XSTDOK;
 
@@ -965,6 +966,13 @@ static XSTATUS DirectGate_Term_SendWs(directgate_term_t *pTerm, const uint8_t *p
             pTerm->nSessionId, DirectGate_Term_GetWsFd(pTerm), pTerm->nMasterFd);
 
         DirectGate_WebRTC_NoteSendFailure(pTerm->pWebRTC);
+    }
+
+    /* Nowhere else to go: the relay may have handed a detached session's id to another client */
+    if (pTerm->pWsSession == NULL)
+    {
+        XByteBuffer_Clear(&packet);
+        return XSTDERR;
     }
 
     /* Fallback: send via WebSocket relay */
@@ -1138,6 +1146,13 @@ void DirectGate_Term_Shutdown(directgate_term_t *pTerm, xbool_t bCloseFd)
     pTerm->bReadPaused = XFALSE;
     pTerm->bRunning = XFALSE;
     pTerm->bEncrypt = XFALSE;
+}
+
+void DirectGate_Term_SetLink(directgate_term_t *pTerm, xapi_session_t *pWsSession, uint32_t nSessionId)
+{
+    XCHECK_VOID((pTerm != NULL));
+    pTerm->pWsSession = pWsSession;
+    pTerm->nSessionId = nSessionId;
 }
 
 void DirectGate_Term_AttachEvent(directgate_term_t *pTerm, xapi_session_t *pPTYSession)

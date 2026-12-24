@@ -48,6 +48,12 @@
 #define DIRECTGATE_RECONNECT_MAX_MS         120000U
 #define DIRECTGATE_RECONNECT_WAIT_MAX_MS    5000U
 
+/* The first attempt after a link that had held for this long is made at once, spread between these two: until
+ * the agent is back on its relay nobody can reach the device. What fails, or drops right away, waits as above. */
+#define DIRECTGATE_RECONNECT_STEADY_MS      30000U
+#define DIRECTGATE_RECONNECT_QUICK_MIN_MS   100U
+#define DIRECTGATE_RECONNECT_QUICK_MAX_MS   1000U
+
 /* After this many consecutive failed reconnect attempts, ask the API for a
  * fresh relayUrl. The API returns a different relay if our pinned one is
  * no longer healthy (presence has expired or its :alive is gone). */
@@ -322,6 +328,15 @@ static uint32_t DirectGate_GetServiceWaitMs(const directgate_conn_t *pConn)
     return nBulkMs < nWaitMs ? nBulkMs : nWaitMs;
 }
 
+/* A relay that restarts drops all of its agents at the same moment, so what spreads their attempts
+   has to be random: taken from the clock, which they share, it brought them back together */
+static uint32_t DirectGate_RandomBetween(uint32_t nMin, uint32_t nMax)
+{
+    uint32_t nRandom = 0;
+    if (RAND_bytes((unsigned char*)&nRandom, sizeof(nRandom)) != 1) nRandom = (uint32_t)XTime_GetUsec();
+    return nMin + nRandom % (nMax - nMin + 1U);
+}
+
 static uint32_t DirectGate_ReconnectDelayMs(uint32_t nAttempt)
 {
     uint32_t nDelay = DIRECTGATE_RECONNECT_BASE_MS;
@@ -336,14 +351,7 @@ static uint32_t DirectGate_ReconnectDelayMs(uint32_t nAttempt)
     if (nDelay > DIRECTGATE_RECONNECT_MAX_MS)
         nDelay = DIRECTGATE_RECONNECT_MAX_MS;
 
-    uint32_t nJitter = nDelay / 4;
-    if (nJitter > 0)
-    {
-        uint32_t nRand = (uint32_t)(XTime_GetMs() % (uint64_t)(nJitter + 1));
-        nDelay = (nDelay - nJitter) + nRand;
-    }
-
-    return nDelay;
+    return DirectGate_RandomBetween(nDelay - nDelay / 4, nDelay);
 }
 
 static uint32_t DirectGate_ReconnectWaitMs(uint64_t nNextReconnectMs)
@@ -397,6 +405,54 @@ static void DirectGate_ClearEnrollmentState(directgate_cfg_t *pCfg)
     pCfg->enroll.bEnrolled = XFALSE;
 }
 
+/* Takes the end of a save: a failed one is due again, and only the first failure in a row is an error of its own */
+static void DirectGate_EndSave(directgate_conn_t *pConn, xbool_t bSaved)
+{
+    directgate_cfg_t *pCfg = pConn->pCfg;
+    xbool_t bRetried = pConn->nNextSaveRetryMs > 0 ? XTRUE : XFALSE;
+
+    if (bSaved)
+    {
+        pConn->nNextSaveRetryMs = 0;
+        if (bRetried) xlogn("Persisted refreshed tokens after an earlier failure: cfg(%s)", pCfg->sCfgPath);
+        return;
+    }
+
+    if (!bRetried)
+    {
+        xloge("Failed to persist refreshed tokens, will keep retrying: dev(%s), cfg(%s), errno(%d)",
+            xstrused(pCfg->sDeviceId) ? pCfg->sDeviceId : DIRECTGATE_NO_ANSWER, pCfg->sCfgPath, errno);
+    }
+
+    pCfg->bSavePending = XTRUE;
+    pConn->nNextSaveRetryMs = XTime_GetMonoMs() + DIRECTGATE_CONFIG_SAVE_RETRY_MS;
+}
+
+/* Waits for the save in flight, if there is one */
+static void DirectGate_SettleSave(directgate_conn_t *pConn)
+{
+    XCHECK_VOID_NL((pConn->pSaveJob != NULL));
+    directgate_save_job_t *pJob = pConn->pSaveJob;
+    pConn->pSaveJob = NULL;
+    DirectGate_EndSave(pConn, DirectGate_FinishSaveConfig(pJob));
+}
+
+/* For what has to be on the disk before the loop goes on. It carries the refreshed tokens still waiting for theirs,
+   and the save in flight goes first: it is older, and must not land on top of this one. */
+static xbool_t DirectGate_SaveConfigNow(directgate_conn_t *pConn)
+{
+    DirectGate_SettleSave(pConn);
+    XCHECK_NL(DirectGate_SaveConfig(pConn->pCfg), XFALSE);
+
+    if (pConn->pCfg->bSavePending)
+    {
+        pConn->pCfg->bSavePending = XFALSE;
+        DirectGate_EndSave(pConn, XTRUE);
+    }
+
+    return XTRUE;
+}
+
 static void DirectGate_SuppressReconnect(directgate_conn_t *pConn, const char *pReason)
 {
     XCHECK_VOID_NL((pConn != NULL));
@@ -412,7 +468,7 @@ static void DirectGate_SuppressReconnect(directgate_conn_t *pConn, const char *p
     pConn->nNextRefreshProbeMs = 0;
 
     DirectGate_ClearEnrollmentState(pConn->pCfg);
-    if (!DirectGate_SaveConfig(pConn->pCfg))
+    if (!DirectGate_SaveConfigNow(pConn))
     {
         xloge("Failed to persist cleared enrollment state: id(%u), fd(%d), reason(%s)",
             DirectGate_Conn_GetID(pConn, NULL), DirectGate_Conn_GetFD(pConn, NULL), pReasonStr);
@@ -791,8 +847,13 @@ static void DirectGate_ScheduleReconnect(directgate_conn_t *pConn, const char *p
     pConn->bConnectRefreshed = XFALSE;
     pConn->sRelayIPAddr[0] = XSTR_NUL;
 
-    uint32_t nDelayMs = DirectGate_ReconnectDelayMs(pConn->nReconnectAttempt);
-    uint32_t nAttempt = pConn->nReconnectAttempt + 1;
+    /* A quick attempt comes on top of the backoff, which starts with the one after it */
+    xbool_t bQuick = (pConn->nRelayUpMs > 0 && nNowMs - pConn->nRelayUpMs >= DIRECTGATE_RECONNECT_STEADY_MS) ? XTRUE : XFALSE;
+    pConn->nRelayUpMs = 0;
+
+    uint32_t nDelayMs = bQuick ? DirectGate_RandomBetween(DIRECTGATE_RECONNECT_QUICK_MIN_MS, DIRECTGATE_RECONNECT_QUICK_MAX_MS) :
+                                 DirectGate_ReconnectDelayMs(pConn->nReconnectAttempt);
+    uint32_t nAttempt = pConn->nReconnectAttempt + (bQuick ? 0U : 1U);
 
     pConn->nReconnectAttempt = nAttempt;
     pConn->nNextReconnectMs = nNowMs + (uint64_t)nDelayMs;
@@ -1245,6 +1306,7 @@ int DirectGate_HandshakeResponse(xapi_ctx_t *pCtx, xapi_session_t *pApiSession)
         if (nStatus >= 0)
         {
             pConn->bRoleSent = XTRUE;
+            pConn->nRelayUpMs = XTime_GetMonoMs();
             pConn->nReconnectAttempt = 0;
             pConn->nNextRefreshProbeMs = 0;
         }
@@ -1354,10 +1416,11 @@ static void DirectGate_DetachSession(directgate_conn_t *pConn, directgate_sessio
         pConn->detachLink.sock.nFD = XSOCK_INVALID;
     }
 
-    if (pConn->pWsSession != NULL) pConn->detachLink.pApi = pConn->pWsSession->pApi;
-    pSession->pWsSession = &pConn->detachLink;
     pSession->bDetached = XTRUE;
     pSession->nDetachedMs = XTime_GetMonoMs();
+
+    if (pConn->pWsSession != NULL) pConn->detachLink.pApi = pConn->pWsSession->pApi;
+    DirectGate_Session_SetLink(pSession, &pConn->detachLink, pSession->nSessionId);
 
     xlogn("Session continues on its data channel without the relay: sid(%u), reason(%s), maxMs(%llu)",
         pSession->nSessionId, pReason, (unsigned long long)DIRECTGATE_SESSION_DETACHED_MAX_MS);
@@ -1410,6 +1473,14 @@ static int DirectGate_InitConnection(xapi_ctx_t *pCtx, xapi_session_t *pApiSessi
     pConn->nLastRelayProbeMs = 0;
     pConn->nRelayProbeDeadlineMs = 0;
     pConn->nNextReconnectMs = 0;
+
+    /* A keystroke's echo, or the last piece of a video frame, goes at once: by default a small write waits for the relay
+       to acknowledge the one before it, which on a long way to the relay is a whole round trip */
+    if (XSock_NoDelay(&pApiSession->sock, XTRUE) == XSOCK_INVALID)
+    {
+        xlogd("Relay link keeps small writes back: id(%u), fd(%d)",
+            DirectGate_Conn_GetID(pConn, pApiSession), DirectGate_Conn_GetFD(pConn, pApiSession));
+    }
 
     /* A link that dies under data in flight is given up by the kernel, not after a minute without an answer */
     if (XSock_UserTimeout(&pApiSession->sock, DIRECTGATE_RELAY_USER_TIMEOUT_MS) == XSTDERR)
@@ -1846,9 +1917,9 @@ static int DirectGate_Admin_AddKey(directgate_conn_t *pConn, directgate_session_
     int nAt = DirectGate_FindAuthorizedKey(pConn->pCfg, pAdmin->pClientPub);
     uint8_t nNowScope = nAt >= 0 ? pConn->pCfg->keyauth.nAuthorizedKeyScopes[nAt] : nScope;
     DirectGate_KeyScope_Format(nNowScope, sScope, sizeof(sScope));
-    xbool_t bUpdated = eResult == DIRECTGATE_ADD_KEY_UPDATED ? XTRUE : XFALSE;
 
-    xbool_t bSaved = DirectGate_SaveConfig(pConn->pCfg);
+    xbool_t bUpdated = eResult == DIRECTGATE_ADD_KEY_UPDATED ? XTRUE : XFALSE;
+    xbool_t bSaved = DirectGate_SaveConfigNow(pConn);
 
     if (!bSaved)
     {
@@ -1936,7 +2007,7 @@ static int DirectGate_Admin_RemoveKey(directgate_conn_t *pConn, directgate_sessi
 
     /* Off the list in memory whatever the disk says: a failed save leaves the key unusable until a restart, not usable */
     DirectGate_RemoveAuthorizedKey(pConn->pCfg, sKey);
-    xbool_t bSaved = DirectGate_SaveConfig(pConn->pCfg);
+    xbool_t bSaved = DirectGate_SaveConfigNow(pConn);
 
     if (!bSaved)
     {
@@ -2684,7 +2755,8 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
         }
 
         DirectGate_KeyAuth_Cleanse(&pSession->keyauth);
-        DirectGate_SessionMgr_NoteAuthSuccess(&pConn->mgr);
+        DirectGate_SessionMgr_NoteAuthSuccess(&pConn->mgr,
+            !pSession->bManagedKeyPending && pSession->nKeyScope == DIRECTGATE_KEY_SCOPE_FULL);
 
         pSession->bKeyAuthActive = XFALSE;
         pSession->bAuthenticated = XTRUE;
@@ -2890,7 +2962,7 @@ static int DirectGate_HandleAuth(xapi_session_t *pApiSession, directgate_pkg_t *
             return DirectGate_Session_Close(pSession, "E2E key derivation failed");
         }
 
-        DirectGate_SessionMgr_NoteAuthSuccess(&pConn->mgr);
+        DirectGate_SessionMgr_NoteAuthSuccess(&pConn->mgr, !pSession->bDesktopShare);
         pSession->bAuthenticated = XTRUE;
         pSession->term.bEncrypt = XTRUE;
 
@@ -3181,7 +3253,8 @@ static xbool_t DirectGate_RequiresEncryption(directgate_conn_t *pConn, directgat
     *
     * This does not weaken the security model: a compromised relay could already
     * drop the connection entirely, so sending a disconnect notification provides
-    * no additional capability beyond denial of service.
+    * no additional capability beyond denial of service. It holds for the relay link
+    * alone: on a data channel nothing at all is taken unencrypted.
     */
 
     return (xstrcmp(pPkg->header.pType, "cmd") ||
@@ -3266,8 +3339,11 @@ static int DirectGate_HandleTransportMessage(xapi_session_t *pApiSession,
            session nor those of a detached one apply to it, and the proof is the only thing that decides */
         nStatus = DirectGate_HandleAuth(pApiSession, &pkg);
     }
-    else if (DirectGate_RequiresEncryption(pConn, &pkg))
+    else if (xstrcmp(pTransport, "WebRTC") || DirectGate_RequiresEncryption(pConn, &pkg))
     {
+        /* Only the relay speaks in the clear, and only on its own link. A data channel is one client's, and all of its
+           messages are sealed: taken in the clear, a status would have it end another client's session, and an auth
+           would have it sign in past the relay's checks. The id a plaintext message names is whatever it says. */
         xlogw("Protocol violation, expected encrypted %s message: id(%u), fd(%d), type(%s), sid(%u)",
             xstrused(pTransport) ? pTransport : "transport",
             DirectGate_Conn_GetID(pConn, pApiSession),
@@ -3614,23 +3690,32 @@ static void DirectGate_SettleTokenRefresh(directgate_conn_t *pConn, uint32_t nWa
     DirectGate_HandleRefreshStatus(pConn, eStatus, sReason, "shutdown token refresh", XFALSE);
 }
 
-static void DirectGate_RetryPendingSave(directgate_conn_t *pConn)
+/* Writes refreshed tokens out, on a worker, one save at a time. The flag goes down as the save takes its
+   copy of the configuration, so tokens refreshed while it runs raise it again and are written after it. */
+static void DirectGate_CheckPendingSave(directgate_conn_t *pConn)
 {
     XCHECK_VOID_NL((pConn != NULL && pConn->pCfg != NULL));
+    if (pConn->pSaveJob != NULL && !DirectGate_SaveConfigDone(pConn->pSaveJob)) return;
+    DirectGate_SettleSave(pConn);
+
     XCHECK_VOID_NL((pConn->pCfg->bSavePending));
-
-    uint64_t nNowMs = XTime_GetMonoMs();
-    if (nNowMs < pConn->nNextSaveRetryMs) return;
-
-    if (!DirectGate_SaveConfig(pConn->pCfg))
-    {
-        pConn->nNextSaveRetryMs = nNowMs + DIRECTGATE_CONFIG_SAVE_RETRY_MS;
-        return;
-    }
+    if (XTime_GetMonoMs() < pConn->nNextSaveRetryMs) return;
 
     pConn->pCfg->bSavePending = XFALSE;
-    pConn->nNextSaveRetryMs = 0;
-    xlogn("Persisted refreshed tokens after an earlier failure: cfg(%s)", pConn->pCfg->sCfgPath);
+    pConn->pSaveJob = DirectGate_StartSaveConfig(pConn->pCfg);
+    if (pConn->pSaveJob == NULL) DirectGate_EndSave(pConn, DirectGate_SaveConfig(pConn->pCfg));
+}
+
+/* The last chance of what is not on the disk yet when the agent stops, a retry that is not due included */
+static void DirectGate_FlushPendingSave(directgate_conn_t *pConn)
+{
+    XCHECK_VOID_NL((pConn != NULL && pConn->pCfg != NULL));
+    DirectGate_SettleSave(pConn);
+
+    XCHECK_VOID_NL((pConn->pCfg->bSavePending));
+    if (DirectGate_SaveConfigNow(pConn)) return;
+
+    xloge("Failed to persist refreshed tokens before stopping: cfg(%s), errno(%d)", pConn->pCfg->sCfgPath, errno);
 }
 
 /*
@@ -3803,6 +3888,20 @@ static void DirectGate_CheckAuthTimeouts(directgate_conn_t *pConn)
     }
 }
 
+static void DirectGate_ServiceWebRTC(directgate_conn_t *pConn)
+{
+    XCHECK_VOID((pConn != NULL));
+    uint64_t nNowMs = XTime_GetMonoMs();
+    int i;
+
+    for (i = 0; i < DIRECTGATE_MAX_SESSIONS; i++)
+    {
+        directgate_session_t *pSession = pConn->mgr.pSessions[i];
+        if (pSession != NULL && pSession->bAuthenticated)
+            DirectGate_WebRTC_Service(&pSession->webrtc, nNowMs);
+    }
+}
+
 static void DirectGate_CheckWebRTCKeepalive(directgate_conn_t *pConn)
 {
     XCHECK_VOID((pConn != NULL));
@@ -3972,6 +4071,11 @@ void DirectGate_TestCheckWebRTCKeepalive(directgate_conn_t *pConn)
     DirectGate_CheckWebRTCKeepalive(pConn);
 }
 
+void DirectGate_TestServiceWebRTC(directgate_conn_t *pConn)
+{
+    DirectGate_ServiceWebRTC(pConn);
+}
+
 void DirectGate_TestCheckAuthTimeouts(directgate_conn_t *pConn)
 {
     DirectGate_CheckAuthTimeouts(pConn);
@@ -4022,9 +4126,19 @@ void DirectGate_TestSettleTokenRefresh(directgate_conn_t *pConn, uint32_t nWaitM
     DirectGate_SettleTokenRefresh(pConn, nWaitMs);
 }
 
-void DirectGate_TestRetryPendingSave(directgate_conn_t *pConn)
+void DirectGate_TestCheckPendingSave(directgate_conn_t *pConn)
 {
-    DirectGate_RetryPendingSave(pConn);
+    DirectGate_CheckPendingSave(pConn);
+}
+
+void DirectGate_TestFlushPendingSave(directgate_conn_t *pConn)
+{
+    DirectGate_FlushPendingSave(pConn);
+}
+
+xbool_t DirectGate_TestSaveConfigNow(directgate_conn_t *pConn)
+{
+    return DirectGate_SaveConfigNow(pConn);
 }
 
 xbool_t DirectGate_TestPrepareEndpoint(directgate_conn_t *pConn)
@@ -4122,7 +4236,8 @@ static void DirectGate_RunService(xapi_t *pApi, xapi_endpoint_t *pEndpt, directg
         DirectGate_CheckAuthTimeouts(pSessData);
         DirectGate_CheckRelayKeepalive(pSessData);
         DirectGate_CheckWebRTCKeepalive(pSessData);
-        DirectGate_RetryPendingSave(pSessData);
+        DirectGate_ServiceWebRTC(pSessData);
+        DirectGate_CheckPendingSave(pSessData);
         DirectGate_Term_ReapPending();
         DirectGate_CheckReconnect(pApi, pEndpt, pSessData);
     }
@@ -4533,6 +4648,7 @@ int DirectGate_RunAgent(int argc, char* argv[])
     DirectGate_RunService(&api, &endpt, &conn);
 
     DirectGate_SettleTokenRefresh(&conn, DIRECTGATE_TOKEN_REFRESH_STOP_WAIT_MS);
+    DirectGate_FlushPendingSave(&conn);
     DirectGate_DropRelayResolve(&conn);
     DirectGate_KeyManager_Destroy(&conn.keyMgr);
     DirectGate_SessionMgr_Destroy(&conn.mgr);

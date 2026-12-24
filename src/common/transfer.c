@@ -23,6 +23,10 @@
 
 #define XSHA256_HEX_LENGTH ((XSHA256_DIGEST_SIZE * 2) + 1)
 
+/* Windows and the 32 bit packages only have this with _FILE_OFFSET_BITS=64, which comes from libxutils' CMakeLists.txt.
+   Without it a file past 2 GB can not be listed, opened or sent there, and nothing would say so before a user did. */
+_Static_assert(sizeof(((xstat_t*)NULL)->st_size) == sizeof(uint64_t), "a file size needs 64 bits");
+
 static FILE* DirectGate_Transfer_OpenDestination(const char *pPath)
 {
     XCHECK((xstrused(pPath)), NULL);

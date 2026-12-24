@@ -217,8 +217,10 @@ static int check_connection(void)
     CHECK(DirectGate_SendVerifyUpdate(NULL) == XSTDERR && DirectGate_SendVerifyUpdate(&conn) == XSTDERR,
         "nor does it send a verify update");
     CHECK(!DirectGate_CheckTokenRefresh(NULL) && !DirectGate_CheckTokenRefresh(&conn), "nor check its token");
-    DirectGate_RetryPendingSave(NULL);
-    DirectGate_RetryPendingSave(&conn);
+    DirectGate_CheckPendingSave(NULL);
+    DirectGate_CheckPendingSave(&conn);
+    DirectGate_FlushPendingSave(NULL);
+    DirectGate_FlushPendingSave(&conn);
     DirectGate_CheckRelayKeepalive(NULL);
     DirectGate_CheckRelayKeepalive(&conn);
     DirectGate_CheckAuthTimeouts(NULL);

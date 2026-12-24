@@ -1006,21 +1006,11 @@ static xbool_t DirectGate_AddKeyDetails(xjson_obj_t *pKeyAuth, const directgate_
     return XTRUE;
 }
 
-xbool_t DirectGate_SaveConfig(const directgate_cfg_t *pCfg)
+/* The configuration as the text of its file, for the caller to cleanse and free */
+static char* DirectGate_DumpConfig(const directgate_cfg_t *pCfg, size_t *pLength)
 {
-    XCHECK((pCfg != NULL), XFALSE);
-    XCHECK((xstrused(pCfg->sCfgPath)), XFALSE);
-
-    if (!DirectGate_EnsurePrivateFileParent(pCfg->sCfgPath))
-    {
-        xloge("Failed to create private agent config directory: cfg(%s), errno(%d)",
-            pCfg->sCfgPath, errno);
-
-        return XFALSE;
-    }
-
     xjson_obj_t *pRoot = XJSON_NewObject(NULL, NULL, XFALSE);
-    XCHECK((pRoot != NULL), xthrowr(XFALSE, "Failed to create JSON object for config"));
+    XCHECK((pRoot != NULL), xthrowp(NULL, "Failed to create JSON object for config"));
 
     /* A field lost for want of memory makes the dump below fail and leaves the file as it
        was, rather than saving a config without the relay, the tokens or the identity it had */
@@ -1203,13 +1193,112 @@ xbool_t DirectGate_SaveConfig(const directgate_cfg_t *pCfg)
     pDump = bKeysOk ? XJSON_DumpObj(pRoot, 2, &nLength) : NULL;
     XJSON_FreeObject(pRoot);
 
-    XCHECK((pDump != NULL), xthrowr(XFALSE, "Failed to serialize config to JSON"));
-    XCHECK((nLength > 0), xthrowr(XFALSE, "Invalid serialized config JSON length"));
+    XCHECK((pDump != NULL), xthrowp(NULL, "Failed to serialize config to JSON"));
+    *pLength = nLength;
+    return pDump;
+}
 
-    xbool_t bOk = DirectGate_WritePrivateFile(pCfg->sCfgPath, (uint8_t*)pDump, nLength);
+static xbool_t DirectGate_WriteConfig(const char *pPath, const char *pDump, size_t nLength)
+{
+    if (!DirectGate_EnsurePrivateFileParent(pPath))
+    {
+        xloge("Failed to create private agent config directory: cfg(%s), errno(%d)", pPath, errno);
+        return XFALSE;
+    }
+
+    return DirectGate_WritePrivateFile(pPath, (const uint8_t*)pDump, nLength);
+}
+
+/* The text holds the tokens and the identity seed. What went wrong writing it is still in errno afterwards. */
+static void DirectGate_FreeConfigDump(char *pDump, size_t nLength)
+{
+    int nSavedErrno = errno;
+    OPENSSL_cleanse(pDump, nLength);
     free(pDump);
+    errno = nSavedErrno;
+}
 
+xbool_t DirectGate_SaveConfig(const directgate_cfg_t *pCfg)
+{
+    XCHECK((pCfg != NULL), XFALSE);
+    XCHECK((xstrused(pCfg->sCfgPath)), XFALSE);
+
+    size_t nLength = 0;
+    char *pDump = DirectGate_DumpConfig(pCfg, &nLength);
+    XCHECK_NL((pDump != NULL), XFALSE);
+
+    xbool_t bOk = DirectGate_WriteConfig(pCfg->sCfgPath, pDump, nLength);
+    DirectGate_FreeConfigDump(pDump, nLength);
     return bOk;
+}
+
+/* Everything but nDone belongs to the thread from its start until it is joined */
+struct directgate_save_job_ {
+    xthread_t thread;
+    xatomic_t nDone;
+    char sPath[XPATH_MAX];
+    char *pDump;
+    size_t nLength;
+    xbool_t bSaved;
+    int nErrno;
+};
+
+static void* DirectGate_SaveConfigWorker(void *pArg)
+{
+    directgate_save_job_t *pJob = (directgate_save_job_t*)pArg;
+    errno = 0;
+    pJob->bSaved = DirectGate_WriteConfig(pJob->sPath, pJob->pDump, pJob->nLength);
+    pJob->nErrno = errno;
+    XSYNC_ATOMIC_SET(&pJob->nDone, XTRUE);
+    return NULL;
+}
+
+directgate_save_job_t* DirectGate_StartSaveConfig(const directgate_cfg_t *pCfg)
+{
+    XCHECK((pCfg != NULL), NULL);
+    XCHECK((xstrused(pCfg->sCfgPath)), NULL);
+
+    directgate_save_job_t *pJob = (directgate_save_job_t*)calloc(1, sizeof(directgate_save_job_t));
+    XCHECK_NL((pJob != NULL), NULL);
+    xstrncpy(pJob->sPath, sizeof(pJob->sPath), pCfg->sCfgPath);
+
+    pJob->pDump = DirectGate_DumpConfig(pCfg, &pJob->nLength);
+    if (pJob->pDump == NULL)
+    {
+        free(pJob);
+        return NULL;
+    }
+
+    if (XThread_Create(&pJob->thread, DirectGate_SaveConfigWorker, pJob, XFALSE) != XSTDOK)
+    {
+        xlogw("Failed to start the config save worker: cfg(%s), errno(%d)", pJob->sPath, errno);
+        DirectGate_FreeConfigDump(pJob->pDump, pJob->nLength);
+        free(pJob);
+        return NULL;
+    }
+
+    return pJob;
+}
+
+xbool_t DirectGate_SaveConfigDone(directgate_save_job_t *pJob)
+{
+    XCHECK((pJob != NULL), XTRUE);
+    return XSYNC_ATOMIC_GET(&pJob->nDone) ? XTRUE : XFALSE;
+}
+
+xbool_t DirectGate_FinishSaveConfig(directgate_save_job_t *pJob)
+{
+    XCHECK((pJob != NULL), XFALSE);
+    XThread_Join(&pJob->thread);
+
+    xbool_t bSaved = pJob->bSaved;
+    int nErrno = pJob->nErrno;
+
+    DirectGate_FreeConfigDump(pJob->pDump, pJob->nLength);
+    free(pJob);
+
+    errno = nErrno;
+    return bSaved;
 }
 
 static xbool_t DirectGate_FindConfigArg(int argc, char *argv[], directgate_cfg_t *pCfg, xbool_t *pExplicit)

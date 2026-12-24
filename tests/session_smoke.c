@@ -86,6 +86,12 @@ XSTATUS DirectGate_Term_StartNoEndpoint(directgate_term_t *pTerm, xapi_t *pApi, 
     return XSTDOK;
 }
 
+void DirectGate_Term_SetLink(directgate_term_t *pTerm, xapi_session_t *pWsSession, uint32_t nSessionId)
+{
+    pTerm->pWsSession = pWsSession;
+    pTerm->nSessionId = nSessionId;
+}
+
 void DirectGate_Term_Shutdown(directgate_term_t *pTerm, xbool_t bCloseFd)
 {
     (void)bCloseFd;
@@ -448,11 +454,50 @@ int main(void)
     CHECK(DirectGate_SessionMgr_IsAuthLocked(&lockMgr, NULL),
         "dropping the relay connection should not clear the throttle");
 
-    DirectGate_SessionMgr_NoteAuthSuccess(&lockMgr);
+    /* What opens less than the password does not wash its failures away: its holder could guess on for ever */
+    uint32_t nFailures = lockMgr.nAuthFailures;
+    DirectGate_SessionMgr_NoteAuthSuccess(&lockMgr, XFALSE);
+    CHECK(DirectGate_SessionMgr_IsAuthLocked(&lockMgr, NULL) && lockMgr.nAuthFailures == nFailures,
+        "a scoped key or a share should not clear the throttle");
+
+    DirectGate_SessionMgr_NoteAuthSuccess(&lockMgr, XTRUE);
     CHECK(!DirectGate_SessionMgr_IsAuthLocked(&lockMgr, NULL), "a successful proof should clear the throttle");
     CHECK(DirectGate_SessionMgr_GetOrCreate(&lockMgr, &apiSession, 3001) != NULL,
         "a cleared throttle should accept pre-auth sessions again");
     DirectGate_SessionMgr_Destroy(&lockMgr);
+
+    /* The attempts a minute allows are the failed ones: a script running command after command is never refused */
+    directgate_session_mgr_t busyMgr;
+    DirectGate_SessionMgr_Init(&busyMgr, &cfg);
+    for (uint32_t i = 0; i < DIRECTGATE_AUTH_RATE_MAX_ATTEMPTS * 3U; i++)
+    {
+        directgate_session_t *pBusy = DirectGate_SessionMgr_GetOrCreate(&busyMgr, &apiSession, 3100 + i);
+        CHECK(pBusy != NULL, "a sign-in after many good ones should be let in");
+        DirectGate_SessionMgr_NoteAuthSuccess(&busyMgr, i % 2U ? XTRUE : XFALSE);
+        DirectGate_SessionMgr_Remove(&busyMgr, pBusy);
+    }
+
+    CHECK(busyMgr.nAuthAttempts == 0, "a success should give its attempt back");
+    DirectGate_SessionMgr_NoteAuthSuccess(&busyMgr, XTRUE);
+    CHECK(busyMgr.nAuthAttempts == 0, "and one counted in an earlier minute should take nothing from this one");
+
+    /* Failures that no owner's sign-in cleared are held for an hour, not for ever */
+    for (uint32_t i = 0; i < DIRECTGATE_AUTH_FAILURE_GRACE; i++) DirectGate_SessionMgr_NoteAuthFailure(&busyMgr);
+    busyMgr.nAuthFailedMs -= XSTD_MIN(busyMgr.nAuthFailedMs, DIRECTGATE_AUTH_FAILURE_FORGET_MS - 60000ULL);
+    DirectGate_SessionMgr_NoteAuthFailure(&busyMgr);
+    CHECK(busyMgr.nAuthFailures == DIRECTGATE_AUTH_FAILURE_GRACE + 1U && DirectGate_SessionMgr_IsAuthLocked(&busyMgr, NULL),
+        "a failure within the hour should add to the row");
+
+    /* Kept to a machine that has been up for longer than that, as the clock starts with it */
+    if (busyMgr.nAuthFailedMs > DIRECTGATE_AUTH_FAILURE_FORGET_MS)
+    {
+        busyMgr.nAuthFailedMs -= DIRECTGATE_AUTH_FAILURE_FORGET_MS;
+        busyMgr.nAuthLockoutUntilMs = 0;
+        DirectGate_SessionMgr_NoteAuthFailure(&busyMgr);
+        CHECK(busyMgr.nAuthFailures == 1 && !DirectGate_SessionMgr_IsAuthLocked(&busyMgr, NULL),
+            "a failure after a quiet hour should start a new row");
+    }
+    DirectGate_SessionMgr_Destroy(&busyMgr);
 
     /* However many failures there were, the wait stops growing at its ceiling and the count stops at its maximum */
     directgate_session_mgr_t capMgr;
@@ -497,7 +542,7 @@ int main(void)
     DirectGate_SessionMgr_RemoveWithId(NULL, 1);
     DirectGate_SessionMgr_RemoveWithId(&guardMgr, 0);
     DirectGate_SessionMgr_NoteAuthFailure(NULL);
-    DirectGate_SessionMgr_NoteAuthSuccess(NULL);
+    DirectGate_SessionMgr_NoteAuthSuccess(NULL, XTRUE);
     CHECK(!DirectGate_SessionMgr_IsEmpty(NULL) && DirectGate_SessionMgr_Find(NULL, 1) == NULL &&
           DirectGate_SessionMgr_Create(NULL, 1) == NULL, "no manager holds no session");
     CHECK(DirectGate_SessionMgr_GetOrCreate(NULL, &apiSession, 1) == NULL &&

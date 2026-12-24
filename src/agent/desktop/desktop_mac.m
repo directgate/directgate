@@ -360,6 +360,23 @@ API_AVAILABLE(macos(12.3))
     }
 }
 
+/* Ends the capture for good. The caller frees the session right after this,
+ * while the sample queue may be in the middle of a frame and the stream goes on
+ * delivering until its stop has completed. So the teardown runs on that queue:
+ * it waits for the frame in progress, invalidating the compression session ends
+ * its callbacks, and a frame that comes later finds no compression session and
+ * no desktop to touch. Never from -dealloc, which can run on the queue itself. */
+- (void)shutdown
+{
+    dispatch_sync(_sampleQueue, ^{
+        [self teardownEncoder];
+        self.session = NULL;
+        self.desktop = NULL;
+    });
+
+    [self stopStream];
+}
+
 - (BOOL)createVTSessionWithError:(char *)errBuf bufSize:(size_t)bufSize
 {
     if (_vtSession != NULL)
@@ -748,12 +765,11 @@ API_AVAILABLE(macos(12.3))
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error
 {
     (void)stream;
-    if (error)
-    {
-        char buf[160];
-        snprintf(buf, sizeof(buf), "SCStream stopped: %s", error.localizedDescription.UTF8String);
-        DirectGateDesktopEncoder_SetError(self, buf);
-    }
+    if (!error) return;
+
+    /* On the sample queue, because that is where -shutdown clears the desktop the reason is written to. */
+    NSString *reason = [NSString stringWithFormat:@"SCStream stopped: %@", error.localizedDescription];
+    dispatch_async(_sampleQueue, ^{ DirectGateDesktopEncoder_SetError(self, reason.UTF8String); });
 }
 
 @end
@@ -927,6 +943,9 @@ int DirectGate_Desktop_MacEncoder_Start(directgate_session_t *pSession,
         char err[160] = {0};
         if (![enc startWithDisplay:picked rect:rect errBuf:err bufSize:sizeof(err)])
         {
+            /* A start that timed out can still begin to deliver, and the stream keeps the encoder alive to do it. */
+            [enc shutdown];
+
             xstrncpy(pSession->desktop.sReason, sizeof(pSession->desktop.sReason),
                 err[0] ? err : "ScreenCaptureKit failed to start.");
             return -1;
@@ -1019,8 +1038,7 @@ void DirectGate_Desktop_MacEncoder_StopDesktop(directgate_desktop_t *pDesktop)
     {
         DirectGateDesktopEncoder *enc = (__bridge_transfer DirectGateDesktopEncoder *)pDesktop->pEncoder;
         pDesktop->pEncoder = NULL;
-        [enc teardownEncoder];
-        [enc stopStream];
+        [enc shutdown];
     }
     else
     {

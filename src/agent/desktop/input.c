@@ -161,6 +161,106 @@ static xbool_t DirectGate_Desktop_TrackPointerButton(directgate_desktop_t *pDesk
     return XTRUE;
 }
 
+/* Lets one held key or pointer button go on the host, the way the platform pressed it */
+static void DirectGate_Desktop_ReleaseHeld(directgate_desktop_t *pDesktop, const directgate_desktop_held_key_t *pHeld);
+static void DirectGate_Desktop_ReleaseButton(directgate_desktop_t *pDesktop, uint32_t nButton);
+
+/* What the browser code that is currently down was injected as: an X11 keycode on an Xorg session,
+   a keysym on a Wayland one, a key code on macOS and a virtual key on Windows. Every backend needs
+   the same bookkeeping - a key that went down must be releasable by the code that pressed it, and
+   everything still down must be released when the session ends - so the table is shared and only
+   the value differs. */
+static void DirectGate_Desktop_RememberKey(directgate_desktop_t *pDesktop,
+                                           const char *pCode, uint32_t nValue,
+                                           xbool_t bPhysical)
+{
+    if (!xstrused(pCode)) return;
+
+    for (uint32_t i = 0; i < pDesktop->nHeldKeyCount; i++)
+    {
+        if (xstrcmp(pDesktop->heldKeys[i].sCode, pCode))
+        {
+            pDesktop->heldKeys[i].nKeycode = nValue;
+            pDesktop->heldKeys[i].bPhysical = bPhysical;
+            return;
+        }
+    }
+
+    /* Full: the oldest entry makes room, but its key is let go first. Dropped
+     * while still down, nothing would ever release it - not the session end,
+     * not the idle watchdog - and the host would keep holding it. */
+    if (pDesktop->nHeldKeyCount >= DIRECTGATE_DESKTOP_MAX_HELD_KEYS)
+    {
+        DirectGate_Desktop_ReleaseHeld(pDesktop, &pDesktop->heldKeys[0]);
+        memmove(&pDesktop->heldKeys[0], &pDesktop->heldKeys[1],
+            sizeof(pDesktop->heldKeys[0]) * (DIRECTGATE_DESKTOP_MAX_HELD_KEYS - 1U));
+        pDesktop->nHeldKeyCount = DIRECTGATE_DESKTOP_MAX_HELD_KEYS - 1U;
+    }
+
+    directgate_desktop_held_key_t *pSlot = &pDesktop->heldKeys[pDesktop->nHeldKeyCount++];
+    xstrncpy(pSlot->sCode, sizeof(pSlot->sCode), pCode);
+    pSlot->nKeycode = nValue;
+    pSlot->bPhysical = bPhysical;
+}
+
+/* @p pPhysical (may be NULL) receives how the value was injected, which is
+ * what tells a Wayland release which portal call to make. */
+static uint32_t DirectGate_Desktop_ForgetKey(directgate_desktop_t *pDesktop,
+                                             const char *pCode, xbool_t *pPhysical)
+{
+    if (!xstrused(pCode)) return 0;
+
+    for (uint32_t i = 0; i < pDesktop->nHeldKeyCount; i++)
+    {
+        if (!xstrcmp(pDesktop->heldKeys[i].sCode, pCode)) continue;
+
+        uint32_t nValue = pDesktop->heldKeys[i].nKeycode;
+        if (pPhysical != NULL) *pPhysical = pDesktop->heldKeys[i].bPhysical;
+
+        memmove(&pDesktop->heldKeys[i], &pDesktop->heldKeys[i + 1U],
+            sizeof(pDesktop->heldKeys[0]) * (pDesktop->nHeldKeyCount - i - 1U));
+
+        pDesktop->nHeldKeyCount--;
+        return nValue;
+    }
+
+    return 0;
+}
+
+#if !defined(__linux__)
+/* Here a key is let go by the same event that pressed it, so all that is kept is what to let go if no release comes */
+static void DirectGate_Desktop_TrackKey(directgate_desktop_t *pDesktop, xjson_obj_t *pRoot, uint32_t nValue, xbool_t bDown)
+{
+    const char *pCode = XJSON_GetString(XJSON_GetObject(pRoot, "code"));
+    if (bDown) DirectGate_Desktop_RememberKey(pDesktop, pCode, nValue, XTRUE);
+    else (void)DirectGate_Desktop_ForgetKey(pDesktop, pCode, NULL);
+}
+
+void DirectGate_Desktop_ReleaseHeldKeys(directgate_desktop_t *pDesktop)
+{
+    XCHECK_VOID_NL((pDesktop != NULL));
+
+    for (uint32_t i = 0; i < pDesktop->nHeldKeyCount; i++)
+        DirectGate_Desktop_ReleaseHeld(pDesktop, &pDesktop->heldKeys[i]);
+
+    pDesktop->nHeldKeyCount = 0;
+}
+#endif
+
+void DirectGate_Desktop_ReleaseHeldInput(directgate_desktop_t *pDesktop)
+{
+    XCHECK_VOID_NL((pDesktop != NULL));
+
+    /* Only what this session pressed: a release the host has no press for opens a context menu on Windows */
+    for (uint32_t nButton = 1; pDesktop->nPointerButtons != 0 && nButton <= 32; nButton++)
+    {
+        if (!DirectGate_Desktop_TrackPointerButton(pDesktop, nButton, XFALSE)) continue;
+        DirectGate_Desktop_ReleaseButton(pDesktop, nButton);
+    }
+
+    DirectGate_Desktop_ReleaseHeldKeys(pDesktop);
+}
+
 #endif /* __linux__ || __APPLE__ || _WIN32 */
 
 #if defined(__linux__)
@@ -668,67 +768,20 @@ static void DirectGate_Desktop_ReleaseHeld(directgate_desktop_t *pDesktop,
     ((directgate_xtest_key_fn)pDesktop->pFakeKey)((Display*)pDesktop->pDisplay, (KeyCode)pHeld->nKeycode, XFALSE, CurrentTime);
 }
 
-/* What the browser code that is currently down was injected as: an X11
- * keycode on an Xorg session, a keysym on a Wayland one. Both backends need
- * the same bookkeeping - a key that went down must be releasable by the code
- * that pressed it, and everything still down must be released when the
- * session ends - so the table is shared and only the value differs. */
-static void DirectGate_Desktop_RememberKey(directgate_desktop_t *pDesktop,
-                                           const char *pCode, uint32_t nValue,
-                                           xbool_t bPhysical)
+static void DirectGate_Desktop_ReleaseButton(directgate_desktop_t *pDesktop, uint32_t nButton)
 {
-    if (!xstrused(pCode)) return;
-
-    for (uint32_t i = 0; i < pDesktop->nHeldKeyCount; i++)
+#ifdef DIRECTGATE_DESKTOP_HAS_WAYLAND
+    if (pDesktop->pWayland != NULL)
     {
-        if (xstrcmp(pDesktop->heldKeys[i].sCode, pCode))
-        {
-            pDesktop->heldKeys[i].nKeycode = nValue;
-            pDesktop->heldKeys[i].bPhysical = bPhysical;
-            return;
-        }
+        directgate_wl_portal_t *pPortal = DirectGate_WL_SourcePortal((directgate_wl_source_t*)pDesktop->pWayland);
+        int32_t nCode = DirectGate_WL_PortalButtonCode(nButton);
+        if (pPortal != NULL && nCode != 0) DirectGate_WL_PortalPointerButton(pPortal, nCode, XFALSE);
+        return;
     }
+#endif
 
-    /* Full: the oldest entry makes room, but its key is let go first. Dropped
-     * while still down, nothing would ever release it - not the session end,
-     * not the idle watchdog - and the host would keep holding it. */
-    if (pDesktop->nHeldKeyCount >= DIRECTGATE_DESKTOP_MAX_HELD_KEYS)
-    {
-        DirectGate_Desktop_ReleaseHeld(pDesktop, &pDesktop->heldKeys[0]);
-        memmove(&pDesktop->heldKeys[0], &pDesktop->heldKeys[1],
-            sizeof(pDesktop->heldKeys[0]) * (DIRECTGATE_DESKTOP_MAX_HELD_KEYS - 1U));
-        pDesktop->nHeldKeyCount = DIRECTGATE_DESKTOP_MAX_HELD_KEYS - 1U;
-    }
-
-    directgate_desktop_held_key_t *pSlot = &pDesktop->heldKeys[pDesktop->nHeldKeyCount++];
-    xstrncpy(pSlot->sCode, sizeof(pSlot->sCode), pCode);
-    pSlot->nKeycode = nValue;
-    pSlot->bPhysical = bPhysical;
-}
-
-/* @p pPhysical (may be NULL) receives how the value was injected, which is
- * what tells a Wayland release which portal call to make. */
-static uint32_t DirectGate_Desktop_ForgetKey(directgate_desktop_t *pDesktop,
-                                             const char *pCode,
-                                             xbool_t *pPhysical)
-{
-    if (!xstrused(pCode)) return 0;
-
-    for (uint32_t i = 0; i < pDesktop->nHeldKeyCount; i++)
-    {
-        if (!xstrcmp(pDesktop->heldKeys[i].sCode, pCode)) continue;
-
-        uint32_t nValue = pDesktop->heldKeys[i].nKeycode;
-        if (pPhysical != NULL) *pPhysical = pDesktop->heldKeys[i].bPhysical;
-
-        memmove(&pDesktop->heldKeys[i], &pDesktop->heldKeys[i + 1U],
-            sizeof(pDesktop->heldKeys[0]) * (pDesktop->nHeldKeyCount - i - 1U));
-
-        pDesktop->nHeldKeyCount--;
-        return nValue;
-    }
-
-    return 0;
+    if (pDesktop->pDisplay == NULL || pDesktop->pFakeButton == NULL) return;
+    ((directgate_xtest_button_fn)pDesktop->pFakeButton)((Display*)pDesktop->pDisplay, nButton, XFALSE, CurrentTime);
 }
 
 static KeyCode DirectGate_Desktop_X11SendKeysym(directgate_desktop_t *pDesktop,
@@ -1242,8 +1295,9 @@ int DirectGate_Desktop_HandleInput(directgate_session_t *pSession, const uint8_t
     }
 #endif
 
-    /* Past here is the X11 path, which needs a display connection. */
-    if (pDesktop->pDisplay == NULL)
+    /* Past here is the X11 path, which needs a display connection. A lost one takes requests and never sends them:
+     * the tick closes it, and until then nothing is put on it. */
+    if (pDesktop->pDisplay == NULL || __atomic_load_n(&pDesktop->nDisplayLost, __ATOMIC_ACQUIRE))
     {
         XJSON_Destroy(&json);
         free(pJsonText);
@@ -1631,6 +1685,27 @@ static void DirectGate_Desktop_MacTypeText(const char *pText)
     CFRelease(pString);
 }
 
+static void DirectGate_Desktop_ReleaseHeld(directgate_desktop_t *pDesktop, const directgate_desktop_held_key_t *pHeld)
+{
+    (void)pDesktop;
+    CGEventRef event = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)pHeld->nKeycode, false);
+    if (event == NULL) return;
+
+    CGEventPost(kCGHIDEventTap, event);
+    CFRelease(event);
+}
+
+static void DirectGate_Desktop_ReleaseButton(directgate_desktop_t *pDesktop, uint32_t nButton)
+{
+    (void)pDesktop;
+    CGEventRef event = CGEventCreateMouseEvent(NULL, DirectGate_Desktop_MacMouseEvent(nButton, XFALSE),
+        DirectGate_Desktop_MacRelativePoint(0, 0), DirectGate_Desktop_MacMouseButton(nButton));
+    if (event == NULL) return;
+
+    CGEventPost(kCGHIDEventTap, event);
+    CFRelease(event);
+}
+
 /* Accessibility permission can be granted while a session is already
  * streaming; recheck lazily (rate limited) so input starts working without
  * an agent restart, and push a status update so the browser clears its
@@ -1787,6 +1862,8 @@ int DirectGate_Desktop_HandleInput(directgate_session_t *pSession, const uint8_t
                 CGEventPost(kCGHIDEventTap, event);
                 CFRelease(event);
             }
+
+            DirectGate_Desktop_TrackKey(pDesktop, pRoot, (uint32_t)keyCode, bDown);
         }
     }
     else if (xstrcmp(pAction, "text"))
@@ -2035,6 +2112,23 @@ static void DirectGate_Desktop_SendKeyInput(WORD nVirtualKey, xbool_t bExtended,
     DirectGate_Desktop_WinSendInput(&input, 1);
 }
 
+/* A held key is kept as its virtual key with KF_EXTENDED beside it: let go without the flag, the right Ctrl
+ * would come up as the left one and stay down itself. */
+static void DirectGate_Desktop_ReleaseHeld(directgate_desktop_t *pDesktop, const directgate_desktop_held_key_t *pHeld)
+{
+    (void)pDesktop;
+    xbool_t bExtended = (pHeld->nKeycode & KF_EXTENDED) ? XTRUE : XFALSE;
+    DirectGate_Desktop_SendKeyInput((WORD)(pHeld->nKeycode & 0xFFU), bExtended, XFALSE);
+}
+
+static void DirectGate_Desktop_ReleaseButton(directgate_desktop_t *pDesktop, uint32_t nButton)
+{
+    (void)pDesktop;
+    DWORD nMouseData = 0;
+    DWORD nFlag = DirectGate_Desktop_MouseButtonFlag(nButton, XFALSE, &nMouseData);
+    DirectGate_Desktop_SendMouseRelative(nFlag, nMouseData, 0, 0);
+}
+
 static void DirectGate_Desktop_WinSetLock(WORD nVirtualKey, xjson_obj_t *pValue)
 {
     if (pValue == NULL) return;
@@ -2223,6 +2317,7 @@ int DirectGate_Desktop_HandleInput(directgate_session_t *pSession, const uint8_t
         {
             xbool_t bDown = XJSON_GetBool(XJSON_GetObject(pRoot, "down"));
             DirectGate_Desktop_SendKeyInput(nVirtualKey, bExtended, bDown);
+            DirectGate_Desktop_TrackKey(pDesktop, pRoot, nVirtualKey | (bExtended ? KF_EXTENDED : 0U), bDown);
         }
     }
     else if (xstrcmp(pAction, "text"))

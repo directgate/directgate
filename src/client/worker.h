@@ -290,8 +290,9 @@ int DirectGate_Worker_GetWaitMs(const directgate_worker_t *pWorker);
 void DirectGate_Worker_Retire(directgate_worker_t *pWorker);
 void DirectGate_Worker_Destroy(directgate_worker_t *pWorker);
 
-/* First thing in a worker, before any secret is in it: no core file, and no other process of this user - where the
-   system can be told so - may read its memory or trace it */
+/* First thing in a worker, before any secret is in it, and in a forward that keeps what its password derives to: no
+   core file or crash dump, and no other process of this user - where the system can be told so - may read its memory
+   or trace it. On Windows, which has no workers, it is the forward's alone. */
 void DirectGate_Worker_Seal(void);
 
 /* Says how the start went, on stdout. READY also lets go of the terminal, the pipes and the working directory of

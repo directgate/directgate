@@ -1527,8 +1527,10 @@ static int DirectGate_Remote_HandleExec(directgate_remote_t *pRemote, const dire
         if (pExec->bTimedOut)
             DirectGate_Remote_Tell(pRemote, "dg: exec: the command timed out and was killed\n");
 
-        /* Exit statuses are a byte; an exit the host could not collect is reported as dg's own failure */
+        /* Exit statuses are a byte; an exit the host could not collect is reported as dg's own failure. A Windows
+           status is wider: one whose low byte is 0 - 256, 512 - is still a failure, and never comes out as success. */
         int nCode = pExec->bHasExitCode && pExec->nExitCode >= 0 ? (pExec->nExitCode & 0xff) : DIRECTGATE_REMOTE_EXIT_FAILED;
+        if (!nCode && pExec->nExitCode > 0) nCode = DIRECTGATE_REMOTE_EXIT_ERROR;
         return DirectGate_Remote_Succeed(pRemote, nCode);
     }
 

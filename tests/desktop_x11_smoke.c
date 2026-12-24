@@ -20,6 +20,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -193,6 +194,17 @@ void __wrap_DirectGate_YUV_BGRAToI420(uint8_t *pY, uint8_t *pU, uint8_t *pV, con
     __real_DirectGate_YUV_BGRAToI420(pY, pU, pV, pBGRA, nWidth, nHeight);
 }
 
+/* The capture thread's shared-memory grabs that failed */
+Bool __real_XShmGetImage(Display *pDisplay, Drawable drawable, XImage *pImage, int nX, int nY, unsigned long nPlanes);
+static uint32_t g_nLostGrabs;
+
+Bool __wrap_XShmGetImage(Display *pDisplay, Drawable drawable, XImage *pImage, int nX, int nY, unsigned long nPlanes)
+{
+    Bool bDone = __real_XShmGetImage(pDisplay, drawable, pImage, nX, nY, nPlanes);
+    if (!bDone) __atomic_fetch_add(&g_nLostGrabs, 1U, __ATOMIC_ACQ_REL);
+    return bDone;
+}
+
 static int frame_seen(void) { return __atomic_load_n(&g_nFrameSeen, __ATOMIC_ACQUIRE) != 0; }
 static int raw_seen(void) { return g_bRawSeen; }
 
@@ -207,7 +219,8 @@ static int control(const char *pJson)
    orders requests per connection only, so a round trip on the agent's makes sure it acted before we look. */
 static void settle(void)
 {
-    if (g_session.desktop.pDisplay != NULL) XSync((Display*)g_session.desktop.pDisplay, False);
+    if (g_session.desktop.pDisplay != NULL && !g_session.desktop.nDisplayLost)
+        XSync((Display*)g_session.desktop.pDisplay, False);
 }
 
 static int input(const char *pJson)
@@ -998,7 +1011,21 @@ static int test_input(Display *pObserver)
     CHECK(!key_is_down(pObserver, XK_a), "and presses nothing");
     pDesktop->bRunning = XTRUE;
 
+    /* The viewer is gone in the middle of a drag, with a key down as well. No release comes for either, and the
+       session that ends lets both go: the host's own mouse would otherwise go on dragging. */
+    CHECK(input("{\"action\":\"pointer\",\"event\":\"button\",\"x\":10,\"y\":10,\"button\":1,\"down\":true}") == XAPI_CONTINUE &&
+          input("{\"action\":\"pointer\",\"event\":\"button\",\"x\":10,\"y\":10,\"button\":3,\"down\":true}") == XAPI_CONTINUE &&
+          input("{\"action\":\"key\",\"code\":\"KeyG\",\"key\":\"g\",\"down\":true}") == XAPI_CONTINUE,
+        "hold two buttons and a key");
+    pointer_at(pObserver, &nX, &nY, &nMask);
+    CHECK((nMask & Button1Mask) && (nMask & Button3Mask) && key_is_down(pObserver, XK_g), "the server has all three down");
+
     DirectGate_Desktop_Clear(pDesktop);
+    settle();
+    pointer_at(pObserver, &nX, &nY, &nMask);
+    CHECK(!(nMask & (Button1Mask | Button3Mask)), "no pointer button is left down on the server");
+    CHECK(!key_is_down(pObserver, XK_g), "and no key");
+    CHECK(pDesktop->nPointerButtons == 0 && pDesktop->nHeldKeyCount == 0, "and the session holds nothing");
     return 0;
 }
 
@@ -1180,8 +1207,147 @@ static int scan_child(int nDisplay)
     return 0;
 }
 
-/* The X server goes away under an open connection: the agent logs why before
-   Xlib ends the process. Run in a child, since that end is exit(). */
+/* ---- the X server goes away ---- */
+
+static int ended(void) { return strcmp(g_sent.sStatus, "error") == 0; }
+
+/* The viewer was told once, nothing repeats it, and nothing that still arrives brings a stream back. */
+static int check_ended(void)
+{
+    directgate_desktop_t *pDesktop = &g_session.desktop;
+    CHECK(g_sent.nErrors == 1 && strstr(g_sent.sLastStatus, "ended") != NULL, "the viewer is told that the session ended");
+    CHECK(pDesktop->pDisplay == NULL && pDesktop->pEncoder == NULL && !pDesktop->bInputReady, "and nothing is left of it here");
+
+    int nSaid = g_sent.nStatuses;
+    for (int i = 0; i < 20; i++) (void)DirectGate_Desktop_Process(&g_session);
+    CHECK(g_sent.nErrors == 1 && g_sent.nStatuses == nSaid, "once, not again on every tick after it");
+
+    CHECK(input("{\"action\":\"pointer\",\"event\":\"move\",\"x\":10,\"y\":10}") == XAPI_CONTINUE, "input is ignored");
+    static const char *const actions[] = {
+        "{\"action\":\"set-preset\",\"preset\":\"quality\"}",
+        "{\"action\":\"select-monitor\",\"monitorId\":\"all\"}",
+        "{\"action\":\"set-resolution\",\"resolution\":\"640x360\",\"mode\":\"display\"}"
+    };
+
+    for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); i++)
+    {
+        g_sent.sStatus[0] = '\0';
+        CHECK(control(actions[i]) == XAPI_CONTINUE, "a control message is answered");
+        CHECK(ended() && strstr(g_sent.sLastStatus, "ended") != NULL, "with the reason, not with a stream");
+        (void)DirectGate_Desktop_Process(&g_session);
+    }
+
+    CHECK(pDesktop->pDisplay == NULL && pDesktop->pEncoder == NULL, "and none of them starts anything");
+    return 0;
+}
+
+/* Someone logs out of the X session while it is watched. Only the desktop ends with it: the process, which carries
+   every terminal and transfer on the agent, goes on, and the next X session can be watched. */
+static int test_server_lost(const char *pXvfb)
+{
+    g_pPhase = "server lost";
+    if (dlsym(RTLD_DEFAULT, "XSetIOErrorExitHandler") == NULL)
+    {
+        puts("desktop_x11_smoke: this libX11 cannot outlive its server, losing it is not checked");
+        return 0;
+    }
+
+    /* While it streams H.264 (the capture thread notices first) and raw frames (the event loop does) */
+    for (int nRaw = 0; nRaw < 2; nRaw++)
+    {
+        xvfb_t xvfb;
+        CHECK(xvfb_start(&xvfb, pXvfb, 24, NULL), "start a server to lose");
+        setenv("DISPLAY", xvfb.sDisplay, 1);
+        if (nRaw) setenv("DIRECTGATE_DESKTOP_FORCE_RAW", "1", 1);
+
+        int nStarted = start_and_pick(40U + (uint32_t)nRaw);
+        unsetenv("DIRECTGATE_DESKTOP_FORCE_RAW");
+        if (nStarted) return 1;
+
+        g_nWantEncoded = 1;
+        g_nWantRaw = 1;
+        xbool_t bH264 = g_session.desktop.ePipeline == DIRECTGATE_DESKTOP_PIPELINE_H264_DC;
+        CHECK(pump_until(bH264 ? enough_encoded : enough_raw, 10000), "it streams");
+        (void)input("{\"action\":\"key\",\"code\":\"KeyA\",\"key\":\"a\",\"down\":true}");
+
+        int nSaid = g_sent.nStatuses;
+        __atomic_store_n(&g_nLostGrabs, 0U, __ATOMIC_RELEASE);
+        xvfb_stop(&xvfb);
+        CHECK(pump_until(ended, 10000), "the end of the server ends the stream");
+        CHECK(g_sent.nStatuses == nSaid + 1, "without a step down to raw frames there is no screen for");
+        if (bH264) CHECK(__atomic_load_n(&g_nLostGrabs, __ATOMIC_ACQUIRE) == 1, "and the first failed capture is the last");
+        if (check_ended()) return 1;
+        DirectGate_Desktop_Clear(&g_session.desktop);
+    }
+
+    /* Before a screen was picked only input touches the connection; a session closed before any tick has to get
+       through the keys, the spare bindings and the display mode it would put back. */
+    for (int nTick = 0; nTick < 2; nTick++)
+    {
+        xvfb_t xvfb;
+        CHECK(xvfb_start(&xvfb, pXvfb, 24, NULL), "start a server to lose");
+        setenv("DISPLAY", xvfb.sDisplay, 1);
+        memset(&g_session, 0, sizeof(g_session));
+        memset(&g_sent, 0, sizeof(g_sent));
+        g_session.nSessionId = 42U + (uint32_t)nTick;
+        CHECK(DirectGate_Desktop_Start(&g_session) >= 0, "the desktop starts");
+
+        /* A letter no key of the server's layout carries, so a spare one is bound to it */
+        (void)input("{\"action\":\"key\",\"code\":\"KeyA\",\"key\":\"\xe1\x83\x90\",\"down\":true}");
+        CHECK(g_session.desktop.nHeldKeyCount == 1, "a key is held");
+        (void)input("{\"action\":\"pointer\",\"event\":\"button\",\"button\":1,\"down\":true,\"x\":10,\"y\":10}");
+        CHECK(g_session.desktop.nPointerButtons != 0, "and a button");
+
+        /* As if the session had changed the display mode, which closing it puts back */
+        g_session.desktop.bDisplayModeChanged = XTRUE;
+
+        xvfb_stop(&xvfb);
+        if (!nTick)
+        {
+            /* Far more than Xlib's buffer holds: what a lost connection is given stays in it */
+            for (int i = 0; i < 2000; i++) (void)input("{\"action\":\"key\",\"code\":\"KeyB\",\"key\":\"b\",\"down\":true}");
+
+            CHECK(pump_until(ended, 10000), "the next tick ends the session");
+            if (check_ended()) return 1;
+        }
+
+        DirectGate_Desktop_Clear(&g_session.desktop);
+        CHECK(g_session.desktop.pDisplay == NULL, "the session closes");
+    }
+
+    /* Only the capture thread's own connection is lost: the server lives, so there is still a picture to send */
+    xvfb_t xvfb;
+    CHECK(xvfb_start(&xvfb, pXvfb, 24, NULL), "start a server after the lost ones");
+    setenv("DISPLAY", xvfb.sDisplay, 1);
+    if (start_and_pick(44)) return 1;
+
+    if (g_session.desktop.ePipeline == DIRECTGATE_DESKTOP_PIPELINE_H264_DC)
+    {
+        g_nWantEncoded = 1;
+        CHECK(pump_until(enough_encoded, 10000), "a new server is streamed like the first one");
+
+        /* The server hands connections out in order, each with its own range of ids: the thread's comes next */
+        Display *pMain = (Display*)g_session.desktop.pDisplay;
+        XID nOwn = XCreatePixmap(pMain, DefaultRootWindow(pMain), 1, 1, 1);
+        XKillClient(pMain, (nOwn & ~(XID)0x1FFFFF) + 0x200000);
+        XFreePixmap(pMain, nOwn);
+        XSync(pMain, False);
+
+        g_sent.nRawChunks = 0;
+        g_nWantRaw = 1;
+        CHECK(pump_until(demoted, 10000), "the capture thread's connection alone steps the stream down");
+        CHECK(pump_until(enough_raw, 10000), "to raw frames of the same screen");
+        CHECK(strcmp(g_sent.sStatus, "streaming") == 0 && g_sent.nErrors == 0, "and the session goes on");
+    }
+
+    DirectGate_Desktop_Clear(&g_session.desktop);
+    xvfb_stop(&xvfb);
+    return 0;
+}
+
+/* A connection nothing watches, as every one is on a libX11 older than 1.7:
+   the agent logs why before Xlib ends the process. Run in a child, since that
+   end is exit(). */
 static int test_connection_lost(xvfb_t *pX)
 {
     g_pPhase = "connection lost";
@@ -1488,6 +1654,8 @@ int main(void)
         if (!nResult) nResult = test_connection_lost(&xvfb);
         xvfb_stop(&xvfb);
     }
+
+    if (!nResult) nResult = test_server_lost(sXvfb);
 
     if (nResult) return 1;
     puts("desktop_x11_smoke: OK");

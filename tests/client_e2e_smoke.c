@@ -886,7 +886,7 @@ static int host_on_exec(xapi_session_t *pSession, const directgate_pkg_exec_t *p
             if (nStatus >= 0) nStatus = host_exec_output(pSession, "stdout", (const uint8_t*)"before\n", 7);
             g_cli.bDropChannel = XTRUE;
         }
-        else if (strcmp(pCommand, "fail 3") == 0) nStatus = host_exec_exit(pSession, 3, NULL, XFALSE);
+        else if (strncmp(pCommand, "fail ", 5) == 0) nStatus = host_exec_exit(pSession, atoi(pCommand + 5), NULL, XFALSE);
         else if (strcmp(pCommand, "too slow") == 0) nStatus = host_exec_exit(pSession, 137, "KILL", XTRUE);
         else if (strcmp(pCommand, "refuse") == 0)
             nStatus = host_send(pSession, DirectGate_Proto_BuildExec("started", "failed",
@@ -2672,6 +2672,29 @@ static int scenario_session(tty_t *pTty, const char *pCfg)
             &nTruncated) && nCode == 3;
         if (!nOk) { fprintf(stderr, "client_e2e_smoke: a session goes on after a refused request\n"); break; }
 
+        /* What a program on Windows exits with is wider than a byte. The ones whose low byte is 0 must not pass for
+           success, and a status the device could not collect is dg's own failure. */
+        static const struct { const char *pStatus; int nCode; } exits[] =
+        {
+            { "0", 0 },
+            { "255", 255 },
+            { "256", 1 },
+            { "259", 3 },
+            { "512", 1 },
+            { "-1", 255 }
+        };
+
+        for (size_t i = 0; i < sizeof(exits) / sizeof(exits[0]) && nOk; i++)
+        {
+            char sRequest[128];
+            snprintf(sRequest, sizeof(sRequest), "{\"argv\":[\"exec\",\"" CLI_DEVICE_ID "\",\"fail\",\"%s\"]}", exits[i].pStatus);
+            nOk = session_call(&child, sRequest, &nCode, &out, &err, &nTruncated) && nCode == exits[i].nCode;
+            if (!nOk) fprintf(stderr, "client_e2e_smoke: exit status %s comes out as %d, not %d\n",
+                exits[i].pStatus, nCode, exits[i].nCode);
+        }
+
+        if (!nOk) break;
+
         nOk = XSYNC_ATOMIC_GET(&g_cli.nConnects) == 1 && XSYNC_ATOMIC_GET(&g_cli.nRemoteRtcMsgs) > 0 &&
             XSYNC_ATOMIC_GET(&g_cli.nRemoteRelayMsgs) == 0;
         if (!nOk) { fprintf(stderr, "client_e2e_smoke: one connection carries every operation, over the data channel\n"); break; }
@@ -2937,14 +2960,14 @@ static int scenario_mcp(tty_t *pTty, const char *pCfg)
 
 static int scenario_remote(tty_t *pTty, const char *pCfg, const char *pRoot)
 {
-    /* The key generated earlier, authorized on the device: no password is ever asked for */
+    /* A client key of its own, authorized on the device: no password is ever asked for */
     char sKey[256];
     snprintf(sKey, sizeof(sKey), "%s/.config/directgate/auth/key.json", pRoot);
 
     directgate_client_key_t key;
-    CHECK(DirectGate_KeyAuth_KeyLoad(&key, sKey) &&
+    CHECK(DirectGate_KeyAuth_KeyGenerate(&key) && DirectGate_KeyAuth_KeySave(&key, sKey) &&
         DirectGate_KeyAuth_Base64Encode(key.clientPub, sizeof(key.clientPub), g_cli.sAuthorizedKey,
-            sizeof(g_cli.sAuthorizedKey)), "the client key loads for the remote operations");
+            sizeof(g_cli.sAuthorizedKey)), "make the client key, and authorize it");
     DirectGate_KeyAuth_KeyCleanse(&key);
 
     xexec_result_t res;
@@ -6448,7 +6471,8 @@ int main(int argc, char *argv[])
     xbool_t bForward = strcmp(pMode, "forward") == 0;
     xbool_t bStdin = strcmp(pMode, "stdin") == 0;
     xbool_t bResilience = strcmp(pMode, "resilience") == 0;
-    xbool_t bWhole = !bWorkers && !bForward && !bStdin && !bResilience;
+    xbool_t bRemote = strcmp(pMode, "remote") == 0;
+    xbool_t bWhole = !bWorkers && !bForward && !bStdin && !bResilience && !bRemote;
     workers_part_t eWorkersPart = WORKERS_USE;
     if (strcmp(pMode, "workers-ends") == 0) eWorkersPart = WORKERS_ENDS;
     if (strcmp(pMode, "workers-names") == 0) eWorkersPart = WORKERS_NAMES;
@@ -6533,7 +6557,7 @@ int main(int argc, char *argv[])
     }
     if (!nResult && bStdin) nResult = scenario_stdin(&tty, sCfg, sRoot);
     if (!nResult && bResilience) nResult = scenario_resilience(&tty, sCfg, sRoot);
-    if (!nResult && bWhole)
+    if (!nResult && bRemote)
     {
         /* Remote operations meet a host that answers their offers: their data runs over a real data channel */
         XSYNC_ATOMIC_SET(&g_cli.bRemoteRtc, 1);

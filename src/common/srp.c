@@ -21,6 +21,7 @@
 
 #include "includes.h"
 #include "srp.h"
+#include "common.h"
 
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
@@ -31,6 +32,15 @@
 #define DIRECTGATE_SRP_SCRYPT_N 16384u
 #define DIRECTGATE_SRP_SCRYPT_R 8u
 #define DIRECTGATE_SRP_SCRYPT_P 1u
+
+/* A power of a secret exponent. Without the flag OpenSSL walks the exponent's bits through a window table, and which
+   entries it touches can be read off the CPU cache by another process on the machine: for x that is an offline guess
+   at the password. The flag selects the walk that touches all of them, for the same result. */
+static xbool_t DirectGate_SRP_SecretExp(BIGNUM *pResult, const BIGNUM *pBase, BIGNUM *pExp, const BIGNUM *pN, BN_CTX *pCtx)
+{
+    BN_set_flags(pExp, BN_FLG_CONSTTIME);
+    return BN_mod_exp(pResult, pBase, pExp, pN, pCtx) == 1 ? XTRUE : XFALSE;
+}
 
 static int DirectGate_SRP_HexNibble(char c)
 {
@@ -316,8 +326,8 @@ void DirectGate_SRP_Destroy(directgate_srp_t *pSRP)
     BN_free(pSRP->g);
     BN_free(pSRP->k);
 
-    BN_free(pSRP->v);
-    BN_free(pSRP->b);
+    BN_clear_free(pSRP->v);
+    BN_clear_free(pSRP->b);
     BN_free(pSRP->B);
     BN_free(pSRP->A);
 
@@ -349,11 +359,11 @@ xbool_t DirectGate_SRP_LoadVerifier(directgate_srp_t *pSRP,
 
     if (BN_is_zero(pV) || BN_is_negative(pV) || BN_cmp(pV, pSRP->N) >= 0)
     {
-        BN_free(pV);
+        BN_clear_free(pV);
         return XFALSE;
     }
 
-    BN_free(pSRP->v);
+    BN_clear_free(pSRP->v);
     pSRP->v = pV;
 
     memcpy(pSRP->salt, pSalt, DIRECTGATE_SRP_SALT_SIZE);
@@ -389,7 +399,7 @@ xbool_t DirectGate_SRP_SetClientPublic(directgate_srp_t *pSRP, const char *pAHex
     pSRP->A = pA;
     pA = NULL;
 
-    BN_free(pSRP->b);
+    BN_clear_free(pSRP->b);
     BN_free(pSRP->B);
     pSRP->b = NULL;
     pSRP->B = NULL;
@@ -436,7 +446,7 @@ xbool_t DirectGate_SRP_GenerateChallenge(directgate_srp_t *pSRP,
         pKV = BN_new();
 
         if (pB == NULL || pGExpB == NULL || pKV == NULL) break;
-        if (BN_mod_exp(pGExpB, pSRP->g, pBigB, pSRP->N, pBN) != 1) break;
+        if (!DirectGate_SRP_SecretExp(pGExpB, pSRP->g, pBigB, pSRP->N, pBN)) break;
         if (BN_mod_mul(pKV, pSRP->k, pSRP->v, pSRP->N, pBN) != 1) break;
         if (BN_mod_add(pB, pKV, pGExpB, pSRP->N, pBN) != 1) break;
         if (RAND_bytes(pSRP->nonce, sizeof(pSRP->nonce)) != 1) break;
@@ -456,7 +466,7 @@ xbool_t DirectGate_SRP_GenerateChallenge(directgate_srp_t *pSRP,
         if (!DirectGate_SRP_BytesToHex(pSRP->nonce, sizeof(pSRP->nonce), pNonceHex, nNonceSize))
             break;
 
-        BN_free(pSRP->b);
+        BN_clear_free(pSRP->b);
         BN_free(pSRP->B);
         pSRP->b = pBigB;
         pSRP->B = pB;
@@ -469,10 +479,10 @@ xbool_t DirectGate_SRP_GenerateChallenge(directgate_srp_t *pSRP,
     while (0);
 
     OPENSSL_cleanse(bRaw, sizeof(bRaw));
-    BN_free(pBigB);
+    BN_clear_free(pBigB);
     BN_free(pB);
-    BN_free(pGExpB);
-    BN_free(pKV);
+    BN_clear_free(pGExpB);
+    BN_clear_free(pKV);
     BN_CTX_free(pBN);
 
     return bOk;
@@ -524,7 +534,7 @@ xbool_t DirectGate_SRP_VerifyClientProof(directgate_srp_t *pSRP,
 
         if (BN_mod_exp(pVU, pSRP->v, pU, pSRP->N, pBN) != 1) break;
         if (BN_mod_mul(pAVU, pSRP->A, pVU, pSRP->N, pBN) != 1) break;
-        if (BN_mod_exp(pS, pAVU, pSRP->b, pSRP->N, pBN) != 1) break;
+        if (!DirectGate_SRP_SecretExp(pS, pAVU, pSRP->b, pSRP->N, pBN)) break;
 
         if (!DirectGate_SRP_DeriveKFromS(pSRP, pS, pSRP->K)) break;
         if (!DirectGate_SRP_BNToPadded(pSRP, pSRP->A, aPad, sizeof(aPad))) break;
@@ -553,9 +563,9 @@ xbool_t DirectGate_SRP_VerifyClientProof(directgate_srp_t *pSRP,
     OPENSSL_cleanse(bPad, sizeof(bPad));
 
     BN_free(pU);
-    BN_free(pVU);
-    BN_free(pAVU);
-    BN_free(pS);
+    BN_clear_free(pVU);
+    BN_clear_free(pAVU);
+    BN_clear_free(pS);
     BN_CTX_free(pBN);
 
     return bOk;
@@ -593,7 +603,7 @@ xbool_t DirectGate_SRP_CreateVerifier(const char *pPassword,
     do
     {
         if (pBN == NULL || pX == NULL || pV == NULL) break;
-        if (BN_mod_exp(pV, pGroup->g, pX, pGroup->N, pBN) != 1) break;
+        if (!DirectGate_SRP_SecretExp(pV, pGroup->g, pX, pGroup->N, pBN)) break;
 
         char *pHex = BN_bn2hex(pV);
         if (pHex == NULL) break;
@@ -609,8 +619,8 @@ xbool_t DirectGate_SRP_CreateVerifier(const char *pPassword,
     while (0);
 
     OPENSSL_cleanse(xRaw, sizeof(xRaw));
-    BN_free(pX);
-    BN_free(pV);
+    BN_clear_free(pX);
+    BN_clear_free(pV);
     BN_CTX_free(pBN);
 
     return bOk;
@@ -695,7 +705,7 @@ void DirectGate_SRP_ClientCleanse(directgate_srp_client_t *pClient)
     BN_free(pClient->N);
     BN_free(pClient->g);
     BN_free(pClient->k);
-    BN_free(pClient->a);
+    BN_clear_free(pClient->a);
     BN_free(pClient->A);
 
     OPENSSL_cleanse(pClient->K, sizeof(pClient->K));
@@ -720,7 +730,7 @@ xbool_t DirectGate_SRP_ClientGenerateA(directgate_srp_client_t *pClient,
     uint8_t aRaw[32];
     if (RAND_bytes(aRaw, sizeof(aRaw)) != 1) return XFALSE;
 
-    BN_free(pClient->a);
+    BN_clear_free(pClient->a);
     BN_free(pClient->A);
 
     pClient->a = BN_bin2bn(aRaw, sizeof(aRaw), NULL);
@@ -731,7 +741,7 @@ xbool_t DirectGate_SRP_ClientGenerateA(directgate_srp_client_t *pClient,
     pClient->A = BN_new();
 
     if (pBN == NULL || pClient->A == NULL ||
-        BN_mod_exp(pClient->A, pClient->g, pClient->a, pClient->N, pBN) != 1)
+        !DirectGate_SRP_SecretExp(pClient->A, pClient->g, pClient->a, pClient->N, pBN))
     {
         BN_CTX_free(pBN);
         return XFALSE;
@@ -778,8 +788,9 @@ static xbool_t DirectGate_SRP_ClientDeriveX(const char *pPassword, directgate_sr
             return XFALSE;
         }
 
+        /* In the clear for as long as it takes to use it, in the caller's copy alone */
         memcpy(pX, pCred->x, DIRECTGATE_SRP_KEY_SIZE);
-        return XTRUE;
+        return DirectGate_GuardMemory(pX, DIRECTGATE_SRP_KEY_SIZE, XFALSE);
     }
 
     if (EVP_PBE_scrypt(pPassword, strlen(pPassword), pSalt, DIRECTGATE_SRP_SALT_SIZE,
@@ -790,7 +801,10 @@ static xbool_t DirectGate_SRP_ClientDeriveX(const char *pPassword, directgate_sr
     {
         memcpy(pCred->salt, pSalt, DIRECTGATE_SRP_SALT_SIZE);
         memcpy(pCred->x, pX, DIRECTGATE_SRP_KEY_SIZE);
-        pCred->bSet = XTRUE;
+        pCred->bSet = DirectGate_GuardMemory(pCred->x, DIRECTGATE_SRP_KEY_SIZE, XTRUE);
+
+        /* Kept guarded or not at all. This sign-in goes on: only a later one will want the password again. */
+        if (!pCred->bSet) DirectGate_SRP_CredCleanse(pCred);
     }
 
     return XTRUE;
@@ -930,12 +944,12 @@ xbool_t DirectGate_SRP_ClientComputeKeyCred(directgate_srp_client_t *pClient,
         pS = BN_new();
 
         if (!pGX || !pKGX || !pBase || !pExp || !pUX || !pS) break;
-        if (BN_mod_exp(pGX, pClient->g, pX, pClient->N, pBN) != 1) break;
+        if (!DirectGate_SRP_SecretExp(pGX, pClient->g, pX, pClient->N, pBN)) break;
         if (BN_mod_mul(pKGX, pClient->k, pGX, pClient->N, pBN) != 1) break;
         if (BN_mod_sub(pBase, pB, pKGX, pClient->N, pBN) != 1) break;
         if (BN_mul(pUX, pU, pX, pBN) != 1) break;
         if (BN_add(pExp, pClient->a, pUX) != 1) break;
-        if (BN_mod_exp(pS, pBase, pExp, pClient->N, pBN) != 1) break;
+        if (!DirectGate_SRP_SecretExp(pS, pBase, pExp, pClient->N, pBN)) break;
 
         /* K = SHA256(PAD(S)) */
         uint8_t sPad[512];
@@ -983,13 +997,13 @@ xbool_t DirectGate_SRP_ClientComputeKeyCred(directgate_srp_client_t *pClient,
 
     BN_free(pB);
     BN_free(pU);
-    BN_free(pX);
-    BN_free(pGX);
-    BN_free(pKGX);
-    BN_free(pBase);
-    BN_free(pExp);
-    BN_free(pUX);
-    BN_free(pS);
+    BN_clear_free(pX);
+    BN_clear_free(pGX);
+    BN_clear_free(pKGX);
+    BN_clear_free(pBase);
+    BN_clear_free(pExp);
+    BN_clear_free(pUX);
+    BN_clear_free(pS);
     BN_CTX_free(pBN);
 
     return bOk;

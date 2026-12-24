@@ -14,8 +14,10 @@
 #include <string.h>
 #include <unistd.h>
 
+#define OPENSSL_SUPPRESS_DEPRECATED     /* RAND_set_rand_method() */
 #include <openssl/crypto.h>
 #include <openssl/err.h>
+#include <openssl/rand.h>
 
 #include "src/common/e2e.h"
 #include "src/common/keyauth.h"
@@ -80,8 +82,36 @@ static void ossl_free(void *pPtr, const char *pFile, int nLine)
     free(pPtr);
 }
 
+/* The same "random" bytes in every run. How often a constant-time power allocates depends on its numbers: with new ones
+   each time the allocations shift from run to run, and one of them can be where the failure never is. */
+static uint64_t g_nRandom;
+
+static int fixed_bytes(unsigned char *pOut, int nLength)
+{
+    /* The real generator can fail for want of memory, so this one can too */
+    void *pProbe = OPENSSL_malloc(1);
+    if (pProbe == NULL) return 0;
+    OPENSSL_free(pProbe);
+
+    for (int i = 0; i < nLength; i++)
+    {
+        g_nRandom = g_nRandom * 6364136223846793005ULL + 1442695040888963407ULL;
+        pOut[i] = (unsigned char)(g_nRandom >> 56);
+    }
+
+    return 1;
+}
+
+static int fixed_status(void)
+{
+    return 1;
+}
+
+static const RAND_METHOD g_fixedRandom = { .bytes = fixed_bytes, .pseudorand = fixed_bytes, .status = fixed_status };
+
 static void arm(long nFailAt)
 {
+    g_nRandom = 1;
     g_nCount = 0;
     g_nLive = 0;
     g_nFailAt = nFailAt;
@@ -381,6 +411,7 @@ int main(void)
 {
     CHECK(CRYPTO_set_mem_functions(ossl_malloc, ossl_realloc, ossl_free) == 1,
         "OpenSSL takes the injecting allocator before anything is allocated");
+    CHECK(RAND_set_rand_method(&g_fixedRandom) == 1, "OpenSSL takes the repeating random numbers");
 
     g_bSivFreesTwice = siv_setup_frees_twice();
     if (g_bSivFreesTwice)

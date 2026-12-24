@@ -83,8 +83,13 @@ extern "C" {
 #define DIRECTGATE_ELEV_MAX_WIDTH     3840U
 #define DIRECTGATE_ELEV_MAX_HEIGHT    2160U
 
-/* Size of the section header, page-aligned so the pixel slot that follows starts on a page boundary. Both sides use
- * this constant rather than the nHeaderBytes copy in the section, which is only informational. */
+/* Longest edge of a rectangle that is captured at all. The launcher refuses a helper for more, and the
+ * helper a capture: its rectangle comes from the agent, and one past INT32_MAX turned into a bitmap of
+ * a few rows that the SYSTEM process then read far beyond the end of. */
+#define DIRECTGATE_ELEV_MAX_EDGE      16384U
+
+/* Size of the section header, page-aligned so the pixel slot that follows starts on a page boundary. Both
+ * sides use this constant rather than the nHeaderBytes copy in the section, which is only informational. */
 #define DIRECTGATE_ELEV_HEADER_BYTES  4096U
 
 /* Helper start-up budget, and how long a frame wait may block the capture

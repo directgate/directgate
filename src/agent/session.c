@@ -407,6 +407,12 @@ xbool_t DirectGate_SessionMgr_IsAuthLocked(directgate_session_mgr_t *pMgr, uint6
 void DirectGate_SessionMgr_NoteAuthFailure(directgate_session_mgr_t *pMgr)
 {
     XCHECK_VOID_NL((pMgr != NULL));
+    uint64_t nNowMs = XTime_GetMonoMs();
+
+    /* Failures nobody's success cleared are not held against the device for good: an hour without one ends the row */
+    if (nNowMs - pMgr->nAuthFailedMs >= DIRECTGATE_AUTH_FAILURE_FORGET_MS) pMgr->nAuthFailures = 0;
+    pMgr->nAuthFailedMs = nNowMs;
+
     if (pMgr->nAuthFailures < UINT32_MAX) pMgr->nAuthFailures++;
     if (pMgr->nAuthFailures <= DIRECTGATE_AUTH_FAILURE_GRACE) return;
 
@@ -419,15 +425,17 @@ void DirectGate_SessionMgr_NoteAuthFailure(directgate_session_mgr_t *pMgr)
         if (nDelayMs > DIRECTGATE_AUTH_LOCKOUT_MAX_MS) nDelayMs = DIRECTGATE_AUTH_LOCKOUT_MAX_MS;
     }
 
-    pMgr->nAuthLockoutUntilMs = XTime_GetMonoMs() + nDelayMs;
+    pMgr->nAuthLockoutUntilMs = nNowMs + nDelayMs;
 
     xlogw("Throttling authentication after repeated failures: failures(%u), lockoutMs(%llu)",
         pMgr->nAuthFailures, (unsigned long long)nDelayMs);
 }
 
-void DirectGate_SessionMgr_NoteAuthSuccess(directgate_session_mgr_t *pMgr)
+void DirectGate_SessionMgr_NoteAuthSuccess(directgate_session_mgr_t *pMgr, xbool_t bOwner)
 {
     XCHECK_VOID_NL((pMgr != NULL));
+    if (pMgr->nAuthAttempts > 0) pMgr->nAuthAttempts--;
+    XCHECK_VOID_NL(bOwner);
 
     if (pMgr->nAuthFailures > 0)
         xlogi("Authentication succeeded, clearing the failure count: failures(%u)", pMgr->nAuthFailures);
@@ -1350,6 +1358,14 @@ xbool_t DirectGate_Session_CanDetach(const directgate_session_t *pSession)
              pSession->eActiveMode == DIRECTGATE_SESSION_MODE_FORWARD)) ? XTRUE : XFALSE;
 }
 
+void DirectGate_Session_SetLink(directgate_session_t *pSession, xapi_session_t *pWsSession, uint32_t nSessionId)
+{
+    XCHECK_VOID((pSession != NULL));
+    pSession->pWsSession = pWsSession;
+    pSession->nSessionId = nSessionId;
+    DirectGate_Term_SetLink(&pSession->term, pSession->bDetached ? NULL : pWsSession, nSessionId);
+}
+
 /* The proof a client resumes with: an auth "resume" sealed under the session's own keys, for this device and the
    id of the socket it now speaks on, at a counter the session's replay window has not seen. Opening it is the
    check that the client holds the keys, and moves that window on, so one proof is good once. NULL when it holds. */
@@ -1511,11 +1527,10 @@ int DirectGate_Session_HandleResume(directgate_session_mgr_t *pMgr, xapi_session
         pSession->nPrevSessionUntilMs = nNowMs + DIRECTGATE_SESSION_RESUME_ALIAS_MS;
     }
 
-    pSession->nSessionId = nNewId;
-    pSession->pWsSession = pRelay;
     pSession->bDetached = XFALSE;
     pSession->nDetachedMs = 0;
-
+    DirectGate_Session_SetLink(pSession, pRelay, nNewId);
     DirectGate_Session_SendResumeResult(pRelay, nNewId, sProof);
+
     return XAPI_CONTINUE;
 }

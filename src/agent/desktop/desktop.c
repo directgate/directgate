@@ -598,6 +598,10 @@ void DirectGate_Desktop_Clear(directgate_desktop_t *pDesktop)
     DirectGate_Desktop_AudioStop(pDesktop);
 #endif
 
+#if defined(__APPLE__) || defined(_WIN32)
+    DirectGate_Desktop_ReleaseHeldInput(pDesktop);
+#endif
+
 #if defined(__APPLE__)
     if (pDesktop->pEncoder != NULL)
     {
@@ -645,7 +649,7 @@ void DirectGate_Desktop_Clear(directgate_desktop_t *pDesktop)
 
 #if defined(__linux__)
     DirectGate_Desktop_RestoreDisplayMode(pDesktop);
-    DirectGate_Desktop_ReleaseHeldKeys(pDesktop);
+    DirectGate_Desktop_ReleaseHeldInput(pDesktop);
 
     if (pDesktop->pDisplay != NULL && pDesktop->nScratchCount > 0U)
     {
@@ -728,6 +732,7 @@ void DirectGate_Desktop_Clear(directgate_desktop_t *pDesktop)
     pDesktop->bWebRTCVideoFailed = XFALSE;
     pDesktop->bPreferDataChannel = XFALSE;
     pDesktop->bScratchProbed = XFALSE;
+    pDesktop->bStreamEnded = XFALSE;
     pDesktop->pOriginalDisplayMode = NULL;
     pDesktop->pFakeRelativeMotion = NULL;
     pDesktop->pFakeMotion = NULL;
@@ -800,6 +805,14 @@ const char* DirectGate_Desktop_GetReason(const directgate_desktop_t *pDesktop)
 int DirectGate_Desktop_SendStatus(directgate_session_t *pSession, const char *pStatus, const char *pReason)
 {
     XCHECK((pSession != NULL), XAPI_DISCONNECT);
+
+    /* A preset, the sound or a resolution can still change after the stream has ended. Answering "streaming"
+       to that would take the reason off the viewer's screen and leave a frozen picture there instead. */
+    if (pSession->desktop.bStreamEnded && xstrcmp(pStatus, "streaming"))
+    {
+        pStatus = "error";
+        pReason = DirectGate_Desktop_GetReason(&pSession->desktop);
+    }
 
     xjson_obj_t *pRoot = XJSON_NewObject(NULL, NULL, XFALSE);
     XCHECK((pRoot != NULL), XAPI_DISCONNECT);

@@ -94,6 +94,16 @@ int DirectGate_Desktop_SetDisplayResolution(directgate_desktop_t *pDesktop,
 #if defined(__linux__)
 void DirectGate_Desktop_InstallX11ErrorHandlers(void);
 
+/* Keeps the process alive when this X connection is lost: *pLost turns 1 and
+ * the calls on the connection fail. pLost must outlive the connection. Does
+ * nothing on a libX11 older than 1.7, which always ends the process. */
+void DirectGate_Desktop_WatchDisplay(void *pDisplay, uint32_t *pLost);
+
+/* Closes the session's X connection if its server is gone and forgets what
+ * was held on it. bAsk finds that out with a round trip instead of going by
+ * what earlier calls noticed. Returns XTRUE when the connection was lost. */
+xbool_t DirectGate_Desktop_DropLostDisplay(directgate_desktop_t *pDesktop, xbool_t bAsk);
+
 /* XSTDOK when the desktop is open, XSTDERR when it cannot be, and XSTDNON
  * when a Wayland portal prompt is still waiting for someone to answer it -
  * the session then ticks on DirectGate_Desktop_ResumeWayland until they do. */

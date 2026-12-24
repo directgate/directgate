@@ -54,6 +54,7 @@ extern "C" {
 #define DIRECTGATE_AUTH_FAILURE_GRACE 5
 #define DIRECTGATE_AUTH_LOCKOUT_BASE_MS 2000ULL
 #define DIRECTGATE_AUTH_LOCKOUT_MAX_MS 300000ULL
+#define DIRECTGATE_AUTH_FAILURE_FORGET_MS 3600000ULL
 
 /* How long a session may live on its data channel alone once its relay route is gone. The relay ends a client it
    signs out by closing its socket, which a detached session may no longer hear of, so this bounds how long that can
@@ -174,6 +175,7 @@ typedef struct directgate_session_mgr_ {
     uint64_t nAuthWindowStartMs;
     uint32_t nAuthAttempts;
     uint32_t nAuthFailures;
+    uint64_t nAuthFailedMs;         /* When the last of them was, to forget them after a quiet hour */
     uint64_t nAuthLockoutUntilMs;
     uint32_t nRelayRateBytes;       /* The relay's limit, from its "limit" status; 0: the relay has none */
     uint32_t nRelayBurstBytes;
@@ -198,9 +200,14 @@ size_t DirectGate_SessionMgr_ExpireUnauthenticated(directgate_session_mgr_t *pMg
  *
  * Only a proof that was actually verified and rejected counts. A client whose key is simply not authorized falls
  * back to the password by design, and punishing that would throttle the normal path instead of an attacker.
+ *
+ * A success gives its attempt back, so the attempts a minute allows are failed and unfinished ones: a script that runs
+ * one command after another is not refused. Only one with the owner's own credential - bOwner: the password or a key
+ * without a scope - also clears the failures. A scoped or managed key, or a share, opens less than the password does,
+ * and whoever holds one could otherwise sign in with it now and then and guess the password without ever being slowed.
  */
 void DirectGate_SessionMgr_NoteAuthFailure(directgate_session_mgr_t *pMgr);
-void DirectGate_SessionMgr_NoteAuthSuccess(directgate_session_mgr_t *pMgr);
+void DirectGate_SessionMgr_NoteAuthSuccess(directgate_session_mgr_t *pMgr, xbool_t bOwner);
 xbool_t DirectGate_SessionMgr_IsAuthLocked(directgate_session_mgr_t *pMgr, uint64_t *pRemainMs);
 
 // Session-level operations
@@ -333,6 +340,12 @@ void DirectGate_Session_Remove(directgate_session_t *pSession);
  * @brief Whether the session may outlive its relay route on its data channel, and so be resumed under a new one.
  */
 xbool_t DirectGate_Session_CanDetach(const directgate_session_t *pSession);
+
+/*!
+ * @brief Put the session on another relay link, under the id it goes by there. Set bDetached first: a detached session's
+ *        link is a stand-in that is never written to, and its shell, which sends its output itself, is given none.
+ */
+void DirectGate_Session_SetLink(directgate_session_t *pSession, xapi_session_t *pWsSession, uint32_t nSessionId);
 
 /*!
  * @brief Mark the end of the data channel a drained swap retired: the client takes the new one's messages from here.

@@ -75,6 +75,15 @@ xbool_t DirectGate_WritePrivateFile(const char *pPath, const uint8_t *pData, siz
  */
 void DirectGate_SetPrivateFileGrantee(const char *pAccount);
 
+/*!
+ * @brief Encrypt a secret that has to stay in memory for long, in place, or - bGuard XFALSE - decrypt it again.
+ *
+ * On Windows with a key the system keeps for this process alone, so what a crash dump, the page file or a memory image
+ * has of it is of no use; nLength is a multiple of 16 there. Elsewhere the data stays as it is, and the process that
+ * keeps it is closed to core files and to tracing instead. XFALSE when the system refuses: the data is not to be used.
+ */
+xbool_t DirectGate_GuardMemory(void *pData, size_t nLength, xbool_t bGuard);
+
 /* Convert backslash separators to forward slashes in place (Windows
    only, no-op elsewhere). Every Windows API accepts forward slashes,
    while raw backslashes inside generated JSON configs are invalid

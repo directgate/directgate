@@ -1287,6 +1287,14 @@ static void DirectGate_Elev_StartCaptureThread(const directgate_elev_capture_t *
         pCapture->nEncodeWidth, pCapture->nEncodeHeight, pCapture->nFps);
 }
 
+/* The rectangle is the agent's word, and sizes both a bitmap and the reads from it */
+static xbool_t DirectGate_Elev_CaptureValid(const directgate_elev_capture_t *pCapture)
+{
+    XCHECK_NL((pCapture->nWidth > 0 && pCapture->nWidth <= DIRECTGATE_ELEV_MAX_EDGE), XFALSE);
+    XCHECK_NL((pCapture->nHeight > 0 && pCapture->nHeight <= DIRECTGATE_ELEV_MAX_EDGE), XFALSE);
+    return (pCapture->nEncodeWidth > 0 && pCapture->nEncodeHeight > 0) ? XTRUE : XFALSE;
+}
+
 /* Watches the agent process so a killed or crashed agent can never leave a
    SYSTEM injector running. */
 static DWORD WINAPI DirectGate_Elev_AgentWatchThread(LPVOID pArg)
@@ -1440,9 +1448,8 @@ XSTATUS DirectGate_Elevated_HelperMain(int argc, char *argv[])
                     directgate_elev_capture_t capture;
                     memcpy(&capture, sPayload, sizeof(capture));
 
-                    if (capture.nWidth > 0 && capture.nHeight > 0 &&
-                        capture.nEncodeWidth > 0 && capture.nEncodeHeight > 0)
-                        DirectGate_Elev_StartCaptureThread(&capture);
+                    if (DirectGate_Elev_CaptureValid(&capture)) DirectGate_Elev_StartCaptureThread(&capture);
+                    else xlogw("helper: refusing a capture of %ux%u", capture.nWidth, capture.nHeight);
                 }
                 break;
 

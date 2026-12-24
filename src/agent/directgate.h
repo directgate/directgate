@@ -62,6 +62,8 @@ typedef struct directgate_conn_ {
     directgate_keymgr_t keyMgr;
     xapi_session_t *pWsSession;
     uint32_t nReconnectAttempt;
+    /* When the relay link came up, until its loss schedules a reconnect */
+    uint64_t nRelayUpMs;
     uint64_t nNextReconnectMs;
     uint64_t nLastRelayRecvMs;
     /* Timestamp of the last liveness PING we sent to the relay. Compared
@@ -104,7 +106,8 @@ typedef struct directgate_conn_ {
     directgate_resolve_job_t *pResolveJob;
     char sRelayHost[XLINK_ADDR_MAX];
     char sRelayIPAddr[XSOCK_ADDR_MAX];
-    /* Next retry of a config save that failed after a token refresh. */
+    /* The config save after a token refresh, written on a worker, and when to try again after one that failed. */
+    directgate_save_job_t *pSaveJob;
     uint64_t nNextSaveRetryMs;
     xstr_tiny_t sDisconnectReason;
     xbool_t bReconnectSuppressed;
@@ -126,6 +129,7 @@ int DirectGate_TestHandleTransportMessage(xapi_session_t *pApiSession,
                                           size_t nPayload);
 int DirectGate_TestHandleRelayMessage(xapi_session_t *pApiSession, const uint8_t *pPayload, size_t nPayload);
 void DirectGate_TestCheckWebRTCKeepalive(directgate_conn_t *pConn);
+void DirectGate_TestServiceWebRTC(directgate_conn_t *pConn);
 void DirectGate_TestCheckRelayKeepalive(directgate_conn_t *pConn);
 void DirectGate_TestCheckWebRTCDrops(directgate_conn_t *pConn);
 void DirectGate_TestCheckDetachedSessions(directgate_conn_t *pConn);
@@ -135,7 +139,9 @@ void DirectGate_TestCheckAuthTimeouts(directgate_conn_t *pConn);
 xbool_t DirectGate_TestCheckTokenRefresh(directgate_conn_t *pConn);
 xbool_t DirectGate_TestFinishTokenRefresh(directgate_conn_t *pConn, uint32_t nWaitMs);
 void DirectGate_TestSettleTokenRefresh(directgate_conn_t *pConn, uint32_t nWaitMs);
-void DirectGate_TestRetryPendingSave(directgate_conn_t *pConn);
+void DirectGate_TestCheckPendingSave(directgate_conn_t *pConn);
+void DirectGate_TestFlushPendingSave(directgate_conn_t *pConn);
+xbool_t DirectGate_TestSaveConfigNow(directgate_conn_t *pConn);
 xbool_t DirectGate_TestPrepareEndpoint(directgate_conn_t *pConn);
 void DirectGate_TestCheckReconnect(xapi_t *pApi, xapi_endpoint_t *pEndpt, directgate_conn_t *pConn);
 xbool_t DirectGate_TestCollectReconnect(directgate_conn_t *pConn, uint32_t nWaitMs);

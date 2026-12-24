@@ -33,6 +33,13 @@
 #define DIRECTGATE_RTC_RETIRING_MS 10000U
 #define DIRECTGATE_RTC_RETIRING_MAX_MS 90000U
 
+/* ICE says nothing when it moves to a better pair after it has completed, so the route is read this often */
+#define DIRECTGATE_RTC_ROUTE_CHECK_MS 200U
+
+/* How long the answering side keeps its reflexive candidate back for the offering side's, which it seldom waits for
+   at all: both sides ask their STUN servers at the same time, and one that has no answer yet may never have one */
+#define DIRECTGATE_RTC_HELD_ICE_MS 300U
+
 /* What the offering side may hold of the new channel's messages while the old one drains:
    about one round trip of data at full speed, as much again as the event queue may carry */
 #define DIRECTGATE_RTC_HELD_MAX_BYTES (32U * 1024U * 1024U)
@@ -679,20 +686,14 @@ static void DirectGate_WebRTC_DrainQueue(directgate_webrtc_t *pRTC)
     XSync_Unlock(&pRTC->queueLock);
 }
 
-static XSTATUS DirectGate_WebRTC_BufferIce(directgate_webrtc_t *pRTC,
-                                           const char *pCandidate,
-                                           const char *pMid,
-                                           uint32_t nGeneration)
+/* Puts a candidate last in a list, which holds each one once */
+static XSTATUS DirectGate_WebRTC_AppendIce(directgate_pending_ice_t **pTail, const char *pCandidate,
+                                           const char *pUseMid, uint32_t nGeneration)
 {
-    XCHECK((pRTC != NULL), XSTDERR);
-    XCHECK(xstrused(pCandidate), XSTDERR);
-
-    const char *pUseMid = xstrused(pMid) ? pMid : DIRECTGATE_RTC_DEFAULT_MID;
     if (strlen(pCandidate) >= sizeof(((directgate_pending_ice_t*)0)->sCandidate) ||
         strlen(pUseMid) >= sizeof(((directgate_pending_ice_t*)0)->sMid)) return XSTDERR;
 
     size_t nCount = 0;
-    directgate_pending_ice_t **pTail = &pRTC->pPendingIce;
 
     while (*pTail != NULL)
     {
@@ -712,11 +713,27 @@ static XSTATUS DirectGate_WebRTC_BufferIce(directgate_webrtc_t *pRTC,
     pIce->pNext = NULL;
     *pTail = pIce;
 
+    return XSTDOK;
+}
+
+static XSTATUS DirectGate_WebRTC_BufferIce(directgate_webrtc_t *pRTC,
+                                           const char *pCandidate,
+                                           const char *pMid,
+                                           uint32_t nGeneration)
+{
+    XCHECK((pRTC != NULL), XSTDERR);
+    XCHECK(xstrused(pCandidate), XSTDERR);
+
+    const char *pUseMid = xstrused(pMid) ? pMid : DIRECTGATE_RTC_DEFAULT_MID;
+    XCHECK_NL((DirectGate_WebRTC_AppendIce(&pRTC->pPendingIce, pCandidate, pUseMid, nGeneration) == XSTDOK), XSTDERR);
+
     xlogd("Buffered remote ICE candidate: dc(%d), generation(%u)",
         DirectGate_WebRTC_GetDC(pRTC), nGeneration);
 
     return XSTDOK;
 }
+
+static int DirectGate_WebRTC_AddCandidate(directgate_webrtc_t *pRTC, int nPC, const char *pCand, const char *pMid);
 
 static void DirectGate_WebRTC_FlushPendingIce(directgate_webrtc_t *pRTC)
 {
@@ -743,7 +760,7 @@ static void DirectGate_WebRTC_FlushPendingIce(directgate_webrtc_t *pRTC)
         {
             xlogd("Applying buffered ICE candidate: pc(%d), mid(%s), generation(%u)",
                 nTargetPC, pIce->sMid, pIce->nGeneration);
-            rtcAddRemoteCandidate(nTargetPC, pIce->sCandidate, pIce->sMid);
+            DirectGate_WebRTC_AddCandidate(pRTC, nTargetPC, pIce->sCandidate, pIce->sMid);
         }
         else if (pIce->nGeneration > pRTC->nSignalGeneration &&
                  pIce->nGeneration > pRTC->nPendingSignalGeneration)
@@ -776,15 +793,19 @@ static void DirectGate_WebRTC_ClearPendingIce(directgate_webrtc_t *pRTC)
 {
     XCHECK_VOID_NL((pRTC != NULL));
 
-    directgate_pending_ice_t *pIce = pRTC->pPendingIce;
-    directgate_pending_ice_t *pNext = NULL;
+    directgate_pending_ice_t *pLists[] = { pRTC->pPendingIce, pRTC->pHeldIce };
+    pRTC->nAwaitReflexivePC = -1;
     pRTC->pPendingIce = NULL;
+    pRTC->pHeldIce = NULL;
 
-    while (pIce != NULL)
+    for (size_t i = 0; i < XARR_SIZE(pLists); i++)
     {
-        pNext = pIce->pNext;
-        free(pIce);
-        pIce = pNext;
+        while (pLists[i] != NULL)
+        {
+            directgate_pending_ice_t *pNext = pLists[i]->pNext;
+            free(pLists[i]);
+            pLists[i] = pNext;
+        }
     }
 }
 
@@ -898,6 +919,9 @@ void DirectGate_WebRTC_Init(directgate_webrtc_t *pRTC)
     pRTC->pQueueHead = NULL;
     pRTC->pQueueTail = NULL;
     pRTC->pPendingIce = NULL;
+    pRTC->pHeldIce = NULL;
+    pRTC->nHeldIceDueMs = 0;
+    pRTC->nAwaitReflexivePC = -1;
     pRTC->bAllowTCP = XFALSE;
     XSync_Init(&pRTC->queueLock);
 
@@ -1303,6 +1327,12 @@ static xbool_t DirectGate_WebRTC_IsRelayCandidate(const char *pCandidate)
     return strstr(pCandidate, " typ relay") != NULL ? XTRUE : XFALSE;
 }
 
+static xbool_t DirectGate_WebRTC_IsReflexiveCandidate(const char *pCandidate)
+{
+    if (!xstrused(pCandidate)) return XFALSE;
+    return strstr(pCandidate, " typ srflx") != NULL ? XTRUE : XFALSE;
+}
+
 /* What the log calls a candidate: its type - host, srflx, prflx or relay - and never its address */
 static void DirectGate_WebRTC_CandidateType(const char *pCandidate, char *pOut, size_t nSize)
 {
@@ -1325,10 +1355,73 @@ static void DirectGate_WebRTC_CandidateType(const char *pCandidate, char *pOut, 
     pOut[nLength] = XSTR_NUL;
 }
 
+static void DirectGate_WebRTC_SignalCandidate(directgate_webrtc_t *pRTC, const char *pCand,
+                                              const char *pMid, uint32_t nGeneration)
+{
+    xjson_obj_t *pHeader = XJSON_NewObject(NULL, NULL, XSTDNON);
+    XCHECK_VOID((pHeader != NULL));
+
+    XJSON_SetStrict(pHeader, XTRUE);
+    XJSON_AddString(pHeader, "type", "webrtc");
+    XJSON_AddString(pHeader, "action", "ice");
+    XJSON_AddString(pHeader, "candidate", pCand);
+    XJSON_AddString(pHeader, "sdpMid", pMid);
+    if (nGeneration) XJSON_AddU32(pHeader, "generation", nGeneration);
+
+    size_t nLen = 0;
+    char *pJson = XJSON_DumpObj(pHeader, 0, &nLen);
+    if (pJson != NULL)
+    {
+        DirectGate_WebRTC_SendSignal(pRTC, pJson, nLen);
+        free(pJson);
+    }
+
+    XJSON_FreeObject(pHeader);
+}
+
+/* The other side checks this one's outside address as soon as it has it. A NAT here that is reached by that check
+   before anything went out to the other side drops it at best, and at worst moves this side to another port, which
+   nobody can reach. ICE opens the way the moment the other side's address is in, so the answering side sends its
+   own only after that. Host and relay candidates need no way opened, and wait for nothing. */
+static xbool_t DirectGate_WebRTC_HoldCandidate(directgate_webrtc_t *pRTC, int nPC, const char *pCand,
+                                               const char *pMid, uint32_t nGeneration)
+{
+    if (nPC != pRTC->nAwaitReflexivePC || !DirectGate_WebRTC_IsReflexiveCandidate(pCand)) return XFALSE;
+    return DirectGate_WebRTC_AppendIce(&pRTC->pHeldIce, pCand, pMid, nGeneration) == XSTDOK ? XTRUE : XFALSE;
+}
+
+/* The way is open, or there is none to wait for: the candidates kept back go out, unless their peer is gone */
+static void DirectGate_WebRTC_ReleaseCandidates(directgate_webrtc_t *pRTC)
+{
+    xbool_t bKnown = DirectGate_WebRTC_IsKnownPeerConnection(pRTC, pRTC->nAwaitReflexivePC);
+    directgate_pending_ice_t *pIce = pRTC->pHeldIce;
+    pRTC->nAwaitReflexivePC = -1;
+    pRTC->pHeldIce = NULL;
+
+    while (pIce != NULL)
+    {
+        directgate_pending_ice_t *pNext = pIce->pNext;
+        if (bKnown) DirectGate_WebRTC_SignalCandidate(pRTC, pIce->sCandidate, pIce->sMid, pIce->nGeneration);
+        free(pIce);
+        pIce = pNext;
+    }
+}
+
+/* Adds the other side's candidate. ICE has sent towards a reflexive one by the time this returns. */
+static int DirectGate_WebRTC_AddCandidate(directgate_webrtc_t *pRTC, int nPC, const char *pCand, const char *pMid)
+{
+    int nRet = rtcAddRemoteCandidate(nPC, pCand, pMid);
+    if (nRet >= 0 && nPC == pRTC->nAwaitReflexivePC && DirectGate_WebRTC_IsReflexiveCandidate(pCand))
+        DirectGate_WebRTC_ReleaseCandidates(pRTC);
+
+    return nRet;
+}
+
 /* Browser getStats() is not consistent about exposing linked candidate
  * records. The agent can inspect its selected pair directly, so report the
- * active route classification as a signaling hint. */
-static void DirectGate_WebRTC_NotifyTransport(directgate_webrtc_t *pRTC, int nPC)
+ * active route classification as a signaling hint. An ICE state change
+ * always reports it, the check in between only when it is another one. */
+static void DirectGate_WebRTC_NotifyTransport(directgate_webrtc_t *pRTC, int nPC, xbool_t bStateChange)
 {
     XCHECK_VOID_NL((pRTC != NULL));
     if (!DirectGate_WebRTC_IsCurrentPeerConnection(pRTC, nPC)) return;
@@ -1338,7 +1431,7 @@ static void DirectGate_WebRTC_NotifyTransport(directgate_webrtc_t *pRTC, int nPC
 
     if (rtcGetSelectedCandidatePair(nPC, sLocal, sizeof(sLocal), sRemote, sizeof(sRemote)) < 0)
     {
-        xlogd("Selected ICE candidate pair is not available yet: pc(%d)", nPC);
+        if (bStateChange) xlogd("Selected ICE candidate pair is not available yet: pc(%d)", nPC);
         return;
     }
 
@@ -1355,6 +1448,7 @@ static void DirectGate_WebRTC_NotifyTransport(directgate_webrtc_t *pRTC, int nPC
     pRTC->nRouteLogPC = nPC;
     xstrncpy(pRTC->sRouteLog, sizeof(pRTC->sRouteLog), sRoute);
     XSync_Unlock(&pRTC->queueLock);
+    if (!bChanged && !bStateChange) return;
 
     xlogfl(bChanged ? XLOG_NOTE : XLOG_DEBUG, "Selected WebRTC transport: pc(%d), route(%s), local(%s), remote(%s)",
         nPC, bRelay ? "turn" : "p2p", sLocalType, sRemoteType);
@@ -1463,6 +1557,23 @@ static void DirectGate_WebRTC_OnLocalDescription(int nPC, const char *pSdp, cons
     XJSON_FreeObject(pHeader);
 }
 
+static void DirectGate_WebRTC_CheckRoute(directgate_webrtc_t *pRTC, uint64_t nNowMs)
+{
+    /* Until ICE has reported a route of this peer there is none to follow */
+    if (pRTC->nPeerConnectionID < 0 || pRTC->nRouteLogPC != pRTC->nPeerConnectionID) return;
+    if (nNowMs < pRTC->nRouteCheckDueMs) return;
+
+    pRTC->nRouteCheckDueMs = nNowMs + DIRECTGATE_RTC_ROUTE_CHECK_MS;
+    DirectGate_WebRTC_NotifyTransport(pRTC, pRTC->nPeerConnectionID, XFALSE);
+}
+
+void DirectGate_WebRTC_Service(directgate_webrtc_t *pRTC, uint64_t nNowMs)
+{
+    XCHECK_VOID_NL((pRTC != NULL));
+    if (pRTC->nAwaitReflexivePC >= 0 && nNowMs >= pRTC->nHeldIceDueMs) DirectGate_WebRTC_ReleaseCandidates(pRTC);
+    DirectGate_WebRTC_CheckRoute(pRTC, nNowMs);
+}
+
 /* Callback: local ICE candidate generated */
 static void DirectGate_WebRTC_OnLocalCandidate(int nPC, const char *pCand, const char *pMid, void *pPtr)
 {
@@ -1472,38 +1583,17 @@ static void DirectGate_WebRTC_OnLocalCandidate(int nPC, const char *pCand, const
     XCHECK_VOID_NL(DirectGate_WebRTC_IsKnownPeerConnection(pRTC, nPC));
 
     const char *pUseMid = xstrused(pMid) ? pMid : DIRECTGATE_RTC_DEFAULT_MID;
-
-    char sType[XSTR_PICO];
-    DirectGate_WebRTC_CandidateType(pCand, sType, sizeof(sType));
-
-    xlogi("Generated local WebRTC ICE candidate: pc(%d), dc(%d), type(%s), mid(%s), generation(%u)",
-        nPC, DirectGate_WebRTC_GetDataChannelForPeer(pRTC, nPC), sType, pUseMid,
-        DirectGate_WebRTC_IsPendingPeerConnection(pRTC, nPC) ?
-        pRTC->nPendingSignalGeneration : pRTC->nSignalGeneration);
-
-    xjson_obj_t *pHeader = XJSON_NewObject(NULL, NULL, XSTDNON);
-    XCHECK_VOID((pHeader != NULL));
-
-    XJSON_SetStrict(pHeader, XTRUE);
-    XJSON_AddString(pHeader, "type", "webrtc");
-    XJSON_AddString(pHeader, "action", "ice");
-    XJSON_AddString(pHeader, "candidate", pCand);
-    XJSON_AddString(pHeader, "sdpMid", pUseMid);
-
     uint32_t nGeneration = DirectGate_WebRTC_IsPendingPeerConnection(pRTC, nPC) ?
         pRTC->nPendingSignalGeneration : pRTC->nSignalGeneration;
 
-    if (nGeneration) XJSON_AddU32(pHeader, "generation", nGeneration);
+    char sType[XSTR_PICO];
+    DirectGate_WebRTC_CandidateType(pCand, sType, sizeof(sType));
+    xbool_t bHeld = DirectGate_WebRTC_HoldCandidate(pRTC, nPC, pCand, pUseMid, nGeneration);
 
-    size_t nLen = 0;
-    char *pJson = XJSON_DumpObj(pHeader, 0, &nLen);
-    if (pJson != NULL)
-    {
-        DirectGate_WebRTC_SendSignal(pRTC, pJson, nLen);
-        free(pJson);
-    }
+    xlogi("Generated local WebRTC ICE candidate: pc(%d), dc(%d), type(%s), mid(%s), generation(%u), held(%d)",
+        nPC, DirectGate_WebRTC_GetDataChannelForPeer(pRTC, nPC), sType, pUseMid, nGeneration, bHeld);
 
-    XJSON_FreeObject(pHeader);
+    if (!bHeld) DirectGate_WebRTC_SignalCandidate(pRTC, pCand, pUseMid, nGeneration);
 }
 
 /* Callback: ICE gathering state change */
@@ -1576,7 +1666,7 @@ static void DirectGate_WebRTC_OnIceStateChange(int nPC, rtcIceState state, void 
     if (DirectGate_WebRTC_IsCurrentPeerConnection(pRTC, nPC) &&
         (state == RTC_ICE_CONNECTED || state == RTC_ICE_COMPLETED))
     {
-        DirectGate_WebRTC_NotifyTransport(pRTC, nPC);
+        DirectGate_WebRTC_NotifyTransport(pRTC, nPC, XTRUE);
     }
 
     if (DirectGate_WebRTC_IsPendingPeerConnection(pRTC, nPC) && (state == RTC_ICE_CONNECTED || state == RTC_ICE_COMPLETED))
@@ -2151,6 +2241,25 @@ static XSTATUS DirectGate_WebRTC_AddDesktopAudioTrack(directgate_webrtc_t *pRTC,
     return XSTDOK;
 }
 
+/* The ICE servers of a new peer connection. The background one has STUN only: it is there to find a direct route,
+   and a TURN pair, which is up long before a direct one can be, would have it refused before it found any. */
+static void DirectGate_WebRTC_InitConfig(const directgate_webrtc_t *pRTC, rtcConfiguration *pConfig,
+                                         const char **pServers, xbool_t bStunOnly)
+{
+    int nCount = 0;
+
+    for (int i = 0; i < pRTC->nIceSrvCount; i++)
+    {
+        const char *pServer = pRTC->sIceServers[i];
+        if (!bStunOnly || !strncmp(pServer, "stun:", 5) || !strncmp(pServer, "stuns:", 6)) pServers[nCount++] = pServer;
+    }
+
+    /* The built-in list is STUN only, and does for either */
+    memset(pConfig, 0, sizeof(*pConfig));
+    pConfig->iceServers = nCount > 0 ? pServers : g_pIceServers;
+    pConfig->iceServersCount = nCount > 0 ? nCount : (int)XARR_SIZE(g_pIceServers);
+}
+
 /* A peer connection with its data channel, for an offer this side makes: creating the channel starts the offer */
 static XSTATUS DirectGate_WebRTC_OpenOfferPeer(directgate_webrtc_t *pRTC, const rtcConfiguration *pConfig, int *pPC, int *pDC)
 {
@@ -2196,24 +2305,9 @@ XSTATUS DirectGate_WebRTC_CreateOffer(directgate_webrtc_t *pRTC)
     if (pRTC->nPeerConnectionID >= 0)
         DirectGate_WebRTC_Destroy(pRTC);
 
-    /* Create peer connection with ICE servers */
     rtcConfiguration config;
-    memset(&config, 0, sizeof(config));
-
     const char *pConfigServers[DIRECTGATE_MAX_ICE_SERVERS];
-    if (pRTC->nIceSrvCount > 0)
-    {
-        for (int i = 0; i < pRTC->nIceSrvCount; i++)
-            pConfigServers[i] = pRTC->sIceServers[i];
-
-        config.iceServers = pConfigServers;
-        config.iceServersCount = pRTC->nIceSrvCount;
-    }
-    else
-    {
-        config.iceServers = g_pIceServers;
-        config.iceServersCount = 2;
-    }
+    DirectGate_WebRTC_InitConfig(pRTC, &config, pConfigServers, XFALSE);
 
     int nPC = -1;
     int nDC = -1;
@@ -2238,20 +2332,9 @@ XSTATUS DirectGate_WebRTC_CreatePendingOffer(directgate_webrtc_t *pRTC, uint32_t
     DirectGate_WebRTC_InitLib(pRTC);
     DirectGate_WebRTC_DestroyPending(pRTC);
 
-    /* STUN only: the background peer is there to find a direct route, and one through TURN is refused anyway */
     const char *pConfigServers[DIRECTGATE_MAX_ICE_SERVERS];
-    int nCount = 0;
-
-    for (int i = 0; i < pRTC->nIceSrvCount; i++)
-    {
-        if (!strncmp(pRTC->sIceServers[i], "stun:", 5) || !strncmp(pRTC->sIceServers[i], "stuns:", 6))
-            pConfigServers[nCount++] = pRTC->sIceServers[i];
-    }
-
     rtcConfiguration config;
-    memset(&config, 0, sizeof(config));
-    config.iceServers = nCount > 0 ? pConfigServers : g_pIceServers;
-    config.iceServersCount = nCount > 0 ? nCount : (int)XARR_SIZE(g_pIceServers);
+    DirectGate_WebRTC_InitConfig(pRTC, &config, pConfigServers, XTRUE);
 
     int nPC = -1;
     int nDC = -1;
@@ -2354,35 +2437,9 @@ XSTATUS DirectGate_WebRTC_HandleOffer(directgate_webrtc_t *pRTC, const char *pSd
         pRTC->nSignalGeneration = nGeneration;
     }
 
-    /* Create peer connection with ICE servers */
     rtcConfiguration config;
-    memset(&config, 0, sizeof(config));
-
     const char *pConfigServers[DIRECTGATE_MAX_ICE_SERVERS];
-    int nConfigServerCount = 0;
-
-    if (pRTC->nIceSrvCount > 0)
-    {
-        for (int i = 0; i < pRTC->nIceSrvCount; i++)
-        {
-            pConfigServers[nConfigServerCount++] = pRTC->sIceServers[i];
-        }
-    }
-
-    if (nConfigServerCount > 0)
-    {
-        config.iceServers = pConfigServers;
-        config.iceServersCount = nConfigServerCount;
-    }
-    else
-    {
-        /* The built-in list is STUN-only and is safe when no ICE service was
-         * configured. Configured pending peers use the same candidate set as
-         * the old proven reconnect path; relay-selected pairs are rejected
-         * before promotion. */
-        config.iceServers = g_pIceServers;
-        config.iceServersCount = (int)XARR_SIZE(g_pIceServers);
-    }
+    DirectGate_WebRTC_InitConfig(pRTC, &config, pConfigServers, bPending);
 
     int nPC = rtcCreatePeerConnection(&config);
     if (nPC < 0)
@@ -2392,8 +2449,16 @@ XSTATUS DirectGate_WebRTC_HandleOffer(directgate_webrtc_t *pRTC, const char *pSd
         return XSTDERR;
     }
 
+    /* What an earlier peer still held back goes out now, and this one's waits, unless the offer has it all */
+    DirectGate_WebRTC_ReleaseCandidates(pRTC);
     if (bPending) pRTC->nPendingPeerConnectionID = nPC;
     else pRTC->nPeerConnectionID = nPC;
+
+    if (!DirectGate_WebRTC_IsReflexiveCandidate(pSdp))
+    {
+        pRTC->nAwaitReflexivePC = nPC;
+        pRTC->nHeldIceDueMs = XTime_GetMonoMs() + DIRECTGATE_RTC_HELD_ICE_MS;
+    }
 
     xlogn("Created WebRTC peer connection: pc(%d), dc(%d), iceServers(%d), pending(%d)",
         nPC, bPending ? pRTC->nPendingDataChannelID : DirectGate_WebRTC_GetDC(pRTC),
@@ -2508,7 +2573,7 @@ XSTATUS DirectGate_WebRTC_HandleIceCandidate(directgate_webrtc_t *pRTC,
 
     /* Use DIRECTGATE_RTC_DEFAULT_MID as fallback when sdpMid is NULL or empty */
     const char *pUseMid = xstrused(pMid) ? pMid : DIRECTGATE_RTC_DEFAULT_MID;
-    int nRet = rtcAddRemoteCandidate(nTargetPC, pCandidate, pUseMid);
+    int nRet = DirectGate_WebRTC_AddCandidate(pRTC, nTargetPC, pCandidate, pUseMid);
     if (nRet < 0)
     {
         xloge("Failed to add remote ICE candidate: pc(%d), dc(%d), ret(%d), mid(%s)",

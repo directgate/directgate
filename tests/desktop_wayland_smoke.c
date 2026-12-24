@@ -322,8 +322,11 @@ static int test_streaming(void)
     emit_state(pStream, PW_STREAM_STATE_UNCONNECTED, NULL);
     tick(NULL);
     CHECK(status_is("error") && g_sent.nErrors == 1 && pDesktop->bWaylandLost, "a screen taken back ends the stream");
-    tick(NULL);
-    CHECK(g_sent.nErrors == 1, "once");
+    int nSaid = g_sent.nStatuses;
+    for (int i = 0; i < 10; i++) tick(NULL);
+    CHECK(g_sent.nErrors == 1 && g_sent.nStatuses == nSaid, "once, not again on every tick after it");
+    CHECK(control("{\"action\":\"set-preset\",\"preset\":\"quality\"}") == XAPI_CONTINUE && status_is("error") &&
+          g_sent.nStatuses == nSaid + 1, "and a preset changed later does not bring it back");
 
     DirectGate_Desktop_Clear(pDesktop);
     compositor_stop();
@@ -478,6 +481,19 @@ static int ends_with_reason(buffer_t *pFrame, const char *pWhy)
     }
 
     return status_is("error") && strstr(DirectGate_Desktop_GetReason(&g_session.desktop), pWhy) != NULL;
+}
+
+/* The end of a stream is said once. A setting that changes after it is answered with the same reason, never with
+   "streaming", which would leave the viewer a frozen picture and nothing that explains it. */
+static int stays_ended(const char *pWhy)
+{
+    int nSaid = g_sent.nStatuses;
+    for (int i = 0; i < 10; i++) tick(NULL);
+    if (g_sent.nStatuses != nSaid) return 0;
+
+    g_sent.sStatus[0] = '\0';
+    if (control("{\"action\":\"set-preset\",\"preset\":\"quality\"}") != XAPI_CONTINUE) return 0;
+    return status_is("error") && strstr(g_sent.sLastStatus, pWhy) != NULL;
 }
 
 static int test_gpu(void)
@@ -713,6 +729,14 @@ static int no_encoder_left(void)
     buffer_t frame;
     buffer_mapped(&frame, 0, 0, 1, sizeof(frame.pixels));
     CHECK(ends_with_reason(&frame, "DIRECTGATE_OPENH264_LIB"), "and with no encoder left the session ends, saying why");
+    CHECK(stays_ended("DIRECTGATE_OPENH264_LIB"), "once, whatever else changes");
+
+    /* The encoder comes back: picking the screen again starts a new stream */
+    fake_av_set(&fake_av()->nFailMaps, 0);
+    fake_av_set_encoder(0, "h264_vaapi");
+    CHECK(control("{\"action\":\"select-monitor\",\"monitorId\":\"wayland-31\"}") == XAPI_CONTINUE &&
+          status_is("streaming"), "picking the screen again starts over");
+    CHECK(stream_until(g_sent.nEncoded + 3, &frame) && status_is("streaming"), "and frames go out again");
 
     DirectGate_Desktop_Clear(&g_session.desktop);
     compositor_stop();

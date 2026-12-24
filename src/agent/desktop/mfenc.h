@@ -117,13 +117,15 @@ const char* DirectGate_MFEnc_Describe(const directgate_mfenc_t *pEncoder);
  * the encoder did not attach them itself. Returns XSTDOK when pOut holds a
  * frame, XSTDNON when the encoder buffered the input without producing
  * output yet, XSTDERR on encoder failure. *pKeyframe is set when the
- * output is an intra frame. */
+ * output is an intra frame. The frame in pOut can be an older one the encoder
+ * had not given back yet: *pOutPtsUs is the timestamp it was submitted with. */
 int DirectGate_MFEnc_Encode(directgate_mfenc_t *pEncoder,
                             const uint8_t *pNV12,
                             uint64_t nPtsUs,
                             xbool_t bForceKeyframe,
                             xbyte_buffer_t *pOut,
-                            xbool_t *pKeyframe);
+                            xbool_t *pKeyframe,
+                            uint64_t *pOutPtsUs);
 
 /* Collects an access unit the encoder is still holding, without feeding it a
  * new frame. Media Foundation encoders hand output back only when asked, and
@@ -137,6 +139,12 @@ int DirectGate_MFEnc_Drain(directgate_mfenc_t *pEncoder,
                            xbyte_buffer_t *pOut,
                            xbool_t *pKeyframe,
                            uint64_t *pPtsUs);
+
+/* True while an asynchronous encoder holds a frame it has not given back.
+ * Encode waits for its frame only so long, and one that comes late is handed
+ * out in place of the next one, that one in place of the one after, and so on:
+ * the stream then stays a frame behind until something calls Drain. */
+xbool_t DirectGate_MFEnc_IsBehind(const directgate_mfenc_t *pEncoder);
 
 /* Applies bitrate/GOP updates that do not change the encode dimensions.
  * A dimension change requires Destroy + Create by the caller. */

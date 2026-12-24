@@ -29,6 +29,10 @@
 #include <mach-o/dyld.h>
 #endif
 
+#ifdef _WIN32
+#include <dpapi.h>  /* CryptProtectMemory */
+#endif
+
 XSTATUS DirectGate_CreateNotifyPair(XSOCKET pFds[2])
 {
     XCHECK((pFds != NULL), XSTDERR);
@@ -400,6 +404,18 @@ static xbool_t DirectGate_BuildPrivateSecAttrs(SECURITY_ATTRIBUTES *pSecAttrs,
     return XTRUE;
 }
 
+xbool_t DirectGate_GuardMemory(void *pData, size_t nLength, xbool_t bGuard)
+{
+    XCHECK((pData != NULL), XFALSE);
+    XCHECK((nLength > 0 && nLength % CRYPTPROTECTMEMORY_BLOCK_SIZE == 0), XFALSE);
+
+    BOOL bDone = bGuard ? CryptProtectMemory(pData, (DWORD)nLength, CRYPTPROTECTMEMORY_SAME_PROCESS) :
+                          CryptUnprotectMemory(pData, (DWORD)nLength, CRYPTPROTECTMEMORY_SAME_PROCESS);
+
+    if (!bDone) xloge("Failed to %s memory: bytes(%zu), error(%lu)", bGuard ? "protect" : "unprotect", nLength, GetLastError());
+    return bDone ? XTRUE : XFALSE;
+}
+
 xbool_t DirectGate_EnsurePrivateFileParent(const char *pPath)
 {
     XCHECK((xstrused(pPath)), XFALSE);
@@ -589,6 +605,14 @@ void DirectGate_SetPrivateFileGrantee(const char *pAccount)
     (void)pAccount;
 }
 
+xbool_t DirectGate_GuardMemory(void *pData, size_t nLength, xbool_t bGuard)
+{
+    (void)bGuard;
+    XCHECK((pData != NULL), XFALSE);
+    XCHECK((nLength > 0), XFALSE);
+    return XTRUE;
+}
+
 xbool_t DirectGate_EnsurePrivateFileParent(const char *pPath)
 {
     XCHECK((xstrused(pPath)), XFALSE);
@@ -654,13 +678,18 @@ xbool_t DirectGate_WritePrivateFile(const char *pPath, const uint8_t *pData, siz
     int nTempLen = snprintf(sTempPath, sizeof(sTempPath), "%s.tmp.XXXXXX", pPath);
     if (nTempLen < 0 || (size_t)nTempLen >= sizeof(sTempPath)) return XFALSE;
 
-    /* mkstemp automatically creates file with 0600 permissions.
-       Then we anyway set it to 0600 for defense in depth. */
+    /* Created with 0600 permissions, which are set below anyway for defense in depth. The agent writes on a
+       thread while its event loop forks shells, so where it can, the file is never open without FD_CLOEXEC. */
+#ifdef __linux__
+    int nFd = mkostemp(sTempPath, O_CLOEXEC);
+    if (nFd < 0) return XFALSE;
+#else
     int nFd = mkstemp(sTempPath);
     if (nFd < 0) return XFALSE;
 
     int nFdFlags = fcntl(nFd, F_GETFD);
     if (nFdFlags >= 0) (void)fcntl(nFd, F_SETFD, nFdFlags | FD_CLOEXEC);
+#endif
 
     if (fchmod(nFd, 0600) != 0)
     {

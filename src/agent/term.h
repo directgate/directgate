@@ -116,6 +116,10 @@ xbool_t DirectGate_Term_IsRunning(const directgate_term_t *pTerm);
 void DirectGate_Term_RequestStop(directgate_term_t *pTerm);
 void DirectGate_Term_Shutdown(directgate_term_t *pTerm, xbool_t bCloseFd);
 
+/* The relay link the shell's output falls back to, and the id it goes out under. Both are the session's and change
+ * under a running shell: NULL while the session is detached, as the link it had is freed with its connection. */
+void DirectGate_Term_SetLink(directgate_term_t *pTerm, xapi_session_t *pWsSession, uint32_t nSessionId);
+
 void DirectGate_Term_AttachEvent(directgate_term_t *pTerm, xapi_session_t *pPTYSession);
 void DirectGate_Term_DetachEvent(directgate_term_t *pTerm);
 

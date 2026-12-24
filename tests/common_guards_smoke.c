@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "src/common/auth.h"
+#include "src/common/common.h"
 #include "src/common/e2e.h"
 #include "src/common/hkdf.h"
 #include "src/common/logger.h"
@@ -149,9 +150,28 @@ static int check_auth_and_log(void)
     return 0;
 }
 
+/* A guarded secret reads back as it was, and there is nothing to guard without data. What Windows makes of it in
+   between is its own; here the process is closed instead, and the data stays as it is. */
+static int check_guard_memory(void)
+{
+    uint8_t secret[32], copy[32];
+    for (size_t i = 0; i < sizeof(secret); i++) secret[i] = (uint8_t)(i + 1);
+    memcpy(copy, secret, sizeof(copy));
+
+    CHECK(DirectGate_GuardMemory(copy, sizeof(copy), XTRUE), "a secret should be guarded");
+#ifdef _WIN32
+    CHECK(memcmp(copy, secret, sizeof(copy)), "and not be readable where it lies");
+#endif
+    CHECK(DirectGate_GuardMemory(copy, sizeof(copy), XFALSE) && !memcmp(copy, secret, sizeof(copy)), "and read back whole");
+    CHECK(!DirectGate_GuardMemory(NULL, sizeof(copy), XTRUE) && !DirectGate_GuardMemory(copy, 0, XTRUE),
+        "guarding needs something to guard");
+    return 0;
+}
+
 int main(void)
 {
     if (check_crypto()) return 1;
+    if (check_guard_memory()) return 1;
     if (check_auth_and_log()) return 1;
 
     puts("common_guards_smoke: OK");

@@ -248,6 +248,13 @@ typedef struct directgate_desktop_ {
     void *pFakeKey;
     void *pDisplay;
     void *pXtst;
+    /* X11: set by Xlib's exit handler when the connection above is lost, from
+     * whichever call noticed. The next tick closes it and ends the stream. */
+    uint32_t nDisplayLost;
+    /* The stream has ended with an error the viewer has been told about. The
+     * tick has nothing to do, and a changed setting does not report a stream,
+     * until another one is started. */
+    xbool_t bStreamEnded;
     /* One-shot: the raw capture path cannot work on a Wayland session, and
      * the tick would otherwise report that every frame for the rest of it. */
     xbool_t bWarnedWaylandRaw;
@@ -328,13 +335,21 @@ int DirectGate_Desktop_HandleControl(directgate_session_t *pSession,
                                      const uint8_t *pPayload,
                                      size_t nPayloadLength);
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 /* Releases every key the session still holds on the host - X server keycodes
  * on Xorg, portal keysyms on Wayland. Must run while the display connection
  * or the portal session is still open, or the keys stay latched for everyone
  * else on that machine. */
 void DirectGate_Desktop_ReleaseHeldKeys(directgate_desktop_t *pDesktop);
 
+/* The same for the pointer buttons as well, on the same terms: what a session
+ * does when it ends. A viewer that lost its connection in the middle of a drag
+ * or with a modifier down never sends the release, and says nothing of it when
+ * it connects again. */
+void DirectGate_Desktop_ReleaseHeldInput(directgate_desktop_t *pDesktop);
+#endif
+
+#if defined(__linux__)
 /* Lets go of keys that are still down after a long silence, and reports
  * whether it decided they were stuck. Called every tick; a no-op unless
  * something is held. */

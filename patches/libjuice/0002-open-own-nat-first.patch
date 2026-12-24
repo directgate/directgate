@@ -1,0 +1,815 @@
+Open this side's NATs before the peer's packets reach them
+
+Made against libjuice v1.7.6 (9924b454794e00237192c799b7d07d9c7b00af2e), the version
+agent/libdatachannel pins, on top of 0001-follow-nat-rebinding.patch, which changes other lines.
+DirectGate applies it to agent/libdatachannel/deps/libjuice when the agent is configured
+(agent/cmake/patches.cmake); agent/patches/README.md says how to bring it up to date when
+libjuice moves.
+
+Many NATs, a Linux router among them, keep the port of a mapping for every peer, unless a packet
+from the peer gets there before this side has sent anything to that peer. The router then takes
+the packet for its own, and gives this side's later packets to that peer another port, one the
+peer has never heard of. Hole punching fails, and the session stays on TURN.
+
+Which NAT is hit first depended on when each side learned the other's candidate, and on where
+the first check fell among the requests to the STUN and TURN servers, 50 ms apart
+(STUN_PACING_TIME). With such a NAT on both sides, one of them always lost.
+
+Now the controlled agent sends its first request to a remote server reflexive candidate as soon
+as it learns it, with a TTL (NAT_OPENING_TTL) that gets the packet out through the NATs on its
+own side and dies long before the peer's. Its NATs then expect the peer, and the peer's have seen
+nothing. The controlled agent's first request with a full TTL goes when the peer's check has
+arrived, at once rather than STUN_PACING_TIME later, or as the first retransmission (500 ms).
+
+The relayed pair to the same candidate waits in the same way, with the permission for the peer
+already asked from the TURN server. Its request would reach the peer's NAT too, and a Linux
+router that had to move the port for the TURN server's packets moves it for the direct pair too.
+
+The controlling agent sends its direct check to a server reflexive candidate at once, not behind
+the other checks: with the peer's NATs open, it is the one that brings the direct pair up.
+
+A pair that comes when another one is already nominated is not checked, as before, but its NATs
+are opened, since the peer may nominate it. test/opening.c connects two agents through NATs that
+keep count of who was first.
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 03fa66580390711ecfa1bbd253565c4ac1301554..5d88d547dbc751e88f9b19a86679cd23688279d4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -75,6 +75,7 @@ set(TESTS_SOURCES
+     ${CMAKE_CURRENT_SOURCE_DIR}/test/stun-unhandled-unhandle.c
+     ${CMAKE_CURRENT_SOURCE_DIR}/test/stun.c
+     ${CMAKE_CURRENT_SOURCE_DIR}/test/gathering.c
++    ${CMAKE_CURRENT_SOURCE_DIR}/test/opening.c
+     ${CMAKE_CURRENT_SOURCE_DIR}/test/remote-description.c
+     ${CMAKE_CURRENT_SOURCE_DIR}/test/connectivity.c
+     ${CMAKE_CURRENT_SOURCE_DIR}/test/turn.c
+diff --git a/src/agent.c b/src/agent.c
+index 85f88375a66277be7a69326318adf75341882a84..62c6e3e4801e79dfc3e4bfe93678480a7b43a112 100644
+--- a/src/agent.c
++++ b/src/agent.c
+@@ -1625,6 +1625,11 @@ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
+ 			pair->state = ICE_CANDIDATE_PAIR_STATE_PENDING;
+ 			entry->state = AGENT_STUN_ENTRY_STATE_PENDING;
+ 			agent_arm_transmission(agent, entry, STUN_PACING_TIME);
++			if (entry->nat_opened) {
++				// The peer's request got through, the one kept back for it can go now
++				entry->nat_opened = false;
++				entry->next_transmission = current_timestamp();
++			}
+ 		}
+ 		break;
+ 	}
+@@ -1894,7 +1899,8 @@ int agent_send_stun_binding(juice_agent_t *agent, agent_stun_entry_t *entry, stu
+ 	}
+ 
+ 	// Direct send
+-	int ret = agent_direct_send(agent, &entry->record, buffer, size, 0);
++	int ret = entry->ttl ? conn_send_ttl(agent, &entry->record, buffer, size, entry->ttl)
++	                     : agent_direct_send(agent, &entry->record, buffer, size, 0);
+ 	if (ret < 0) {
+ 		if (ret == -SENETUNREACH)
+ 			JLOG_INFO("STUN binding failed: Network unreachable");
+@@ -2613,6 +2619,9 @@ int agent_add_candidate_pair(juice_agent_t *agent, ice_candidate_t *local, // lo
+ 	    (!agent->selected_pair || !agent->selected_pair->nominated)) {
+ 		JLOG_VERBOSE("Unfreezing the new candidate pair");
+ 		agent_unfreeze_candidate_pair(agent, pos);
++	} else if (*agent->remote.ice_ufrag != '\0') {
++		// The peer may still check it and nominate it in place of the selected one
++		agent_open_nat(agent, agent->entries + agent->entries_count - 1);
+ 	}
+ 
+ 	return 0;
+@@ -2636,6 +2645,40 @@ int agent_add_candidate_pairs_for_remote(juice_agent_t *agent, ice_candidate_t *
+ 	return 0;
+ }
+ 
++// Many NATs keep a mapping's port towards every peer, unless the peer's packet gets there before
++// this side has sent anything to it: a Linux router takes such a packet for its own, and gives
++// this side's packets to that peer another port, one the peer has never heard of. Each side
++// starts checking when the other's candidate reaches it, so which NAT is hit first is a race,
++// and where both NATs are like that, one of them always loses it.
++// The controlled agent therefore sends its first request with a TTL that gets it through the
++// NATs on its own side and no further: they expect the peer now, and the peer's NATs have seen
++// nothing. The controlling agent sends as usual. The controlled one's first request with a full
++// TTL is the one the peer's check triggers, or the first retransmission. A peer closer than the
++// TTL gets this one, as an ordinary request.
++// A request through the TURN server would reach the peer's NAT all the same, and a Linux router
++// gives the port it had to move the TURN server's packets to, to the direct pair as well. So a
++// relayed pair waits for the peer's check too, with only the permission for the peer in place.
++bool agent_open_nat(juice_agent_t *agent, agent_stun_entry_t *entry) {
++	if (agent->mode != AGENT_MODE_CONTROLLED || entry_is_tcp(entry) ||
++	    entry->pair->remote->type != ICE_CANDIDATE_TYPE_SERVER_REFLEXIVE ||
++	    entry->record.addr.ss_family != AF_INET)
++		return false;
++
++	int ret;
++	if (entry->relay_entry) {
++		// The TURN server is the one to let the peer in, and tells the peer nothing about it
++		ret =
++		    agent_send_turn_create_permission_request(agent, entry->relay_entry, &entry->record, 0);
++	} else {
++		JLOG_DEBUG("Opening the NATs on this side towards the remote candidate");
++		entry->ttl = NAT_OPENING_TTL;
++		ret = agent_send_stun_binding(agent, entry, STUN_CLASS_REQUEST, 0, NULL, NULL);
++		entry->ttl = 0;
++	}
++	entry->nat_opened = ret == 0;
++	return entry->nat_opened;
++}
++
+ int agent_unfreeze_candidate_pair(juice_agent_t *agent, ice_candidate_pair_t *pair) {
+ 	if (pair->state != ICE_CANDIDATE_PAIR_STATE_FROZEN)
+ 		return 0;
+@@ -2645,7 +2688,15 @@ int agent_unfreeze_candidate_pair(juice_agent_t *agent, ice_candidate_pair_t *pa
+ 		if (entry->pair == pair) {
+ 			pair->state = ICE_CANDIDATE_PAIR_STATE_PENDING;
+ 			entry->state = AGENT_STUN_ENTRY_STATE_PENDING;
+-			agent_arm_transmission(agent, entry, 0); // transmit now
++			if (agent_open_nat(agent, entry)) {
++				agent_arm_transmission(agent, entry, MIN_STUN_RETRANSMISSION_TIMEOUT);
++			} else {
++				agent_arm_transmission(agent, entry, 0); // transmit now
++				// Not behind the relayed pairs and the servers, a direct pair is to come up first
++				if (!entry->relay_entry &&
++				    pair->remote->type == ICE_CANDIDATE_TYPE_SERVER_REFLEXIVE)
++					entry->next_transmission = current_timestamp();
++			}
+ 			return 0;
+ 		}
+ 	}
+diff --git a/src/agent.h b/src/agent.h
+index b754915c9f829e78b48a93ce054c065ee488d2c0..cce1ebb032ce17a444a033ab276c0418032e0bce 100644
+--- a/src/agent.h
++++ b/src/agent.h
+@@ -33,6 +33,9 @@
+ // characteristics of the associated data.
+ #define STUN_PACING_TIME 50 // msecs
+ 
++// TTL of the request that opens the NATs on this agent's side, see agent_open_nat()
++#define NAT_OPENING_TTL 4
++
+ // RFC 8445: Agents SHOULD use a Tr value of 15 seconds. Agents MAY use a bigger value but MUST NOT
+ // use a value smaller than 15 seconds.
+ #define STUN_KEEPALIVE_PERIOD 15000 // msecs
+@@ -122,6 +125,8 @@ typedef struct agent_stun_entry {
+ 	timediff_t retransmission_timeout;
+ 	int retransmissions;
+ 	bool transaction_id_expired;
++	int ttl;         // of the request being sent, 0 for the socket's own
++	bool nat_opened; // this side's NATs expect the peer, whose own have seen no request yet
+ 	tcp_state_t tcp_state;
+ 
+ 	// TURN
+@@ -233,6 +238,7 @@ int agent_add_local_tcp_active_candidate(juice_agent_t *agent, addr_record_t *re
+ int agent_add_candidate_pair(juice_agent_t *agent, ice_candidate_t *local,
+                              ice_candidate_t *remote); // local may be NULL
+ int agent_add_candidate_pairs_for_remote(juice_agent_t *agent, ice_candidate_t *remote);
++bool agent_open_nat(juice_agent_t *agent, agent_stun_entry_t *entry);
+ int agent_unfreeze_candidate_pair(juice_agent_t *agent, ice_candidate_pair_t *pair);
+ 
+ void agent_arm_keepalive(juice_agent_t *agent, agent_stun_entry_t *entry);
+diff --git a/src/conn.c b/src/conn.c
+index 831d2d5c0306c2131eb9e1202971e33ca545b6ef..eccf834c151b39ebf0c1e85faf255c91af743eab 100644
+--- a/src/conn.c
++++ b/src/conn.c
+@@ -22,13 +22,13 @@
+ 
+ static conn_mode_entry_t mode_entries[MODE_ENTRIES_SIZE] = {
+     {conn_poll_registry_init, conn_poll_registry_cleanup, conn_poll_init, conn_poll_cleanup,
+-     conn_poll_lock, conn_poll_unlock, conn_poll_interrupt, conn_poll_send, conn_poll_tcp_connect, conn_poll_get_addrs,
++     conn_poll_lock, conn_poll_unlock, conn_poll_interrupt, conn_poll_send, conn_poll_send_ttl, conn_poll_tcp_connect, conn_poll_get_addrs,
+      NULL, NULL, NULL, MUTEX_INITIALIZER, NULL},
+     {conn_mux_registry_init, conn_mux_registry_cleanup, conn_mux_init, conn_mux_cleanup,
+-     conn_mux_lock, conn_mux_unlock, conn_mux_interrupt, conn_mux_send, NULL, conn_mux_get_addrs,
++     conn_mux_lock, conn_mux_unlock, conn_mux_interrupt, conn_mux_send, conn_mux_send_ttl, NULL, conn_mux_get_addrs,
+      conn_mux_listen, conn_mux_get_registry, conn_mux_can_release_registry, MUTEX_INITIALIZER, NULL},
+     {NULL, NULL, conn_thread_init, conn_thread_cleanup,
+-     conn_thread_lock, conn_thread_unlock, conn_thread_interrupt, conn_thread_send, NULL, conn_thread_get_addrs,
++     conn_thread_lock, conn_thread_unlock, conn_thread_interrupt, conn_thread_send, conn_thread_send_ttl, NULL, conn_thread_get_addrs,
+      NULL, NULL, NULL, MUTEX_INITIALIZER, NULL}
+ };
+ 
+@@ -250,6 +250,14 @@ int conn_send(juice_agent_t *agent, const addr_record_t *dst, const char *data,
+ 	return get_agent_mode_entry(agent)->send_func(agent, dst, data, size, ds);
+ }
+ 
++int conn_send_ttl(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
++                  int ttl) {
++	if (!agent->conn_impl)
++		return -1;
++
++	return get_agent_mode_entry(agent)->send_ttl_func(agent, dst, data, size, ttl);
++}
++
+ void conn_tcp_connect(juice_agent_t *agent, const addr_record_t *dst) {
+ 	if (!agent->conn_impl)
+ 		return;
+diff --git a/src/conn.h b/src/conn.h
+index 7ad62058bc3bfc81e1d368f7cf7b75be6cf817c7..8a74ee5fb92be3fdad952448290730b986ec9e9b 100644
+--- a/src/conn.h
++++ b/src/conn.h
+@@ -44,6 +44,8 @@ typedef struct conn_mode_entry {
+ 	int (*interrupt_func)(juice_agent_t *agent);
+ 	int (*send_func)(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
+ 	                 int ds);
++	int (*send_ttl_func)(juice_agent_t *agent, const addr_record_t *dst, const char *data,
++	                     size_t size, int ttl);
+ 	void (*tcp_connect_func)(juice_agent_t *agent, const addr_record_t *dst);
+ 	int (*get_addrs_func)(juice_agent_t *agent, addr_record_t *records, size_t size);
+ 	int (*mux_listen_func)(conn_registry_t *registry, juice_cb_mux_incoming_t cb, void *user_ptr);
+@@ -61,6 +63,8 @@ void conn_unlock(juice_agent_t *agent);
+ int conn_interrupt(juice_agent_t *agent);
+ int conn_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
+               int ds);
++int conn_send_ttl(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
++                  int ttl);
+ void conn_tcp_connect(juice_agent_t *agent, const addr_record_t *dst);
+ int conn_get_addrs(juice_agent_t *agent, addr_record_t *records, size_t size);
+ 
+diff --git a/src/conn_mux.c b/src/conn_mux.c
+index b776f5131078b44f489ede95513379639a81d207..22047f4330ba0021ba290fd7ff5702788ed880ad 100644
+--- a/src/conn_mux.c
++++ b/src/conn_mux.c
+@@ -650,6 +650,17 @@ int conn_mux_send(juice_agent_t *agent, const addr_record_t *dst, const char *da
+ 	return ret;
+ }
+ 
++int conn_mux_send_ttl(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
++                      int ttl) {
++	conn_impl_t *conn_impl = agent->conn_impl;
++	registry_impl_t *registry_impl = conn_impl->registry->impl;
++
++	mutex_lock(&registry_impl->send_mutex);
++	int ret = udp_sendto_ttl(registry_impl->sock, registry_impl->sock_family, data, size, dst, ttl);
++	mutex_unlock(&registry_impl->send_mutex);
++	return ret;
++}
++
+ int conn_mux_get_addrs(juice_agent_t *agent, addr_record_t *records, size_t size) {
+ 	conn_impl_t *conn_impl = agent->conn_impl;
+ 	registry_impl_t *registry_impl = conn_impl->registry->impl;
+diff --git a/src/conn_mux.h b/src/conn_mux.h
+index bfd65010f087363bda4014029acef49b4a3effcb..53fa8e9b3f3afd133ea2fa49aee237285840fc45 100644
+--- a/src/conn_mux.h
++++ b/src/conn_mux.h
+@@ -28,6 +28,8 @@ int conn_mux_interrupt_registry(conn_registry_t *registry);
+ int conn_mux_interrupt(juice_agent_t *agent);
+ int conn_mux_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
+                         int ds);
++int conn_mux_send_ttl(juice_agent_t *agent, const addr_record_t *dst, const char *data,
++                      size_t size, int ttl);
+ int conn_mux_get_addrs(juice_agent_t *agent, addr_record_t *records, size_t size);
+ int conn_mux_listen(conn_registry_t *registry, juice_cb_mux_incoming_t cb, void *user_ptr);
+ conn_registry_t *conn_mux_get_registry(udp_socket_config_t *config);
+diff --git a/src/conn_poll.c b/src/conn_poll.c
+index 4bb5ee3f1cb2cd52a6df9815c000f99002db99bc..6f62dec8ebe9aaf1d0a6438352b94d54482789c2 100644
+--- a/src/conn_poll.c
++++ b/src/conn_poll.c
+@@ -658,6 +658,16 @@ int conn_poll_send(juice_agent_t *agent, const addr_record_t *dst, const char *d
+ 	return ret;
+ }
+ 
++int conn_poll_send_ttl(juice_agent_t *agent, const addr_record_t *dst, const char *data,
++                       size_t size, int ttl) {
++	conn_impl_t *conn_impl = agent->conn_impl;
++
++	mutex_lock(&conn_impl->send_mutex);
++	int ret = udp_sendto_ttl(conn_impl->udp_sock, conn_impl->udp_family, data, size, dst, ttl);
++	mutex_unlock(&conn_impl->send_mutex);
++	return ret;
++}
++
+ void conn_poll_tcp_connect(juice_agent_t *agent, const addr_record_t *dst) {
+ 	conn_impl_t *conn_impl = agent->conn_impl;
+ 
+diff --git a/src/conn_poll.h b/src/conn_poll.h
+index b8500893331f0768f389ecf5e42ed21161ac9f4f..cb3594d096e54385ddc5bba82b7ee2a1987aa2c2 100644
+--- a/src/conn_poll.h
++++ b/src/conn_poll.h
+@@ -27,6 +27,8 @@ void conn_poll_unlock(juice_agent_t *agent);
+ int conn_poll_interrupt(juice_agent_t *agent);
+ int conn_poll_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
+                         int ds);
++int conn_poll_send_ttl(juice_agent_t *agent, const addr_record_t *dst, const char *data,
++                       size_t size, int ttl);
+ void conn_poll_tcp_connect(juice_agent_t *agent, const addr_record_t *dst);
+ int conn_poll_get_addrs(juice_agent_t *agent, addr_record_t *records, size_t size);
+ 
+diff --git a/src/conn_thread.c b/src/conn_thread.c
+index df7ade318860c7a09c7470be9b8b72b509189936..12bf5def673a98a29f8d90fac3042dbfa74a3831 100644
+--- a/src/conn_thread.c
++++ b/src/conn_thread.c
+@@ -275,6 +275,16 @@ int conn_thread_send(juice_agent_t *agent, const addr_record_t *dst, const char
+ 	return ret;
+ }
+ 
++int conn_thread_send_ttl(juice_agent_t *agent, const addr_record_t *dst, const char *data,
++                         size_t size, int ttl) {
++	conn_impl_t *conn_impl = agent->conn_impl;
++
++	mutex_lock(&conn_impl->send_mutex);
++	int ret = udp_sendto_ttl(conn_impl->sock, conn_impl->sock_family, data, size, dst, ttl);
++	mutex_unlock(&conn_impl->send_mutex);
++	return ret;
++}
++
+ int conn_thread_get_addrs(juice_agent_t *agent, addr_record_t *records, size_t size) {
+ 	conn_impl_t *conn_impl = agent->conn_impl;
+ 
+diff --git a/src/conn_thread.h b/src/conn_thread.h
+index ceb23a4c511eb9ff67fbd60014916e2974ddf58a..9b95388639133e2f0a73b095740804a5a0913b21 100644
+--- a/src/conn_thread.h
++++ b/src/conn_thread.h
+@@ -27,6 +27,8 @@ void conn_thread_unlock(juice_agent_t *agent);
+ int conn_thread_interrupt(juice_agent_t *agent);
+ int conn_thread_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
+                      int ds);
++int conn_thread_send_ttl(juice_agent_t *agent, const addr_record_t *dst, const char *data,
++                         size_t size, int ttl);
+ int conn_thread_get_addrs(juice_agent_t *agent, addr_record_t *records, size_t size);
+ 
+ #endif
+diff --git a/src/udp.c b/src/udp.c
+index 06dbabca0c585d2a71623c6ef17a60d072438d9f..df8286bcdb248a8f4731023e317e5a2c0aa321c9 100644
+--- a/src/udp.c
++++ b/src/udp.c
+@@ -227,6 +227,42 @@ int udp_sendto_family(socket_t sock, int sock_family, const char *data, size_t s
+ #endif
+ }
+ 
++// On a dual-stack socket the TTL of mapped IPv4 is an IPv4 option, except where the system only
++// lets an IPv6 socket set it along with the hop limit
++static int set_ttl(socket_t sock, bool hops, int ttl) {
++	return hops ? setsockopt(sock, IPPROTO_IPV6, IPV6_UNICAST_HOPS, (const char *)&ttl, sizeof(ttl))
++	            : setsockopt(sock, IPPROTO_IP, IP_TTL, (const char *)&ttl, sizeof(ttl));
++}
++
++static int get_ttl(socket_t sock, bool hops, int *ttl) {
++	socklen_t len = sizeof(*ttl);
++	return hops ? getsockopt(sock, IPPROTO_IPV6, IPV6_UNICAST_HOPS, (char *)ttl, &len)
++	            : getsockopt(sock, IPPROTO_IP, IP_TTL, (char *)ttl, &len);
++}
++
++int udp_sendto_ttl(socket_t sock, int sock_family, const char *data, size_t size,
++                   const addr_record_t *dst, int ttl) {
++	int own = 0;
++	bool hops = false;
++	if (get_ttl(sock, hops, &own) != 0 || set_ttl(sock, hops, ttl) != 0) {
++		hops = true;
++		if (get_ttl(sock, hops, &own) != 0 || set_ttl(sock, hops, ttl) != 0) {
++			int err = sockerrno;
++			JLOG_INFO("Setting the TTL failed, errno=%d", err);
++			return -err;
++		}
++	}
++
++	int ret = udp_sendto_family(sock, sock_family, data, size, dst);
++	if (ret < 0)
++		ret = -sockerrno;
++
++	if (set_ttl(sock, hops, own) != 0)
++		JLOG_ERROR("Setting the TTL back failed, errno=%d", sockerrno);
++
++	return ret;
++}
++
+ int udp_sendto_self(socket_t sock, const char *data, size_t size) {
+ 	addr_record_t local;
+ 	if (udp_get_local_addr(sock, AF_UNSPEC, &local) < 0)
+diff --git a/src/udp.h b/src/udp.h
+index cbce3346d6740c929ce8b159e8102c02b688b31c..00aea2accfb48a84156e7d07ac367926855857c0 100644
+--- a/src/udp.h
++++ b/src/udp.h
+@@ -26,6 +26,9 @@ int udp_sendto(socket_t sock, const char *data, size_t size, const addr_record_t
+ // sock_family is the socket family from udp_get_family(), or AF_UNSPEC to query it on each call
+ int udp_sendto_family(socket_t sock, int sock_family, const char *data, size_t size,
+                       const addr_record_t *dst);
++// Sends with the given IPv4 TTL and puts the socket's own back, returns a negated error on failure
++int udp_sendto_ttl(socket_t sock, int sock_family, const char *data, size_t size,
++                   const addr_record_t *dst, int ttl);
+ int udp_sendto_self(socket_t sock, const char *data, size_t size);
+ int udp_set_diffserv(socket_t sock, int ds);
+ uint16_t udp_get_port(socket_t sock);
+diff --git a/test/main.c b/test/main.c
+index 215683b4fd9cb2075d6049bf28b10af068d64b16..e134674cf6eb14fcc98dc37146d7148a67720428 100644
+--- a/test/main.c
++++ b/test/main.c
+@@ -15,6 +15,7 @@ int test_base64(void);
+ int test_stun(void);
+ int test_remote_description_early_stun(void);
+ int test_connectivity(void);
++int test_opening(void);
+ int test_thread(void);
+ int test_mux(void);
+ int test_notrickle(void);
+@@ -77,6 +78,12 @@ int main(int argc, char **argv) {
+ 		return -1;
+ 	}
+ 
++	printf("\nRunning NAT opening test...\n");
++	if (test_opening()) {
++		fprintf(stderr, "NAT opening test failed\n");
++		return -1;
++	}
++
+ // Disabled as the Open Relay TURN server is unreliable
+ /*
+ 	printf("\nRunning TURN connectivity test...\n");
+diff --git a/test/opening.c b/test/opening.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9760cec4c4d82284364797f48bdf4efca215fc1
+--- /dev/null
++++ b/test/opening.c
+@@ -0,0 +1,392 @@
++/**
++ * Copyright (c) 2026
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
++ */
++
++#include "juice/juice.h"
++
++#include "agent.h"
++#include "conn.h"
++#include "socket.h"
++#include "timestamp.h"
++#include "turn.h"
++
++#include <stdbool.h>
++#include <stdio.h>
++#include <string.h>
++
++#if defined(_WIN32) || !defined(IP_RECVTTL)
++
++int test_opening(void) {
++	printf("Skipped, reading the TTL of a datagram is not supported here\n");
++	return 0;
++}
++
++#else
++
++#define BIND_ADDRESS "127.0.0.1"
++#define BUFFER_SIZE 4096
++#define TIMEOUT 15000 // msecs
++// What gets as far as the other side's NAT was sent with a higher TTL than this
++#define FAR_TTL 8
++
++// The agents are each behind a NAT that keeps the port of its mapping for every peer, unless the
++// peer's packet got there first: the mapping then moves to a port the peer does not know. What
++// happens to a packet depends on what each NAT has seen before it, never on the time.
++typedef struct side {
++	juice_agent_t *agent;
++	socket_t outside; // the outside port of this side's NAT, which is the side's candidate
++	struct sockaddr_storage inside;
++	socklen_t inside_len; // 0 until the agent has sent something out
++	bool moved;           // the peer's packet got to the NAT first
++	int first_ttl;
++	volatile int completed;
++	volatile int failed;
++	volatile int received;
++} side_t;
++
++static side_t controlled;
++static side_t controlling;
++
++static socket_t open_socket(struct sockaddr_in *bound) {
++	socket_t sock = socket(AF_INET, SOCK_DGRAM, 0);
++	if (sock == INVALID_SOCKET)
++		return INVALID_SOCKET;
++
++	memset(bound, 0, sizeof(*bound));
++	bound->sin_family = AF_INET;
++	inet_pton(AF_INET, BIND_ADDRESS, &bound->sin_addr);
++	socklen_t bound_len = sizeof(*bound);
++	int on = 1;
++	if (bind(sock, (struct sockaddr *)bound, sizeof(*bound)) != 0 ||
++	    getsockname(sock, (struct sockaddr *)bound, &bound_len) != 0 ||
++	    setsockopt(sock, IPPROTO_IP, IP_RECVTTL, &on, sizeof(on)) != 0) {
++		closesocket(sock);
++		return INVALID_SOCKET;
++	}
++	return sock;
++}
++
++static void on_state_changed(juice_agent_t *agent, juice_state_t state, void *user_ptr) {
++	side_t *side = user_ptr;
++	printf("State %s: %s\n", side == &controlled ? "controlled" : "controlling",
++	       juice_state_to_string(state));
++	if (state == JUICE_STATE_COMPLETED)
++		side->completed = 1;
++	else if (state == JUICE_STATE_FAILED)
++		side->failed = 1;
++}
++
++static void on_recv(juice_agent_t *agent, const char *data, size_t size, void *user_ptr) {
++	side_t *side = user_ptr;
++	side->received = 1;
++}
++
++static bool create_side(side_t *side, const char *bind_address, struct sockaddr_in *outside) {
++	memset(side, 0, sizeof(*side));
++	side->outside = open_socket(outside);
++
++	juice_config_t config;
++	memset(&config, 0, sizeof(config));
++	config.bind_address = bind_address;
++	config.cb_state_changed = on_state_changed;
++	config.cb_recv = on_recv;
++	config.user_ptr = side;
++	side->agent = juice_create(&config);
++	return side->outside != INVALID_SOCKET && side->agent;
++}
++
++static void destroy_side(side_t *side) {
++	if (side->agent)
++		juice_destroy(side->agent);
++	if (side->outside != INVALID_SOCKET)
++		closesocket(side->outside);
++}
++
++static bool add_candidate(juice_agent_t *agent, const struct sockaddr_in *address) {
++	char candidate[128];
++	snprintf(candidate, sizeof(candidate),
++	         "a=candidate:1 1 UDP 1694498815 %s %hu typ srflx raddr 0.0.0.0 rport 0", BIND_ADDRESS,
++	         (unsigned short)ntohs(address->sin_port));
++	return juice_add_remote_candidate(agent, candidate) == JUICE_ERR_SUCCESS;
++}
++
++// Waits for a datagram, returns its size, or -1 at the deadline
++static int receive(socket_t sock, char *buffer, struct sockaddr_storage *source,
++                   socklen_t *source_len, int *ttl, timestamp_t deadline) {
++	struct pollfd pfd;
++	memset(&pfd, 0, sizeof(pfd));
++	pfd.fd = sock;
++	pfd.events = POLLIN;
++	timediff_t left = deadline - current_timestamp();
++	if (poll(&pfd, 1, left > 0 ? (int)left : 0) <= 0)
++		return -1;
++
++	char control[256];
++	struct iovec iov = {buffer, BUFFER_SIZE};
++	struct msghdr msg;
++	memset(&msg, 0, sizeof(msg));
++	msg.msg_name = source;
++	msg.msg_namelen = sizeof(*source);
++	msg.msg_iov = &iov;
++	msg.msg_iovlen = 1;
++	msg.msg_control = control;
++	msg.msg_controllen = sizeof(control);
++	int size = (int)recvmsg(sock, &msg, 0);
++	*source_len = msg.msg_namelen;
++
++	*ttl = -1;
++	for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
++		if (cmsg->cmsg_level != IPPROTO_IP ||
++		    (cmsg->cmsg_type != IP_TTL && cmsg->cmsg_type != IP_RECVTTL))
++			continue;
++		if (cmsg->cmsg_len >= CMSG_LEN(sizeof(int)))
++			memcpy(ttl, CMSG_DATA(cmsg), sizeof(int));
++		else
++			*ttl = *(unsigned char *)CMSG_DATA(cmsg);
++	}
++	return size;
++}
++
++// Takes one packet from an agent through its NAT, and through the other side's
++static bool forward(side_t *from, side_t *to, timestamp_t deadline) {
++	char buffer[BUFFER_SIZE];
++	struct sockaddr_storage source;
++	socklen_t source_len;
++	int ttl;
++	int size = receive(to->outside, buffer, &source, &source_len, &ttl, deadline);
++	if (size < 0)
++		return false;
++
++	if (!from->inside_len) {
++		memcpy(&from->inside, &source, source_len);
++		from->inside_len = source_len;
++		from->first_ttl = ttl;
++	}
++
++	// It dies on the way, or comes from a port the other side's NAT knows nothing of
++	if (ttl <= FAR_TTL || from->moved)
++		return true;
++
++	if (!to->inside_len) {
++		printf("A packet got to the NAT of the %s side first\n",
++		       to == &controlled ? "controlled" : "controlling");
++		to->moved = true;
++		return true;
++	}
++
++	sendto(from->outside, buffer, size, 0, (struct sockaddr *)&to->inside, to->inside_len);
++	return true;
++}
++
++static int connect_sides(const struct sockaddr_in *controlled_outside,
++                         const struct sockaddr_in *controlling_outside) {
++	// The agent asking for its local description first is the controlling one
++	char sdp[JUICE_MAX_SDP_STRING_LEN];
++	juice_get_local_description(controlling.agent, sdp, sizeof(sdp));
++	juice_set_remote_description(controlled.agent, sdp);
++	juice_get_local_description(controlled.agent, sdp, sizeof(sdp));
++	juice_set_remote_description(controlling.agent, sdp);
++	juice_gather_candidates(controlling.agent);
++	juice_gather_candidates(controlled.agent);
++
++	// The controlled agent learns the other's candidate first, as the answering side does, and what
++	// it sends then finds nothing expecting it at the other side's NAT
++	timestamp_t deadline = current_timestamp() + TIMEOUT;
++	if (!add_candidate(controlled.agent, controlling_outside) ||
++	    !forward(&controlled, &controlling, deadline)) {
++		fprintf(stderr, "The controlled agent sent nothing to the candidate\n");
++		return -1;
++	}
++	if (!add_candidate(controlling.agent, controlled_outside) ||
++	    !forward(&controlling, &controlled, deadline)) {
++		fprintf(stderr, "The controlling agent sent nothing to the candidate\n");
++		return -1;
++	}
++
++	printf("First TTL: controlled %d, controlling %d\n", controlled.first_ttl,
++	       controlling.first_ttl);
++	if (controlled.moved || controlling.moved || controlled.first_ttl > FAR_TTL ||
++	    controlling.first_ttl <= FAR_TTL) {
++		fprintf(stderr, "One of the NATs was reached before its own side opened it\n");
++		return -1;
++	}
++
++	while (!controlled.received || !controlling.received) {
++		if (current_timestamp() >= deadline || controlled.failed || controlling.failed) {
++			fprintf(stderr, "The agents did not connect\n");
++			return -1;
++		}
++		timestamp_t slice = current_timestamp() + 10;
++		while (forward(&controlled, &controlling, current_timestamp()) ||
++		       forward(&controlling, &controlled, slice))
++			;
++		if (controlled.completed && controlling.completed) {
++			juice_send(controlled.agent, "hello", 5);
++			juice_send(controlling.agent, "hello", 5);
++		}
++	}
++	return 0;
++}
++
++// A candidate that comes when a pair is already nominated is not checked, but the peer may check it
++static int open_late(void) {
++	struct sockaddr_in address;
++	socket_t late = open_socket(&address);
++	if (late == INVALID_SOCKET)
++		return -1;
++
++	char buffer[BUFFER_SIZE];
++	struct sockaddr_storage source;
++	socklen_t source_len;
++	int ttl = -1;
++	bool opened =
++	    add_candidate(controlled.agent, &address) &&
++	    receive(late, buffer, &source, &source_len, &ttl, current_timestamp() + TIMEOUT) > 0;
++	closesocket(late);
++
++	if (!opened || ttl > FAR_TTL) {
++		fprintf(stderr, "The NAT was not opened towards a late candidate: sent(%d), ttl(%d)\n",
++		        opened, ttl);
++		return -1;
++	}
++	return 0;
++}
++
++static int run(const char *bind_address) {
++	struct sockaddr_in controlled_outside, controlling_outside;
++	bool created = create_side(&controlled, bind_address, &controlled_outside);
++	created = create_side(&controlling, bind_address, &controlling_outside) && created;
++
++	int result = -1;
++	if (!created)
++		fprintf(stderr, "Could not create the agents and the NATs\n");
++	else if (connect_sides(&controlled_outside, &controlling_outside) == 0)
++		result = open_late();
++
++	destroy_side(&controlled);
++	destroy_side(&controlling);
++	return result;
++}
++
++// The entry that checks the relayed pair to the only remote candidate, and whether the TURN server
++// lets that candidate in. To be called with the agent locked.
++static agent_stun_entry_t *find_relayed_check(juice_agent_t *agent, bool *permitted) {
++	for (int i = 0; i < agent->entries_count; ++i) {
++		agent_stun_entry_t *entry = agent->entries + i;
++		if (!entry->pair || !entry->relay_entry)
++			continue;
++
++		*permitted = turn_has_permission(&entry->relay_entry->turn->map, &entry->record);
++		return entry;
++	}
++	return NULL;
++}
++
++// A check through the TURN server gets to the peer's NAT too, so it waits for the peer's own, and
++// the TURN server is asked to let the peer in
++static int hold_relayed(juice_agent_t *agent, const struct sockaddr_in *peer) {
++	timestamp_t deadline = current_timestamp() + TIMEOUT;
++	char sdp[JUICE_MAX_SDP_STRING_LEN];
++	juice_set_remote_description(agent, "a=ice-ufrag:peer\r\na=ice-pwd:0123456789012345678901\r\n");
++	juice_gather_candidates(agent);
++	while (juice_get_local_description(agent, sdp, sizeof(sdp)) != 0 || !strstr(sdp, "typ relay")) {
++		if (current_timestamp() >= deadline) {
++			fprintf(stderr, "No relayed candidate\n");
++			return -1;
++		}
++		poll(NULL, 0, 10);
++	}
++
++	timestamp_t added = current_timestamp();
++	if (!add_candidate(agent, peer))
++		return -1;
++
++	bool held = false, asked = false, permitted = false;
++	conn_lock(agent);
++	agent_stun_entry_t *entry = find_relayed_check(agent, &permitted);
++	if (entry) {
++		held = entry->nat_opened &&
++		       entry->next_transmission >= added + MIN_STUN_RETRANSMISSION_TIMEOUT;
++		asked = entry->relay_entry->turn->map.transaction_ids_count > 0;
++	}
++	conn_unlock(agent);
++	if (!held || !asked) {
++		fprintf(stderr, "The relayed check does not wait for the peer's: held(%d), asked(%d)\n",
++		        held, asked);
++		return -1;
++	}
++
++	while (!permitted) {
++		if (current_timestamp() >= deadline) {
++			fprintf(stderr, "The TURN server does not let the peer in\n");
++			return -1;
++		}
++		poll(NULL, 0, 10);
++		conn_lock(agent);
++		find_relayed_check(agent, &permitted);
++		conn_unlock(agent);
++	}
++	return 0;
++}
++
++static int run_relayed(void) {
++	juice_server_credentials_t credentials;
++	memset(&credentials, 0, sizeof(credentials));
++	credentials.username = "opening";
++	credentials.password = "opening";
++
++	juice_server_config_t server_config;
++	memset(&server_config, 0, sizeof(server_config));
++	server_config.credentials = &credentials;
++	server_config.credentials_count = 1;
++	server_config.max_allocations = 4;
++	server_config.bind_address = BIND_ADDRESS;
++	server_config.external_address = BIND_ADDRESS;
++	server_config.realm = "opening";
++	juice_server_t *server = juice_server_create(&server_config);
++
++	juice_turn_server_t turn_server;
++	memset(&turn_server, 0, sizeof(turn_server));
++	turn_server.host = BIND_ADDRESS;
++	turn_server.port = server ? juice_server_get_port(server) : 0;
++	turn_server.username = credentials.username;
++	turn_server.password = credentials.password;
++
++	juice_config_t config;
++	memset(&config, 0, sizeof(config));
++	config.turn_servers = &turn_server;
++	config.turn_servers_count = 1;
++	juice_agent_t *agent = server ? juice_create(&config) : NULL;
++
++	struct sockaddr_in address;
++	socket_t peer = open_socket(&address);
++	int result = -1;
++	if (!agent || peer == INVALID_SOCKET)
++		fprintf(stderr, "Could not create the agent, its TURN server and the peer\n");
++	else
++		result = hold_relayed(agent, &address);
++
++	if (peer != INVALID_SOCKET)
++		closesocket(peer);
++	if (agent)
++		juice_destroy(agent);
++	if (server)
++		juice_server_destroy(server);
++	return result;
++}
++
++// Two agents behind NATs that must see their own side's packet first connect, on an IPv4 socket and
++// on the dual-stack one an agent has by default
++int test_opening(void) {
++	juice_set_log_level(JUICE_LOG_LEVEL_INFO);
++
++	int result = run(BIND_ADDRESS) == 0 && run(NULL) == 0 && run_relayed() == 0 ? 0 : -1;
++	printf(result == 0 ? "Success\n" : "Failure\n");
++	return result;
++}
++
++#endif

@@ -29,6 +29,8 @@ static uint32_t g_nAnswerGeneration;
 static xbool_t g_bOfferFails;
 static xbool_t g_bPendingFails;
 static xbool_t g_bRelay;
+static xbool_t g_bIceMoved;
+static uint64_t g_nRouteMs;
 
 XSTATUS DirectGate_WebRTC_CreateOffer(directgate_webrtc_t *pRTC)
 {
@@ -54,6 +56,15 @@ xbool_t DirectGate_WebRTC_IsRelay(const directgate_webrtc_t *pRTC)
 {
     (void)pRTC;
     return g_bRelay;
+}
+
+/* ICE moved to a direct pair since the last look, which is what a look finds out */
+void DirectGate_WebRTC_Service(directgate_webrtc_t *pRTC, uint64_t nNowMs)
+{
+    (void)pRTC;
+    g_nRouteMs = nNowMs;
+    if (g_bIceMoved) g_bRelay = XFALSE;
+    g_bIceMoved = XFALSE;
 }
 
 xbool_t DirectGate_WebRTC_HasPending(const directgate_webrtc_t *pRTC)
@@ -162,6 +173,7 @@ static void reset(void)
     g_bOfferFails = XFALSE;
     g_bPendingFails = XFALSE;
     g_bRelay = XFALSE;
+    g_bIceMoved = XFALSE;
     g_nReleased = -1;
     g_sAction[0] = '\0';
 }
@@ -366,6 +378,14 @@ static int check_upgrade_schedule(void)
     g_bRelay = XTRUE;
     CHECK(pass(&g_moving, nNowMs + 1) == DIRECTGATE_CHANNEL_NONE && g_ch.nUpgradeDueMs == nNowMs + 1 + 10000,
         "and on TURN again it looks after 10 s");
+
+    /* ICE went over to a direct pair by itself: the pass that would have offered sees it first */
+    g_bIceMoved = XTRUE;
+    int nOffered = g_nPendingOffers;
+    CHECK(pass(&g_moving, nNowMs + 10001) == DIRECTGATE_CHANNEL_NONE && g_nRouteMs == nNowMs + 10001 &&
+        g_nPendingOffers == nOffered && !g_ch.nUpgradeDueMs, "the route is read before anything is decided on it");
+    g_bRelay = XTRUE;
+    CHECK(pass(&g_moving, nNowMs + 1) == DIRECTGATE_CHANNEL_NONE && g_ch.nUpgradeDueMs == nNowMs + 1 + 10000, "TURN once more");
 
     /* A background peer that cannot even be made counts as one looked for */
     g_bPendingFails = XTRUE;

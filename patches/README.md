@@ -8,6 +8,7 @@ repository.
 | Directory   | Applied to | Patch | What it fixes | Upstream |
 |-------------|------------|-------|---------------|----------|
 | `libjuice/` | `libdatachannel/deps/libjuice`     | `0001-follow-nat-rebinding.patch` | A NAT rebinding on the direct route: neither ICE agent followed the flow's move to a new outside port, and the data channel died about 13.6 s later with ICE still `connected` ([webrtc.md](../docs/webrtc.md#fallback)). Adds libjuice's `test/rebinding.c`. | not submitted yet  |
+| `libjuice/` | `libdatachannel/deps/libjuice`     | `0002-open-own-nat-first.patch`   | Sessions that stayed on TURN: whichever side's NAT was reached first by the peer moved its port, as a Linux router does, and hole punching failed. The controlled agent now opens its own NATs with a low TTL before anything reaches the peer's, and keeps its check through TURN back until the peer's arrives ([webrtc.md](../docs/webrtc.md#reaching-a-direct-route)). Adds libjuice's `test/opening.c`. | not submitted yet  |
 
 ## How the build applies them
 
@@ -43,8 +44,9 @@ Every way the agent is built goes through that configure step:
 
 ## What checks them
 
-- `juice_rebinding_smoke` runs libjuice's own `test/rebinding.c`, which the patch adds, against the libjuice the
-  agent links, in every test lane (smoke, sanitizers, valgrind and coverage). Unpatched, both of its cases fail.
+- `juice_rebinding_smoke` and `juice_opening_smoke` run libjuice's own `test/rebinding.c` and `test/opening.c`,
+  which the patches add, against the libjuice the agent links, in every test lane (smoke, sanitizers, valgrind and
+  coverage). Without the patch it belongs to, each of them fails.
 - `patches_smoke` runs `cmake/patches.cmake` against copies of the files the patches change, taken back to the
   original. The copies cover a fresh tree, an already patched one, a CRLF checkout, a tree with changes of its own,
   a tree inside another repository, a copy whose `.git` points at nothing, a tree that is a repository of its own,
@@ -58,10 +60,11 @@ Every way the agent is built goes through that configure step:
 
 ```sh
 cd libdatachannel/deps/libjuice
-git apply -R --ignore-whitespace ../../../patches/libjuice/0001-follow-nat-rebinding.patch
+for p in $(ls -r ../../../patches/libjuice/*.patch); do git apply -R --ignore-whitespace "$p"; done
 ```
 
-With several patches, take them out in reverse order. The next configure applies them again.
+That is all of them, the last one first. A later patch may be made on top of an earlier one, so to take one out,
+take out the ones after it as well. The next configure applies them again.
 
 This runs git in the submodule, so it needs the agent checkout. In a copy of it, where `libjuice/.git` points at
 nothing, give git the build's repository instead:
@@ -74,7 +77,16 @@ Do this when libdatachannel is moved to another commit, which may bring another 
 stops with `... does not apply to ...`.
 
 1. **Take the patches out** of the old checkout first, as above, so that moving the submodule does not run into
-   local changes.
+   local changes. Then have git store what each patch was made against, which step 4 needs from the second patch
+   on. It uses an index of its own and touches no file:
+
+   ```sh
+   cd libdatachannel/deps/libjuice
+   export GIT_INDEX_FILE=/tmp/juice.index
+   git read-tree HEAD
+   for p in ../../../patches/libjuice/*.patch; do git apply --cached --ignore-whitespace "$p"; done
+   unset GIT_INDEX_FILE
+   ```
 2. **Move libdatachannel** and its submodules:
 
    ```sh
@@ -84,10 +96,11 @@ stops with `... does not apply to ...`.
    ```
 
 3. **See whether upstream has the fix.** Read `git -C libdatachannel/deps/libjuice log` since the old commit,
-   and the code the patch changes. If upstream fixed the same thing, delete the patch and its row above. Adjust or
-   drop `juice_rebinding_smoke` in `tests/CMakeLists.txt` if upstream's test is named differently or is missing.
-   Then skip to step 6.
-4. **Apply it with a three-way merge:**
+   and the code the patches change. If upstream fixed the same thing, delete the patch and its row above. Adjust or
+   drop its test (`juice_rebinding_smoke`, `juice_opening_smoke`) in `tests/CMakeLists.txt` if upstream's is named
+   differently or is missing. With no patch left, skip to step 7.
+4. **Apply them with a three-way merge**, one after the other in name order. Do step 6 for a patch before applying
+   the next one:
 
    ```sh
    cd libdatachannel/deps/libjuice
@@ -97,9 +110,10 @@ stops with `... does not apply to ...`.
    The patch is made with `--full-index`, and the old libjuice's objects are still in the submodule, so git can
    merge it and leave conflict markers only where upstream changed the same lines. Resolve them by hand. Keep the
    fix's intent as the patch's description states it, and write it in libjuice's own style (`.clang-format` in
-   libjuice). `--3way` stages what it merges in libjuice's index: `git reset -q` unstages it again, leaving the
-   changes in the working tree.
-5. **Test the result.** Run libjuice's own suite, which includes `test/rebinding.c`:
+   libjuice). `--3way` stages what it merges in libjuice's index, and needs the index to match the files: run
+   `git add -A` once the conflicts are resolved, and `git reset -q` after the last patch, which leaves the changes
+   in the working tree.
+5. **Test the result**, with all the patches in. Run libjuice's own suite, which includes the tests they add:
 
    ```sh
    cmake -S libdatachannel/deps/libjuice -B /tmp/juice-tests && cmake --build /tmp/juice-tests -j
@@ -107,32 +121,40 @@ stops with `... does not apply to ...`.
    ```
 
    Then run the agent's lanes (`tests/run-smoke.sh`, `run-sanitizers.sh`, `run-valgrind.sh`), which run
-   `juice_rebinding_smoke` and `patches_smoke`.
+   `juice_rebinding_smoke`, `juice_opening_smoke` and `patches_smoke`. A change made after this goes into the patch
+   it belongs to with step 6.
 6. **Write the patch back** from the tree, keeping its description and updating its "Made against" line. Before
-   that, check with `git status --short` that the only untracked files in libjuice are the ones the patch adds:
+   that, check with `git status --short` that the only new files in libjuice are the ones the patches add:
 
    ```sh
    cd libdatachannel/deps/libjuice
-   P=../../../patches/libjuice/0001-follow-nat-rebinding.patch
-   {
-       sed '/^diff --git /,$d' "$P"
-       git diff --no-color --no-ext-diff --full-index --src-prefix=a/ --dst-prefix=b/
-       git ls-files --others --exclude-standard | while read -r f; do
-           git diff --no-color --no-ext-diff --full-index --src-prefix=a/ --dst-prefix=b/ --no-index /dev/null "$f"
-       done
+   D=../../../patches/libjuice
+   P=$D/0001-follow-nat-rebinding.patch
+   export GIT_INDEX_FILE=/tmp/juice.index
+   git read-tree HEAD
+   for p in $D/*.patch; do [[ $p < $P ]] && git apply --cached --ignore-whitespace "$p"; done
+   base=$(git write-tree)
+   git add -A
+   for p in $(ls -r $D/*.patch); do [[ $p > $P ]] && git apply --cached -R --ignore-whitespace "$p"; done
+   { sed '/^diff --git /,$d' "$P"
+     git diff --no-color --no-ext-diff --full-index --src-prefix=a/ --dst-prefix=b/ "$base" "$(git write-tree)"
    } > /tmp/patch.new && mv /tmp/patch.new "$P"
+   unset GIT_INDEX_FILE
    ```
 
-   The explicit prefixes and `--no-ext-diff` keep a local git configuration (`diff.noprefix`, an external diff
-   tool) out of the file.
-7. **Check it.** Run `pkg/check.sh` from the superproject and `ctest -R "patches_smoke|juice_rebinding_smoke"`
-   in a configured build directory.
+   This is for bash. The patch is the difference between upstream's tree with the patches before it and the tree as
+   it stands without the patches after it, both made in an index of its own. Leave the last loop out when the later
+   patches are not in the tree yet, as in step 4. The explicit prefixes and `--no-ext-diff` keep a local git
+   configuration (`diff.noprefix`, an external diff tool) out of the file.
+7. **Check it.** Run `pkg/check.sh` from the superproject and `ctest -R "patches_smoke|juice_"` in a
+   configured build directory.
 8. **Commit** `patches/` and the `libdatachannel` pointer in the agent repository, then the agent pointer in the
    superproject. Nothing is committed inside `libdatachannel` or `libjuice`.
 
 ## Adding a patch
 
 Make the change in the library's checkout, test it as in step 5, and write it as in step 6 under the next number
-(`0002-<what>.patch`). Start it with a description: what was wrong, what the patch does, and the upstream commit it
-was made against. Add a row to the table above. Each patch is checked against the tree on its own, so two patches
-in one directory must not change the same lines; extend the existing patch instead.
+(`0003-<what>.patch`), from an empty file with its description: what was wrong, what the patch does, and the
+upstream commit it was made against. Add a row to the table above. Each patch is checked against the tree on its
+own, so two patches in one directory must not change the same lines, nor lines within three of each other; extend
+the existing patch instead.

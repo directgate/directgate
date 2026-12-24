@@ -32,10 +32,17 @@ typedef struct {
     uint16_t nCode;
     char sType[64];           /* Content-Type; empty sends none */
     char sReply[8192];
+    int bKeepOpen;            /* Leave the connection open after an answer; the last word is sConnection's */
+    int bIgnoreNext;          /* Take the next request and never answer it */
+    int bDropReused;          /* Close a connection on its second request, answering nothing */
+    char sConnection[32];     /* Connection header; empty sends none */
+    char sRaw[512];           /* Sent as it is in place of the reply above, unless empty */
 
     /* The last request answered. */
     int nRequests;
+    int nConnections;
     char sUri[256];
+    char sVersion[16];
     char sHost[128];
     char sAuth[2048];
     char sApiKey[256];
@@ -55,6 +62,7 @@ static int fake_https_answer(fake_https_t *pFake, xapi_session_t *pSession)
     XSync_Lock(&pFake->lock);
     pFake->nRequests++;
     fake_https_copy(pFake->sUri, sizeof(pFake->sUri), pRequest->sUri);
+    fake_https_copy(pFake->sVersion, sizeof(pFake->sVersion), pRequest->sVersion);
     fake_https_copy(pFake->sHost, sizeof(pFake->sHost), XHTTP_GetHeader(pRequest, "Host"));
     fake_https_copy(pFake->sAuth, sizeof(pFake->sAuth), XHTTP_GetHeader(pRequest, "Authorization"));
     fake_https_copy(pFake->sApiKey, sizeof(pFake->sApiKey), XHTTP_GetHeader(pRequest, "apikey"));
@@ -67,10 +75,22 @@ static int fake_https_answer(fake_https_t *pFake, xapi_session_t *pSession)
 
     xhttp_t reply;
     int nStatus = XAPI_DISCONNECT;
+    int bIgnored = pFake->bIgnoreNext;
+    int bDropped = pFake->bDropReused && pSession->pSessionData == pFake;
 
-    if (XHTTP_InitResponse(&reply, pFake->nCode, NULL) > 0)
+    pFake->bIgnoreNext = 0;
+    pSession->pSessionData = pFake;
+
+    if (bIgnored) nStatus = XAPI_CONTINUE;
+    else if (!bDropped && pFake->sRaw[0] != '\0')
+    {
+        XByteBuffer_Add(&pSession->txBuffer, (const uint8_t*)pFake->sRaw, strlen(pFake->sRaw));
+        nStatus = XAPI_EnableEvent(pSession, XPOLLOUT);
+    }
+    else if (!bDropped && XHTTP_InitResponse(&reply, pFake->nCode, pFake->bKeepOpen ? "1.1" : NULL) > 0)
     {
         if ((pFake->sType[0] == '\0' || XHTTP_AddHeader(&reply, "Content-Type", "%s", pFake->sType) >= 0) &&
+            (pFake->sConnection[0] == '\0' || XHTTP_AddHeader(&reply, "Connection", "%s", pFake->sConnection) >= 0) &&
             XHTTP_Assemble(&reply, (const uint8_t*)pFake->sReply, strlen(pFake->sReply)) != NULL)
         {
             XByteBuffer_AddBuff(&pSession->txBuffer, &reply.rawData);
@@ -84,15 +104,33 @@ static int fake_https_answer(fake_https_t *pFake, xapi_session_t *pSession)
     return nStatus;
 }
 
+static int fake_https_accept(fake_https_t *pFake, xapi_session_t *pSession)
+{
+    XSync_Lock(&pFake->lock);
+    pFake->nConnections++;
+    XSync_Unlock(&pFake->lock);
+
+    pSession->pSessionData = NULL;
+    return XAPI_SetEvents(pSession, XPOLLIN);
+}
+
+static int fake_https_answered(fake_https_t *pFake, xapi_session_t *pSession)
+{
+    XSync_Lock(&pFake->lock);
+    int bKeepOpen = pFake->bKeepOpen;
+    XSync_Unlock(&pFake->lock);
+    return bKeepOpen ? XAPI_SetEvents(pSession, XPOLLIN) : XAPI_DISCONNECT;
+}
+
 static int fake_https_callback(xapi_ctx_t *pCtx, xapi_session_t *pSession)
 {
     fake_https_t *pFake = (fake_https_t*)pCtx->pApi->pUserCtx;
 
     switch (pCtx->eCbType)
     {
-        case XAPI_CB_ACCEPTED: return XAPI_SetEvents(pSession, XPOLLIN);
+        case XAPI_CB_ACCEPTED: return fake_https_accept(pFake, pSession);
         case XAPI_CB_READ: return fake_https_answer(pFake, pSession);
-        case XAPI_CB_COMPLETE: return XAPI_DISCONNECT;
+        case XAPI_CB_COMPLETE: return fake_https_answered(pFake, pSession);
         default: break;
     }
 
@@ -135,6 +173,24 @@ static void fake_https_reply(fake_https_t *pFake, uint16_t nCode, const char *pT
     XSync_Unlock(&pFake->lock);
 }
 
+/* How the endpoint treats a connection it has answered on, from now on. */
+static inline void fake_https_keep(fake_https_t *pFake, int bKeepOpen, const char *pConnection, const char *pRaw)
+{
+    XSync_Lock(&pFake->lock);
+    pFake->bKeepOpen = bKeepOpen;
+    fake_https_copy(pFake->sConnection, sizeof(pFake->sConnection), pConnection);
+    fake_https_copy(pFake->sRaw, sizeof(pFake->sRaw), pRaw);
+    XSync_Unlock(&pFake->lock);
+}
+
+static inline int fake_https_connections(fake_https_t *pFake)
+{
+    XSync_Lock(&pFake->lock);
+    int nConnections = pFake->nConnections;
+    XSync_Unlock(&pFake->lock);
+    return nConnections;
+}
+
 /* Copies out the last request, so the test never reads what the server thread writes. */
 static int fake_https_last(fake_https_t *pFake, fake_https_t *pOut)
 {
@@ -143,6 +199,7 @@ static int fake_https_last(fake_https_t *pFake, fake_https_t *pOut)
     if (pOut != NULL)
     {
         fake_https_copy(pOut->sUri, sizeof(pOut->sUri), pFake->sUri);
+        fake_https_copy(pOut->sVersion, sizeof(pOut->sVersion), pFake->sVersion);
         fake_https_copy(pOut->sHost, sizeof(pOut->sHost), pFake->sHost);
         fake_https_copy(pOut->sAuth, sizeof(pOut->sAuth), pFake->sAuth);
         fake_https_copy(pOut->sApiKey, sizeof(pOut->sApiKey), pFake->sApiKey);

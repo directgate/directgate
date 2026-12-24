@@ -36,8 +36,8 @@
 #include <dxgi.h>
 
 /* codecapi.h exposes the CODECAPI GUID values only through STATIC_ macros
- * in C mode (the named constants resolve via __uuidof and need C++), so the
- * handful used here are instantiated locally from those values. The
+ * in C mode (the named constants resolve via __uuidof and need C++), so
+ * the handful used here are instantiated locally from those values. The
  * variadic indirection lets the STATIC_ macro expand into the eleven GUID
  * components before the inner macro collects them. */
 #define DIRECTGATE_MFENC_GUID_(name, d1, d2, d3, b0, b1, b2, b3, b4, b5, b6, b7) \
@@ -120,6 +120,8 @@ struct directgate_mfenc_ {
     xbool_t bProven;
     xbool_t bFirstCredit;                /* first input credit seen and timed */
     uint32_t nStallCount;                /* consecutive unanswered credit waits */
+    uint64_t nTakenUs;                   /* timestamp of the newest frame the MFT took */
+    uint64_t nGivenUs;                   /* timestamp of the newest frame it gave back */
     uint32_t nWidth;
     uint32_t nHeight;
     uint32_t nFps;
@@ -1084,11 +1086,14 @@ static int DirectGate_MFEnc_ProcessOutput(directgate_mfenc_t *pEnc, xbyte_buffer
     IMFSample_GetUINT32(pProduced, &MFSampleExtension_CleanPoint, &nCleanPoint);
     if (pKeyframe != NULL) *pKeyframe = nCleanPoint ? XTRUE : XFALSE;
 
-    if (pPtsUs != NULL)
+    /* Without a timestamp there is no telling which frame this is, so it counts as the newest one. */
+    LONGLONG nSampleTime = 0;
+    pEnc->nGivenUs = pEnc->nTakenUs;
+
+    if (SUCCEEDED(IMFSample_GetSampleTime(pProduced, &nSampleTime)) && nSampleTime > 0)
     {
-        LONGLONG nSampleTime = 0;
-        if (SUCCEEDED(IMFSample_GetSampleTime(pProduced, &nSampleTime)) && nSampleTime > 0)
-            *pPtsUs = (uint64_t)nSampleTime / 10ULL; /* MF works in 100 ns units */
+        pEnc->nGivenUs = (uint64_t)nSampleTime / 10ULL; /* MF works in 100 ns units */
+        if (pPtsUs != NULL) *pPtsUs = pEnc->nGivenUs;
     }
 
     int nResult = XSTDERR;
@@ -1138,7 +1143,7 @@ static int DirectGate_MFEnc_ProcessOutput(directgate_mfenc_t *pEnc, xbyte_buffer
  * enough to unblock the MFT since pOut only carries one frame. */
 static int DirectGate_MFEnc_WaitInput(directgate_mfenc_t *pEnc, uint32_t nTimeoutMs,
                                       xbyte_buffer_t *pOut, xbool_t *pKeyframe,
-                                      xbool_t *pHaveFrame)
+                                      uint64_t *pOutPtsUs, xbool_t *pHaveFrame)
 {
     ULONGLONG nDeadline = GetTickCount64() + nTimeoutMs;
 
@@ -1148,7 +1153,7 @@ static int DirectGate_MFEnc_WaitInput(directgate_mfenc_t *pEnc, uint32_t nTimeou
         {
             pEnc->nHaveOutput--;
 
-            if (DirectGate_MFEnc_ProcessOutput(pEnc, pOut, pKeyframe, NULL) == XSTDOK && pOut->nUsed > 0)
+            if (DirectGate_MFEnc_ProcessOutput(pEnc, pOut, pKeyframe, pOutPtsUs) == XSTDOK && pOut->nUsed > 0)
             {
                 *pHaveFrame = XTRUE;
                 pEnc->bProven = XTRUE;
@@ -1209,12 +1214,14 @@ int DirectGate_MFEnc_Encode(directgate_mfenc_t *pEncoder,
                             uint64_t nPtsUs,
                             xbool_t bForceKeyframe,
                             xbyte_buffer_t *pOut,
-                            xbool_t *pKeyframe)
+                            xbool_t *pKeyframe,
+                            uint64_t *pOutPtsUs)
 {
     XCHECK((pEncoder != NULL && pEncoder->pTransform != NULL), XSTDERR);
     XCHECK((pNV12 != NULL && pOut != NULL), XSTDERR);
 
     if (pKeyframe != NULL) *pKeyframe = XFALSE;
+    if (pOutPtsUs != NULL) *pOutPtsUs = nPtsUs;
     pOut->nUsed = 0;
 
     if (bForceKeyframe)
@@ -1246,7 +1253,7 @@ int DirectGate_MFEnc_Encode(directgate_mfenc_t *pEncoder,
             DIRECTGATE_MFENC_INPUT_WAIT_MS : DIRECTGATE_MFENC_FIRST_INPUT_WAIT_MS;
 
         xbool_t bHaveFrame = XFALSE;
-        int nStatus = DirectGate_MFEnc_WaitInput(pEncoder, nWaitMs, pOut, pKeyframe, &bHaveFrame);
+        int nStatus = DirectGate_MFEnc_WaitInput(pEncoder, nWaitMs, pOut, pKeyframe, pOutPtsUs, &bHaveFrame);
 
         if (nStatus == XSTDOK && !pEncoder->bFirstCredit)
         {
@@ -1304,6 +1311,7 @@ int DirectGate_MFEnc_Encode(directgate_mfenc_t *pEncoder,
         /* The frame was accepted, so the encoder is answering even if this
          * particular output has not surfaced yet. */
         pEncoder->nStallCount = 0;
+        pEncoder->nTakenUs = nPtsUs;
 
         /* Already carrying the frame that was announced while waiting: pOut
          * holds one access unit, and the one this input produces will be
@@ -1315,7 +1323,7 @@ int DirectGate_MFEnc_Encode(directgate_mfenc_t *pEncoder,
             return XSTDNON; /* still buffered; the next call or Drain collects it */
 
         pEncoder->nHaveOutput--;
-        nStatus = DirectGate_MFEnc_ProcessOutput(pEncoder, pOut, pKeyframe, NULL);
+        nStatus = DirectGate_MFEnc_ProcessOutput(pEncoder, pOut, pKeyframe, pOutPtsUs);
         if (nStatus == XSTDOK && pOut->nUsed > 0) pEncoder->bProven = XTRUE;
 
         return nStatus;
@@ -1327,7 +1335,7 @@ int DirectGate_MFEnc_Encode(directgate_mfenc_t *pEncoder,
     if (hr == MF_E_NOTACCEPTING)
     {
         xbool_t bPendingKeyframe = XFALSE;
-        int nPending = DirectGate_MFEnc_ProcessOutput(pEncoder, pOut, &bPendingKeyframe, NULL);
+        int nPending = DirectGate_MFEnc_ProcessOutput(pEncoder, pOut, &bPendingKeyframe, pOutPtsUs);
 
         hr = IMFTransform_ProcessInput(pEncoder->pTransform, pEncoder->nInputStreamId, pSample, 0);
         IMFSample_Release(pSample);
@@ -1355,7 +1363,7 @@ int DirectGate_MFEnc_Encode(directgate_mfenc_t *pEncoder,
         return XSTDERR;
     }
 
-    int nStatus = DirectGate_MFEnc_ProcessOutput(pEncoder, pOut, pKeyframe, NULL);
+    int nStatus = DirectGate_MFEnc_ProcessOutput(pEncoder, pOut, pKeyframe, pOutPtsUs);
     if (nStatus == XSTDERR) return XSTDERR;
     return (nStatus == XSTDOK && pOut->nUsed > 0) ? XSTDOK : XSTDNON;
 }
@@ -1399,6 +1407,14 @@ int DirectGate_MFEnc_Drain(directgate_mfenc_t *pEncoder,
     }
 
     return XSTDNON;
+}
+
+xbool_t DirectGate_MFEnc_IsBehind(const directgate_mfenc_t *pEncoder)
+{
+    XCHECK_NL((pEncoder != NULL && pEncoder->bAsync), XFALSE);
+
+    /* The millisecond is for an encoder that rounds the timestamps it carries across. */
+    return (pEncoder->nGivenUs + 1000ULL < pEncoder->nTakenUs) ? XTRUE : XFALSE;
 }
 
 xbool_t DirectGate_MFEnc_IsWedged(const directgate_mfenc_t *pEncoder)

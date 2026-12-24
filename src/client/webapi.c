@@ -24,7 +24,34 @@
 #include "common.h"
 #include "webapi.h"
 
+#ifndef DIRECTGATE_WEBAPI_TIMEOUT
 #define DIRECTGATE_WEBAPI_TIMEOUT   20
+#endif
+
+/* A connection left open is taken again within this long: well below what a server or a NAT on the way keeps an idle one
+   for, and after a longer pause - a password typed in, a laptop asleep - it could be gone without this side knowing */
+#define DIRECTGATE_WEBAPI_REUSE_MS  10000ULL
+
+/* One request as it goes out: written again as a whole when it has to be sent a second time */
+typedef struct {
+    xhttp_method_t eMethod;
+    xlink_t link;
+    const char *pPath;
+    const char *pBearer;
+    const char *pApiKey;
+    const char *pBody;
+} directgate_webapi_req_t;
+
+/* The connection the last answer left open. A connect asks the API two or three things in a row, and every connection of
+   its own costs two round trips before the request leaves: this one spares the later requests those. One request at a time
+   has it (nBusy); one that finds it taken - the relay link's worker may ask as well - makes a connection of its own. */
+static struct {
+    xatomic_t nBusy;
+    xbool_t bOpen;
+    xsock_t sock;
+    xlink_t link;
+    uint64_t nIdleMs;
+} g_apiLink;
 
 static const char g_sUnreserved[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~";
 
@@ -125,6 +152,142 @@ size_t DirectGate_WebApi_FormatError(char *pOut, size_t nSize, xjson_obj_t *pRoo
     return xstrncpyf(pOut, nSize, "endpoint returned HTTP %u", nStatusCode);
 }
 
+static xbool_t DirectGate_WebApi_BuildRequest(xhttp_t *pHandle, const directgate_webapi_req_t *pReq)
+{
+    /* 1.1, which leaves the connection open for the next request; libxutils' default is 1.0, which ends it */
+    XCHECK_NL((XHTTP_InitRequest(pHandle, pReq->eMethod, pReq->pPath, "1.1") >= 0), XFALSE);
+    pHandle->nTimeout = DIRECTGATE_WEBAPI_TIMEOUT;
+
+    /*
+        XHTTP_Perform() does not synthesize request headers, so Host has
+        to be set by hand or HTTP/1.1 servers and TLS edge routers reject
+        the request outright. XLink_Parse() appends the default port to
+        sHost; carrying that into the header makes the value differ from
+        the certificate name that edge routers match on, so the port is
+        only kept when it is real.
+    */
+    const xlink_t *pLink = &pReq->link;
+    xbool_t bDefaultPort = (xstrcmp(pLink->sProtocol, "https") && pLink->nPort == 443) ||
+                           (xstrcmp(pLink->sProtocol, "http") && pLink->nPort == 80);
+
+    if (bDefaultPort) XHTTP_AddHeader(pHandle, "Host", "%s", pLink->sAddr);
+    else XHTTP_AddHeader(pHandle, "Host", "%s:%d", pLink->sAddr, pLink->nPort);
+
+    XHTTP_AddHeader(pHandle, "User-Agent", "directgate-client/%s", DirectGate_GetVersionShort());
+    XHTTP_AddHeader(pHandle, "Accept", "application/json");
+
+    if (xstrused(pReq->pBody)) XHTTP_AddHeader(pHandle, "Content-Type", "application/json");
+    if (xstrused(pReq->pApiKey)) XHTTP_AddHeader(pHandle, "apikey", "%s", pReq->pApiKey);
+
+    /* Asymmetrically signed access tokens run past a kilobyte; libxutils
+     * keeps oversized header values intact, and client_webapi_smoke guards
+     * that so a submodule bump cannot quietly clip credentials again. */
+    if (xstrused(pReq->pBearer)) XHTTP_AddHeader(pHandle, "Authorization", "Bearer %s", pReq->pBearer);
+    return XTRUE;
+}
+
+static xhttp_status_t DirectGate_WebApi_Send(xhttp_t *pHandle, const directgate_webapi_req_t *pReq, xsock_t *pSock)
+{
+    const uint8_t *pPayload = xstrused(pReq->pBody) ? (const uint8_t*)pReq->pBody : NULL;
+    return XHTTP_Perform(pHandle, pSock, pPayload, pPayload != NULL ? strlen(pReq->pBody) : XSTDNON);
+}
+
+/* Nothing may wait in it: that would be the server's close, or an answer nobody asked for */
+static xbool_t DirectGate_WebApi_IsQuiet(xsock_t *pSock)
+{
+    SSL *pSSL = XSock_GetSSL(pSock);
+    if (pSSL != NULL && SSL_pending(pSSL)) return XFALSE;
+
+#ifdef _WIN32
+    WSAPOLLFD poller = { .fd = pSock->nFD, .events = POLLIN };
+    return WSAPoll(&poller, 1, 0) == 0 ? XTRUE : XFALSE;
+#else
+    struct pollfd poller = { .fd = pSock->nFD, .events = POLLIN };
+    return poll(&poller, 1, 0) == 0 ? XTRUE : XFALSE;
+#endif
+}
+
+static xbool_t DirectGate_WebApi_CanReuse(const xlink_t *pLink)
+{
+    return (g_apiLink.bOpen &&
+            XTime_GetMonoMs() - g_apiLink.nIdleMs < DIRECTGATE_WEBAPI_REUSE_MS &&
+            g_apiLink.link.nPort == pLink->nPort &&
+            xstrcmp(g_apiLink.link.sAddr, pLink->sAddr) &&
+            xstrcmp(g_apiLink.link.sProtocol, pLink->sProtocol) &&
+            DirectGate_WebApi_IsQuiet(&g_apiLink.sock)) ? XTRUE : XFALSE;
+}
+
+/* The server took the connection down before it could read the request, as it may with an idle one at any moment:
+   it is sent again. One that was only not answered in time is not - the server may well be working on it. */
+static xbool_t DirectGate_WebApi_WasDropped(const xhttp_t *pHandle, const xsock_t *pSock, xhttp_status_t eStatus)
+{
+    if (eStatus == XHTTP_EWRITE) return XTRUE;
+    if (eStatus != XHTTP_EREAD || pHandle->rawData.nUsed) return XFALSE;
+#ifdef _WIN32
+    return (XSock_Status(pSock) == XSOCK_EOF || XSock_GetSysError(pSock) == WSAECONNRESET) ? XTRUE : XFALSE;
+#else
+    return (XSock_Status(pSock) == XSOCK_EOF || XSock_GetSysError(pSock) == ECONNRESET) ? XTRUE : XFALSE;
+#endif
+}
+
+/* Whole, with an end of its own rather than the connection's, and with nothing behind it */
+static xbool_t DirectGate_WebApi_CanKeep(xhttp_t *pHandle)
+{
+    const char *pConnection = XHTTP_GetHeader(pHandle, "Connection");
+    return (pHandle->nComplete && xstrcmp(pHandle->sVersion, "1.1") &&
+            pHandle->eFraming != XHTTP_FRAME_CLOSE && !XHTTP_GetExtraSize(pHandle) &&
+            (pConnection == NULL || !xstrncasecmp(pConnection, "close", 5))) ? XTRUE : XFALSE;
+}
+
+static xhttp_status_t DirectGate_WebApi_Exchange(xhttp_t *pHandle, directgate_webapi_req_t *pReq)
+{
+    xbool_t bOwner = XSYNC_ATOMIC_CAS(&g_apiLink.nBusy, 0, 1) ? XTRUE : XFALSE;
+    xhttp_status_t eStatus = XHTTP_EINIT;
+    xbool_t bAnswered = XFALSE;
+
+    if (bOwner && DirectGate_WebApi_CanReuse(&pReq->link) && DirectGate_WebApi_BuildRequest(pHandle, pReq))
+    {
+        eStatus = DirectGate_WebApi_Send(pHandle, pReq, &g_apiLink.sock);
+        bAnswered = !DirectGate_WebApi_WasDropped(pHandle, &g_apiLink.sock, eStatus);
+        if (!bAnswered) XHTTP_Clear(pHandle);
+    }
+
+    xsock_t other;
+    xsock_t *pSock = bOwner ? &g_apiLink.sock : &other;
+
+    if (!bAnswered)
+    {
+        if (bOwner && g_apiLink.bOpen) XSock_Close(pSock);
+        XSock_Init(pSock, XSTDNON, XSOCK_INVALID);
+
+        eStatus = DirectGate_WebApi_BuildRequest(pHandle, pReq) ? XHTTP_Connect(pHandle, pSock, &pReq->link) : XHTTP_EINIT;
+        if (eStatus == XHTTP_CONNECTED) eStatus = DirectGate_WebApi_Send(pHandle, pReq, pSock);
+    }
+
+    /* The credentials a URL carries go into the request as its connection is made: that one is not used again */
+    xbool_t bKeep = (bOwner && eStatus == XHTTP_COMPLETE && !xstrused(pReq->link.sUser) &&
+                     DirectGate_WebApi_CanKeep(pHandle)) ? XTRUE : XFALSE;
+    if (!bKeep) XSock_Close(pSock);
+
+    if (bOwner)
+    {
+        g_apiLink.bOpen = bKeep;
+        g_apiLink.link = pReq->link;
+        g_apiLink.nIdleMs = XTime_GetMonoMs();
+        XSYNC_ATOMIC_SET(&g_apiLink.nBusy, 0);
+    }
+
+    return eStatus;
+}
+
+void DirectGate_WebApi_Close(void)
+{
+    XCHECK_VOID_NL((XSYNC_ATOMIC_CAS(&g_apiLink.nBusy, 0, 1)));
+    if (g_apiLink.bOpen) XSock_Close(&g_apiLink.sock);
+    g_apiLink.bOpen = XFALSE;
+    XSYNC_ATOMIC_SET(&g_apiLink.nBusy, 0);
+}
+
 xbool_t DirectGate_WebApi_Request(directgate_webapi_res_t *pRes,
                                   xhttp_method_t eMethod,
                                   const char *pBaseUrl,
@@ -145,60 +308,28 @@ xbool_t DirectGate_WebApi_Request(directgate_webapi_res_t *pRes,
         return XFALSE;
     }
 
-    xlink_t link;
-    if (XLink_Parse(&link, pBaseUrl) < 0)
+    directgate_webapi_req_t req = {
+        .eMethod = eMethod,
+        .pPath = pPath,
+        .pBearer = pBearer,
+        .pApiKey = pApiKey,
+        .pBody = pBody
+    };
+
+    if (XLink_Parse(&req.link, pBaseUrl) < 0)
     {
         xstrncpyf(pRes->sError, sizeof(pRes->sError), "malformed endpoint: %s", pBaseUrl);
         return XFALSE;
     }
 
-    char sUrl[XPATH_MAX];
-    xstrncpyf(sUrl, sizeof(sUrl), "%s%s", pBaseUrl, pPath);
-
     xhttp_t handle;
-    if (XHTTP_InitRequest(&handle, eMethod, pPath, NULL) < 0)
-    {
-        xstrncpy(pRes->sError, sizeof(pRes->sError), "failed to initialize request");
-        return XFALSE;
-    }
-
-    handle.nTimeout = DIRECTGATE_WEBAPI_TIMEOUT;
-
-    /*
-        XHTTP_EasyPerform() only uses the link for the connection, it does
-        not synthesize request headers, so Host has to be set by hand or
-        HTTP/1.1 servers and TLS edge routers reject the request outright.
-        XLink_Parse() appends the default port to sHost; carrying that into
-        the header makes the value differ from the certificate name that
-        edge routers match on, so the port is only kept when it is real.
-    */
-    xbool_t bDefaultPort = (xstrcmp(link.sProtocol, "https") && link.nPort == 443) ||
-                           (xstrcmp(link.sProtocol, "http") && link.nPort == 80);
-
-    if (bDefaultPort) XHTTP_AddHeader(&handle, "Host", "%s", link.sAddr);
-    else XHTTP_AddHeader(&handle, "Host", "%s:%d", link.sAddr, link.nPort);
-
-    XHTTP_AddHeader(&handle, "User-Agent", "directgate-client/%s", DirectGate_GetVersionShort());
-    XHTTP_AddHeader(&handle, "Accept", "application/json");
-
-    if (xstrused(pBody)) XHTTP_AddHeader(&handle, "Content-Type", "application/json");
-    if (xstrused(pApiKey)) XHTTP_AddHeader(&handle, "apikey", "%s", pApiKey);
-
-    /* Asymmetrically signed access tokens run past a kilobyte; libxutils
-     * keeps oversized header values intact, and client_webapi_smoke guards
-     * that so a submodule bump cannot quietly clip credentials again. */
-    if (xstrused(pBearer)) XHTTP_AddHeader(&handle, "Authorization", "Bearer %s", pBearer);
-
-    const uint8_t *pPayload = xstrused(pBody) ? (const uint8_t*)pBody : NULL;
-    size_t nPayload = pPayload != NULL ? strlen(pBody) : XSTDNON;
-
-    xhttp_status_t status = XHTTP_EasyPerform(&handle, sUrl, pPayload, nPayload);
+    xhttp_status_t status = DirectGate_WebApi_Exchange(&handle, &req);
     if (status != XHTTP_COMPLETE)
     {
         /* Name the host: a transport failure is almost always DNS, a proxy or a
          * firewall, and none of those are diagnosable from the status string alone. */
         xstrncpyf(pRes->sError, sizeof(pRes->sError), "%s (host %s, port %d)",
-            XHTTP_GetStatusStr(status), link.sAddr, link.nPort);
+            XHTTP_GetStatusStr(status), req.link.sAddr, req.link.nPort);
 
         XHTTP_Clear(&handle);
         return XFALSE;

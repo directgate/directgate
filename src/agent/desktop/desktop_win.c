@@ -73,6 +73,9 @@
  * looks exactly like a screen that stopped changing. */
 #define DIRECTGATE_WINENC_DESKTOP_PROBE_US 250000ULL
 
+/* Pause between two looks for a frame the encoder has not given back yet. */
+#define DIRECTGATE_WINENC_CATCHUP_POLL_US  500ULL
+
 /* How long DirectGate_Desktop_WinEncoder_Start waits for the capture thread
  * to bring the pipeline up. First-ever MFT activation can spin up GPU
  * driver components, so this is generous. */
@@ -754,7 +757,7 @@ static int DirectGate_Desktop_WinEnc_EncodeFrame(directgate_winenc_t *pEnc, xboo
     xbool_t bKeyframe = XFALSE;
 
     int nStatus = DirectGate_MFEnc_Encode(pEnc->pEncoder, pEnc->pNV12,
-        nPtsUs, bForceKeyframe, &pEnc->encoded, &bKeyframe);
+        nPtsUs, bForceKeyframe, &pEnc->encoded, &bKeyframe, &nPtsUs);
 
     if (nStatus == XSTDERR)
     {
@@ -791,6 +794,30 @@ static int DirectGate_Desktop_WinEnc_DrainEncoder(directgate_winenc_t *pEnc)
 
     DirectGate_Desktop_WinEnc_Publish(pEnc, bKeyframe, nPtsUs);
     return XSTDOK;
+}
+
+/* Uses the wait for the next capture to collect a frame the encoder still holds. Encode
+   gives up on a slow frame - the first one on a GPU that was asleep, usually - and from
+   then on every call gets the frame before its own. A quiet screen lets DrainEncoder
+   catch up, but a game never goes quiet, and its stream would stay one frame late for
+   as long as it runs. Nothing is delayed for this: the thread was going to sleep until
+   @p nDueUs anyway. True when a frame was published, which leaves the mailbox occupied. */
+static xbool_t DirectGate_Desktop_WinEnc_CatchUp(directgate_winenc_t *pEnc, uint64_t nDueUs)
+{
+    while (DirectGate_MFEnc_IsBehind(pEnc->pEncoder))
+    {
+        int nStatus = DirectGate_Desktop_WinEnc_DrainEncoder(pEnc);
+        if (nStatus == XSTDOK) return XTRUE;
+        if (nStatus == XSTDERR) return XFALSE; /* The next Encode meets the same error and handles it */
+
+        uint64_t nNowUs = DirectGate_Desktop_WinEnc_MonotonicUs(pEnc);
+        if (nNowUs >= nDueUs) return XFALSE;
+
+        uint64_t nLeftUs = nDueUs - nNowUs;
+        DirectGate_Desktop_WinEnc_SleepUs(pEnc, XSTD_MIN(nLeftUs, DIRECTGATE_WINENC_CATCHUP_POLL_US));
+    }
+
+    return XFALSE;
 }
 
 static int DirectGate_Desktop_WinEnc_InitPipeline(directgate_winenc_t *pEnc)
@@ -976,6 +1003,9 @@ static DWORD WINAPI DirectGate_Desktop_WinEnc_Thread(LPVOID pArg)
             continue;
         }
 
+        /* The helper paces the bridged path, so there is no wait to use there. */
+        if (!pEnc->bBridged && DirectGate_Desktop_WinEnc_CatchUp(pEnc, nNextDueUs)) continue;
+
         xbool_t bForceKeyframe = InterlockedExchange(&pEnc->bForceKeyframe, 0) ? XTRUE : XFALSE;
         uint64_t nNowUs = DirectGate_Desktop_WinEnc_MonotonicUs(pEnc);
         int nCapture;
@@ -1007,12 +1037,29 @@ static DWORD WINAPI DirectGate_Desktop_WinEnc_Thread(LPVOID pArg)
 
             if (nCapture == XSTDERR)
             {
+                if (bForceKeyframe) InterlockedExchange(&pEnc->bForceKeyframe, 1);
+
                 /* Helper gone: back to our own capture and let the normal
                  * recovery paths deal with whatever they find. */
-                xlogw("Elevated helper stopped delivering frames, resuming local capture: sid(%u)", pEnc->nSessionId);
+                if (!pEnc->bNoLocalCapture)
+                {
+                    xlogw("Elevated helper stopped delivering frames, resuming local capture: sid(%u)", pEnc->nSessionId);
+                    DirectGate_Desktop_WinEnc_LeaveBridge(pEnc);
+                    continue;
+                }
 
-                DirectGate_Desktop_WinEnc_LeaveBridge(pEnc);
-                if (bForceKeyframe) InterlockedExchange(&pEnc->bForceKeyframe, 1);
+                /* A pipeline that started on the helper has none to go back
+                 * to. A dead helper answers at once, so without the wait this
+                 * loop would take a whole core and fill the log. The failures
+                 * add up instead, and end the pipeline like any other lost
+                 * capture. */
+                if (InterlockedIncrement(&pEnc->nFailures) == 1)
+                {
+                    xlogw("Elevated helper stopped delivering frames, and there is no other capture: sid(%u)", pEnc->nSessionId);
+                    DirectGate_Desktop_WinEnc_SetError(pEnc, "The helper that shows the sign-in screen stopped.");
+                }
+
+                DirectGate_Desktop_WinEnc_SleepUs(pEnc, nIntervalUs);
                 continue;
             }
         }

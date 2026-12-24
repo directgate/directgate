@@ -112,8 +112,10 @@ typedef struct directgate_x11enc_ {
 #endif
 #endif
 
-    /* Private X11 connection owned by the capture thread. */
+    /* Private X11 connection owned by the capture thread, and whether its server
+     * went away (set by Xlib's exit handler, on whichever thread was using it). */
     Display *pDisplay;
+    uint32_t nDisplayLost;
 
     /* XShm-backed capture image; NULL when the slow XGetImage path is used
      * (e.g. remote DISPLAY where MIT-SHM is not usable). */
@@ -817,6 +819,14 @@ static void DirectGate_Desktop_X11Enc_CaptureFrame(directgate_x11enc_t *pEnc, ui
     }
 #endif
 
+    /* A lost connection stays lost. Waiting for the failures to add up would only put request after request into a
+     * buffer that is never sent, and Xlib does not survive that buffer running full. */
+    if (DIRECTGATE_X11ENC_LOAD(&pEnc->nDisplayLost))
+    {
+        DIRECTGATE_X11ENC_SET(&pEnc->nFailures, DIRECTGATE_X11ENC_MAX_FAILURES);
+        return;
+    }
+
     if (pEnc->pShmImage != NULL)
     {
         if (XShmGetImage(pDisplay, DefaultRootWindow(pDisplay), pEnc->pShmImage,
@@ -1142,6 +1152,8 @@ int DirectGate_Desktop_LinuxEncoder_Start(directgate_session_t *pSession,
             DirectGate_Desktop_X11Enc_Free(pEnc);
             return XSTDERR;
         }
+
+        DirectGate_Desktop_WatchDisplay(pEnc->pDisplay, &pEnc->nDisplayLost);
     }
 
     Display *pDisplay = pEnc->pDisplay;

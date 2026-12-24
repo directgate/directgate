@@ -906,13 +906,7 @@ static directgate_enroll_status_t DirectGate_Enroll_ProcessRefresh(directgate_cf
         /* The session keeps working on the tokens in memory either way. But a rotated
            refresh token that never reached the disk is gone at the next restart, and
            presenting the old one is refresh-token reuse: the API revokes the device. */
-        pCfg->bSavePending = DirectGate_SaveConfig(pCfg) ? XFALSE : XTRUE;
-        if (pCfg->bSavePending)
-        {
-            xloge("Failed to persist refreshed tokens, will keep retrying: dev(%s), cfg(%s), errno(%d)",
-                DirectGate_Enroll_GetDeviceId(pCfg), pCfg->sCfgPath, errno);
-        }
-
+        pCfg->bSavePending = XTRUE;
         return DIRECTGATE_ENROLL_REFRESH_OK;
     }
 
@@ -935,7 +929,18 @@ directgate_enroll_status_t DirectGate_Enroll_Refresh(directgate_cfg_t *pCfg, cha
     directgate_enroll_trace_t trace;
 
     xhttp_status_t status = DirectGate_Enroll_SendRefresh(&handle, &trace, sUrl, pReqBody, nReqLen);
-    return DirectGate_Enroll_ProcessRefresh(pCfg, &handle, status, &trace, sUrl, pReason, nReasonSize);
+    eStatus = DirectGate_Enroll_ProcessRefresh(pCfg, &handle, status, &trace, sUrl, pReason, nReasonSize);
+    if (eStatus != DIRECTGATE_ENROLL_REFRESH_OK) return eStatus;
+
+    /* This caller waited for the request, so it waits for the disk as well */
+    pCfg->bSavePending = DirectGate_SaveConfig(pCfg) ? XFALSE : XTRUE;
+    if (pCfg->bSavePending)
+    {
+        xloge("Failed to persist refreshed tokens, will keep retrying: dev(%s), cfg(%s), errno(%d)",
+            DirectGate_Enroll_GetDeviceId(pCfg), pCfg->sCfgPath, errno);
+    }
+
+    return eStatus;
 }
 
 /*

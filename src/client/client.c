@@ -3259,6 +3259,10 @@ static int DirectGate_Client_InitSession(xapi_ctx_t *pCtx, xapi_session_t *pSess
         pCli->nRelayProbeMs = 0;
         pCli->nRelayProbeDueMs = 0;
 
+        /* What is typed goes at once: by default a small write waits for the relay to acknowledge the one before it */
+        if (XSock_NoDelay(&pSession->sock, XTRUE) == XSOCK_INVALID)
+            xlogd("Relay link keeps small writes back: fd(%d)", (int)pSession->sock.nFD);
+
         /* A link that dies under data in flight is given up by the kernel, not after minutes of retransmissions */
         if (XSock_UserTimeout(&pSession->sock, DIRECTGATE_CLIENT_RELAY_USER_TIMEOUT_MS) == XSTDERR)
             xlogd("Relay link keeps the system retransmission timeout: fd(%d)", (int)pSession->sock.nFD);

@@ -170,6 +170,8 @@ set(USE_NICE OFF CACHE BOOL "" FORCE)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches.cmake)
 directgate_apply_patches("${DATACHANNEL_DIR}/deps/libjuice" "${CMAKE_CURRENT_SOURCE_DIR}/patches/libjuice" _dg_patch_inputs)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_dg_patch_inputs})
+# A patch that is new, or gone, configures again as well: nothing above depends on a file that was not there.
+file(GLOB _dg_patches CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/patches/libjuice/*.patch")
 add_subdirectory(${DATACHANNEL_DIR} EXCLUDE_FROM_ALL)
 
 # Since v0.25.0 libdatachannel defines NOMINMAX for every Windows compiler, not

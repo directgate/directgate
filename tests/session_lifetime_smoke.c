@@ -393,36 +393,6 @@ int main(void)
             "the back-off resets once no refresh is needed");
     }
 
-    /* ---- a failed token save is retried -------------------------------------------------------------- */
-
-    /* A rotated refresh token that only lives in memory is gone at the next restart, and presenting the old
-       one gets the device revoked. So a save that failed is retried until it lands. */
-    {
-        char sCfgPath[600];
-        snprintf(sCfgPath, sizeof(sCfgPath), "%s/agent.json", sRoot);
-
-        xstrncpy(fix.cfg.sCfgPath, sizeof(fix.cfg.sCfgPath), "/proc/directgate-no-such-dir/agent.json");
-        fix.cfg.bSavePending = XTRUE;
-        fix.conn.nNextSaveRetryMs = 0;
-
-        DirectGate_TestRetryPendingSave(&fix.conn);
-        CHECK(fix.cfg.bSavePending, "a save that still cannot be written stays pending");
-        CHECK(fix.conn.nNextSaveRetryMs > XTime_GetMonoMs(), "the next attempt is spaced out");
-        CHECK(fix.conn.nNextSaveRetryMs < XTime_GetMonoMs() + DIRECTGATE_TEST_HOUR_MS,
-            "the save retry is on the monotonic clock");
-
-        uint64_t nScheduled = fix.conn.nNextSaveRetryMs;
-        DirectGate_TestRetryPendingSave(&fix.conn);
-        CHECK(fix.conn.nNextSaveRetryMs == nScheduled, "no attempt is made before the retry is due");
-
-        xstrncpy(fix.cfg.sCfgPath, sizeof(fix.cfg.sCfgPath), sCfgPath);
-        fix.conn.nNextSaveRetryMs = 0;
-        DirectGate_TestRetryPendingSave(&fix.conn);
-        CHECK(!fix.cfg.bSavePending, "a save that can be written clears the pending flag");
-        CHECK(path_exists(sCfgPath), "the pending tokens reach the disk");
-        unlink(sCfgPath);
-    }
-
     /* ---- handshake refresh never disconnects its own socket ----------------------------------------- */
 
     /* The pre-role refresh runs inside the upgrade callback of the relay session. Disconnecting that session

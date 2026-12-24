@@ -85,6 +85,7 @@ typedef struct directgate_webrtc_ {
     xbool_t bActiveRelay;       /* selected active ICE pair uses TURN (main thread) */
     int nRouteLogPC;            /* The peer connection whose route was logged last, and the route: */
     char sRouteLog[XSTR_MICRO]; /* logged again only when it changes (queueLock) */
+    uint64_t nRouteCheckDueMs;  /* When the route is read next, should ICE have changed it silently */
     uint32_t nSignalGeneration; /* Browser negotiation generation; rejects stale SDP/ICE */
 
     /* Background P2P candidate. The active TURN peer remains untouched until
@@ -140,6 +141,11 @@ typedef struct directgate_webrtc_ {
 
     /* Buffered remote ICE candidates received before peer connection exists */
     directgate_pending_ice_t *pPendingIce;
+
+    /* This side's reflexive candidates, kept back until the offering side's first one is in (main thread) */
+    directgate_pending_ice_t *pHeldIce;
+    int nAwaitReflexivePC;      /* The answering peer connection that waits for it, -1 when none does */
+    uint64_t nHeldIceDueMs;     /* When they go out without it */
 
     /* Outbound H.264 RTP track state */
     uint8_t nVideoPayloadType;
@@ -261,6 +267,11 @@ xbool_t DirectGate_WebRTC_IsConnected(const directgate_webrtc_t *pRTC);
  * of the session onto the relay until the channel happens to be renegotiated. */
 void DirectGate_WebRTC_NoteSendFailure(directgate_webrtc_t *pRTC);
 xbool_t DirectGate_WebRTC_IsRelay(const directgate_webrtc_t *pRTC);
+
+/* What the transport does by the clock, for every pass of the event loop: it sends the candidates kept back for
+ * the other side's for long enough, and reads the active peer's route again. ICE moves from TURN to a direct pair,
+ * or back, after it has completed and calls nobody; such a change is reported as one ICE announces would be. */
+void DirectGate_WebRTC_Service(directgate_webrtc_t *pRTC, uint64_t nNowMs);
 int DirectGate_WebRTC_GetBufferedAmount(const directgate_webrtc_t *pRTC);
 
 /* Enable a send-only H.264 video track when answering a browser offer. */

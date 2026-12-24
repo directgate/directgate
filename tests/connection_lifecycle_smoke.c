@@ -394,6 +394,11 @@ static int test_relay_probe(void)
         CHECK(getsockopt(client.nFD, IPPROTO_TCP, TCP_USER_TIMEOUT, &nValue, &nLen) == 0 && nValue == 20000U,
             "the relay link gives up on data unacknowledged for 20 s");
 
+        int nNoDelay = 0;
+        nLen = sizeof(nNoDelay);
+        CHECK(getsockopt(client.nFD, IPPROTO_TCP, TCP_NODELAY, &nNoDelay, &nLen) == 0 && nNoDelay,
+            "a small message does not wait for the one before it to be acknowledged");
+
         XByteBuffer_Clear(&relay.txBuffer);
         XSock_Close(&client);
         XSock_Close(&server);
@@ -539,8 +544,11 @@ static int test_detach(void)
         CHECK(pDg != NULL, "a dg session is up");
         pDg->eActiveMode = eDgModes[i];
         pDg->bClientResumes = XTRUE;
+        pDg->term.pWsSession = &relay;
         relay_status(&conn, &relay, 131 + i, "lost");
         CHECK(DirectGate_SessionMgr_Find(&conn.mgr, 131 + i) == pDg && pDg->bDetached, "a dg session that resumes detaches");
+        CHECK(pDg->term.pWsSession == NULL && pDg->term.nSessionId == 131 + i,
+            "and its shell lets go of the relay link, which is freed with its connection");
     }
 
     /* Not without its data channel, nor in a mode it never resumes */
@@ -1264,6 +1272,8 @@ static int test_resume(void)
     send_resume(&conn, &relay, 122, 121, sProof);
     CHECK(DirectGate_SessionMgr_Find(&conn.mgr, 122) == pShell && !pShell->bDetached && pShell->pWsSession == &relay,
         "a dg shell is resumed");
+    CHECK(pShell->term.pWsSession == &relay && pShell->term.nSessionId == 122,
+        "and its shell speaks on the new link, under the new id");
     CHECK(read_auth_result(&relay.txBuffer, 122, &result) && result.bResumed &&
         open_resume_answer(&dgPeer, result.sProof, 122, 121, DETACH_DEVICE_ID), "and answered with the agent's proof");
     XByteBuffer_Clear(&relay.txBuffer);
@@ -1282,6 +1292,79 @@ static int test_resume(void)
     DirectGate_E2E_Clear(&peer);
     DirectGate_E2E_Clear(&attachedPeer);
     DirectGate_E2E_Clear(&detPeer);
+    DirectGate_SessionMgr_Destroy(&conn.mgr);
+    xlog_destroy();
+    return 0;
+}
+
+static int channel_plaintext(directgate_session_t *pSession, xjson_obj_t *pHeader)
+{
+    xbyte_buffer_t packet;
+    XByteBuffer_Init(&packet, XSTDNON, XFALSE);
+    if (pHeader == NULL || !DirectGate_Proto_Build(&packet, pHeader, NULL, 0, XFALSE)) return XSTDERR;
+
+    g_sLogged[0] = '\0';
+    DirectGate_TestHandleDataChannelMessage(pSession, packet.pData, packet.nUsed);
+    XJSON_FreeObject(pHeader);
+    XByteBuffer_Clear(&packet);
+    return strstr(g_sLogged, "Protocol violation") != NULL ? XSTDOK : XSTDERR;
+}
+
+/* A data channel is one client's. What the relay says in the clear on its own link - a client is gone, a sign-in - was
+   taken from a data channel as well, for whatever session it named: a guest of a temporary share could end the owner's
+   session, or sign in under any id without the relay's checks and use up every client's sign-in attempts. */
+static int test_channel_plaintext(void)
+{
+    xlog_init("connection_lifecycle_smoke", XLOG_ALL, XFALSE);
+    xlog_screen(XFALSE);
+    xlog_callback(collect_log, NULL);
+
+    directgate_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    xstrncpy(cfg.auth.sSaltHex, sizeof(cfg.auth.sSaltHex),
+        "00000000000000000000000000000000"
+        "00000000000000000000000000000000");
+    xstrncpy(cfg.auth.sVerifierHex, sizeof(cfg.auth.sVerifierHex), "configured");
+    xstrncpy(cfg.sDeviceId, sizeof(cfg.sDeviceId), DETACH_DEVICE_ID);
+
+    directgate_conn_t conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.pCfg = &cfg;
+    DirectGate_SessionMgr_Init(&conn.mgr, &cfg);
+
+    xapi_session_t relay;
+    CHECK(dispatch(&conn, &relay, XAPI_CB_CONNECTED) == XAPI_CONTINUE, "the plaintext test relay connects");
+    relay.nEvents = XPOLLIO;
+    conn.bRoleSent = XTRUE;
+
+    directgate_e2e_t guestPeer;
+    directgate_session_t *pOwner = detach_session(&conn, &relay, 201, NULL);
+    directgate_session_t *pGuest = detach_session(&conn, &relay, 202, &guestPeer);
+    CHECK(pOwner != NULL && pGuest != NULL, "an owner's session and a guest's are up");
+    pGuest->bDesktopShare = XTRUE;
+    XByteBuffer_Clear(&relay.txBuffer);
+
+    CHECK(channel_plaintext(pGuest, DirectGate_Proto_BuildStatus("closed", 201)) == XSTDOK, "a status is refused");
+    CHECK(DirectGate_SessionMgr_Find(&conn.mgr, 201) == pOwner, "a guest's channel does not end the owner's session");
+    CHECK(channel_plaintext(pGuest, DirectGate_Proto_BuildStatus("closed", 202)) == XSTDOK &&
+        DirectGate_SessionMgr_Find(&conn.mgr, 202) == pGuest, "nor its own, in the clear");
+    CHECK(channel_plaintext(pGuest, DirectGate_Proto_BuildAuthHello(DETACH_DEVICE_ID, "02",
+        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", 203)) == XSTDOK, "a sign-in is refused");
+    CHECK(DirectGate_SessionMgr_Find(&conn.mgr, 203) == NULL && conn.mgr.nAuthAttempts == 0,
+        "and opens no session, nor uses up a sign-in attempt");
+    CHECK(channel_plaintext(pGuest, DirectGate_Proto_BuildError("oops", 201)) == XSTDOK &&
+        channel_plaintext(pGuest, DirectGate_Proto_BuildError("oops", 0)) == XSTDOK,
+        "nor is anything else heard in the clear, whatever id it names");
+    CHECK(relay.txBuffer.nUsed == 0, "none of it is answered on the relay");
+
+    /* Sealed messages of the same channel are taken as ever, and so is the relay's own word on its link */
+    data_channel(pGuest, &guestPeer, DirectGate_Proto_BuildKeepalive("pong", 202), NULL);
+    CHECK(pGuest->nLastKAPongMs > 0, "a sealed message on the channel is taken");
+    relay_status(&conn, &relay, 201, NULL);
+    CHECK(DirectGate_SessionMgr_Find(&conn.mgr, 201) == NULL, "the relay still ends a session with a plain status");
+
+    DirectGate_E2E_Clear(&guestPeer);
+    XByteBuffer_Clear(&relay.txBuffer);
     DirectGate_SessionMgr_Destroy(&conn.mgr);
     xlog_destroy();
     return 0;
@@ -1486,6 +1569,19 @@ int main(void)
     CHECK(pKeepalive->nLastKAPongMs <= XTime_GetMonoMs() + (uint64_t)cfg.nKAInterval * 1000ULL,
         "keepalive schedule should be armed on the monotonic clock");
 
+    /* The same pass reads the route of every signed in session, keepalive or not: ICE does not say when it moves */
+    pKeepalive->webrtc.nPeerConnectionID = pKeepalive->webrtc.nRouteLogPC = 90000;
+    pKeepalive->webrtc.nRouteCheckDueMs = 0;
+    cfg.nKAInterval = 0;
+    pKeepalive->bAuthenticated = XFALSE;
+    DirectGate_TestServiceWebRTC(&conn);
+    CHECK(pKeepalive->webrtc.nRouteCheckDueMs == 0, "a session that has not signed in has no route to read");
+    pKeepalive->bAuthenticated = XTRUE;
+    uint64_t nRouteMs = XTime_GetMonoMs();
+    DirectGate_TestServiceWebRTC(&conn);
+    CHECK(pKeepalive->webrtc.nRouteCheckDueMs > nRouteMs, "a signed in one has it read, and the next look planned");
+    pKeepalive->webrtc.nPeerConnectionID = pKeepalive->webrtc.nRouteLogPC = -1;
+
     /* With the channel up: a ping goes out once an interval has passed, a pass after a stalled loop restarts
        the schedule instead of pinging into it, and a pong older than three intervals ends the session. */
     cfg.nKAInterval = 1;
@@ -1625,6 +1721,7 @@ int main(void)
     if (test_relay_probe() != 0) return 1;
     if (test_detach() != 0) return 1;
     if (test_resume() != 0) return 1;
+    if (test_channel_plaintext() != 0) return 1;
 
     puts("connection_lifecycle_smoke: OK");
     return 0;

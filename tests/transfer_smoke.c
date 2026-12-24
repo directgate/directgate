@@ -258,8 +258,48 @@ static int transfer_refusals(const char *pSrcPath)
     return 0;
 }
 
+/* Keeps the size and the number of chunks a transfer is announced with, and fails so nothing of it is read */
+static int announced_send(xjson_obj_t *pHeader, const uint8_t *pPayload, size_t nLen, void *pCtx)
+{
+    char *pAnnounced = (char*)pCtx;
+    (void)pPayload;
+    (void)nLen;
+
+    snprintf(pAnnounced, 64, "%s/%u", XJSON_GetString(XJSON_GetObject(pHeader, "size")),
+        XJSON_GetU32(XJSON_GetObject(pHeader, "chunks")));
+
+    return XSTDERR;
+}
+
+/* A size that does not fit in 32 bits is announced whole. The file is a hole, so it takes up no room. */
+static int test_large_file(void)
+{
+    char sPath[] = "/tmp/directgate_transfer_large.XXXXXX";
+    int nFd = mkstemp(sPath);
+    CHECK(nFd >= 0, "mkstemp large file");
+    CHECK(ftruncate(nFd, (off_t)5368709121ULL) == 0, "size the large file");
+    close(nFd);
+
+    char sAnnounced[64] = {0};
+    directgate_transfer_t transfer;
+    DirectGate_Transfer_Init(&transfer);
+
+    CHECK(DirectGate_Transfer_Send(&transfer, sPath, announced_send, sAnnounced) == XSTDERR, "the start is refused");
+    CHECK(transfer.nSize == 5368709121ULL, "the large file has its whole size");
+
+    char sExpected[64];
+    snprintf(sExpected, sizeof(sExpected), "5368709121/%u", (unsigned)(5368709121ULL / XFILE_CHUNK_SIZE + 1));
+    CHECK(strcmp(sAnnounced, sExpected) == 0, "the large file is announced whole");
+
+    DirectGate_Transfer_Destroy(&transfer);
+    unlink(sPath);
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_large_file() == 0, "large files");
+
     uint8_t content[70000];
     for (size_t i = 0; i < sizeof(content); i++)
         content[i] = (uint8_t)(i & 0xff);

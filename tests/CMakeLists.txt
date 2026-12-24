@@ -85,6 +85,7 @@ foreach(test
         webrtc_queue_smoke
         webrtc_static_smoke
         webrtc_guards_smoke
+        webrtc_route_smoke
         webrtc_rtcp_smoke
         webrtc_audio_smoke
         api_invalid_role_smoke
@@ -153,6 +154,20 @@ target_link_libraries(juice_rebinding_smoke PRIVATE juice-static)
 set_source_files_properties("${_dg_juice_rebinding_test}" PROPERTIES COMPILE_OPTIONS "-w")
 add_test(NAME juice_rebinding_smoke COMMAND juice_rebinding_smoke)
 set_tests_properties(juice_rebinding_smoke PROPERTIES TIMEOUT 180 LABELS "external-webrtc")
+
+# The same for its test of the order in which the NATs of the two sides are opened. It looks into the agent's
+# structures, whose size depends on what libjuice was compiled with.
+set(_dg_juice_opening_test "${DATACHANNEL_DIR}/deps/libjuice/test/opening.c")
+add_executable(juice_opening_smoke juice_opening_smoke.c "${_dg_juice_opening_test}")
+target_include_directories(juice_opening_smoke PRIVATE
+    "${DATACHANNEL_DIR}/deps/libjuice/include"
+    "${DATACHANNEL_DIR}/deps/libjuice/include/juice"
+    "${DATACHANNEL_DIR}/deps/libjuice/src")
+target_compile_definitions(juice_opening_smoke PRIVATE $<TARGET_PROPERTY:juice-static,COMPILE_DEFINITIONS>)
+target_link_libraries(juice_opening_smoke PRIVATE juice-static)
+set_source_files_properties("${_dg_juice_opening_test}" PROPERTIES COMPILE_OPTIONS "-w")
+add_test(NAME juice_opening_smoke COMMAND juice_opening_smoke)
+set_tests_properties(juice_opening_smoke PROPERTIES TIMEOUT 180 LABELS "external-webrtc")
 
 # The configure-time patching itself (cmake/patches.cmake), run as a CMake script. Valgrind would only be
 # looking at CMake, so its lane leaves "script" tests out.
@@ -239,6 +254,10 @@ if(UNIX AND NOT APPLE)
     target_compile_definitions(client_e2e_smoke PRIVATE DIRECTGATE_NO_HARDLINKS_SHIM="$<TARGET_FILE:shim_no_hardlinks>")
     add_dependencies(client_e2e_smoke shim_no_hardlinks)
     set_tests_properties(client_e2e_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS "e2e")
+
+    # The same host and API, for the operations on its files: listed, copied both ways, moved and removed
+    add_test(NAME client_remote_e2e_smoke COMMAND client_e2e_smoke remote)
+    set_tests_properties(client_remote_e2e_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS "e2e")
 
     # The same host and API, with workers: operations on the connections they keep open, then how those are
     # opened and lost, and how they are found whatever the device is called
@@ -501,9 +520,11 @@ if(UNIX AND NOT APPLE)
         ${AGENT_DIR}/desktop/input.c
         ${AGENT_DIR}/desktop/stream.c)
     directgate_smoke_desktop(desktop_x11_smoke)
-    # The test holds the frame the encoder is handed against the screen, seen through the converter call,
-    # and converts raw frames from images of any layout through the raw capture's test hook.
-    target_link_options(desktop_x11_smoke PRIVATE -Wl,--wrap=DirectGate_YUV_BGRAToI420)
+    # The test holds the frame the encoder is handed against the screen, seen through the converter call, and
+    # counts the captures a lost server fails. It converts raw frames of any layout through the raw capture's hook.
+    target_link_options(desktop_x11_smoke PRIVATE
+        -Wl,--wrap=DirectGate_YUV_BGRAToI420
+        -Wl,--wrap=XShmGetImage)
     target_compile_definitions(desktop_x11_smoke PRIVATE DIRECTGATE_TESTING)
     set_tests_properties(desktop_x11_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
 endif()
@@ -521,7 +542,7 @@ directgate_smoke(client_login_smoke   ${CLIENT_DIR}/login.c ${CLIENT_DIR}/webapi
 directgate_smoke(client_login_guards_smoke ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_relay_smoke   ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/webapi.c)
 directgate_smoke(client_relink_smoke  ${CLIENT_DIR}/relink.c ${CLIENT_DIR}/relay.c ${CLIENT_DIR}/login.c ${CLIENT_DIR}/webapi.c)
-directgate_smoke(client_webapi_smoke  ${CLIENT_DIR}/webapi.c)
+directgate_smoke(client_webapi_smoke)
 directgate_smoke(client_mcp_smoke     ${CLIENT_DIR}/mcp.c)
 
 # Compiles client.c itself (its main renamed away) to drive the static terminal I/O and inbound message gate,
@@ -750,6 +771,34 @@ directgate_smoke_desktop(token_refresh_smoke)
 target_compile_definitions(token_refresh_smoke PRIVATE DIRECTGATE_TESTING)
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(token_refresh_smoke PRIVATE -Wno-unused-function)
+endif()
+
+# Refreshed tokens saved on a worker, with a disk that is held back, slow or failing. A thread that can not be
+# started needs the linker to wrap the call.
+directgate_smoke(config_save_smoke
+    ${AGENT_DIR}/config.c
+    ${AGENT_DIR}/fwdpolicy.c
+    ${AGENT_DIR}/desktop/desktop.c
+    ${AGENT_DIR}/desktop/display.c
+    ${AGENT_DIR}/desktop/input.c
+    ${AGENT_DIR}/desktop/stream.c
+    ${AGENT_DIR}/enroll.c
+    ${AGENT_DIR}/keymgr.c
+    ${AGENT_DIR}/files.c
+    ${AGENT_DIR}/search.c
+    ${AGENT_DIR}/session.c
+    ${AGENT_DIR}/term.c
+    ${AGENT_DIR}/command.c
+    ${AGENT_DIR}/forward.c
+    ${AGENT_DIR}/directgate.c)
+directgate_smoke_desktop(config_save_smoke)
+target_compile_definitions(config_save_smoke PRIVATE DIRECTGATE_TESTING)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(config_save_smoke PRIVATE -Wno-unused-function)
+endif()
+if(UNIX AND NOT APPLE)
+    target_compile_definitions(config_save_smoke PRIVATE DIRECTGATE_TEST_WRAP_THREAD)
+    target_link_options(config_save_smoke PRIVATE -Wl,--wrap=XThread_Create)
 endif()
 
 # Messages that end a session inside their own handler; needs the whole

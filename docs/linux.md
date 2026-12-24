@@ -8,6 +8,10 @@ The agent streams an Xorg desktop with XShm capture and XTest input, and a Wayla
 
 Nothing is required beyond the X11 libraries the agent already links. Capture uses MIT-SHM where available and falls back to `XGetImage`; input goes through the XTest extension, which is loaded at runtime.
 
+**When the X server goes away** - the person at the machine logs out, or the display manager restarts it - only the desktop session ends. The viewer is told once, `The desktop session on the remote computer ended. Reconnect once someone is logged in there again.`, and terminals, transfers and forwards of the same agent go on. This takes libX11 1.7 or newer (2020); an older one ends the whole process when its server disappears, and the service manager starts the agent again. The log says so in that case.
+
+Keys and mouse buttons a viewer still holds when its session ends are released on the host, on every platform.
+
 ## Building with Wayland support
 
 Wayland streaming is compiled in only when the PipeWire and D-Bus **headers** are present at configure time. Neither library is linked - both are loaded at runtime - so these are build-time dependencies only, and their absence costs nothing on an X11-only host:

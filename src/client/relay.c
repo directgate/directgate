@@ -54,7 +54,13 @@ xbool_t DirectGate_Relay_FetchEnvelope(directgate_cfg_t *pCfg)
     xstrncpyf(sBody, sizeof(sBody), "{\"deviceId\": \"%s\"%s}", sDeviceId, pKind);
 
     directgate_webapi_res_t res;
-    if (!DirectGate_WebApi_Request(&res, XHTTP_POST, pCfg->sApiUrl, "/api/v1/sessions/connect", pCfg->sApiToken, NULL, sBody))
+    xbool_t bConnected = DirectGate_WebApi_Request(&res, XHTTP_POST, pCfg->sApiUrl,
+        "/api/v1/sessions/connect", pCfg->sApiToken, NULL, sBody);
+
+    /* The last thing a connect asks the API for */
+    DirectGate_WebApi_Close();
+
+    if (!bConnected)
     {
         xloge("Session connect failed: url(%s), reason(%s)", pCfg->sApiUrl, res.sError);
         DirectGate_WebApi_Clear(&res);

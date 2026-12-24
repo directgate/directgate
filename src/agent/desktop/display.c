@@ -100,14 +100,61 @@ static int DirectGate_Desktop_X11ErrorHandler(Display *pDisplay, XErrorEvent *pE
 }
 
 /* An I/O error means the connection itself is gone (server exit, user logout).
- * Xlib gives no way to return from this - it exits once the handler does - so
- * the only thing worth doing is making sure the reason reaches the log instead
- * of the process dying silently. */
+ * Xlib ends the process after this handler, through a second one that every
+ * connection carries. libX11 1.7 lets that one be replaced, and a replacement
+ * may return: only this session's desktop is over then, not every terminal and
+ * transfer on the agent. It is looked up at run time, since the same agent
+ * runs on older systems (Ubuntu 20.04) that do not have it. */
+typedef void (*directgate_x11_exit_fn)(Display *pDisplay, void *pData);
+typedef void (*directgate_x11_set_exit_fn)(Display *pDisplay, directgate_x11_exit_fn pHandler, void *pData);
+
+static void *g_pSetIOErrorExitHandler;
+
 static int DirectGate_Desktop_X11IOErrorHandler(Display *pDisplay)
 {
     (void)pDisplay;
-    xloge("X11 connection lost; the display server went away");
+
+    if (g_pSetIOErrorExitHandler != NULL) xlogw("X11 connection lost; the display server went away");
+    else xloge("X11 connection lost; the display server went away and this libX11 ends the agent with it");
+
     return 0;
+}
+
+/* Xlib locked the connection for this thread on the way here, expecting the
+ * process to end. Left locked, the thread that closes it would wait forever. */
+static void DirectGate_Desktop_X11ExitHandler(Display *pDisplay, void *pData)
+{
+    __atomic_store_n((uint32_t*)pData, 1U, __ATOMIC_RELEASE);
+    XUnlockDisplay(pDisplay);
+}
+
+void DirectGate_Desktop_WatchDisplay(void *pDisplay, uint32_t *pLost)
+{
+    __atomic_store_n(pLost, 0U, __ATOMIC_RELEASE);
+    if (g_pSetIOErrorExitHandler == NULL) return;
+
+    ((directgate_x11_set_exit_fn)g_pSetIOErrorExitHandler)((Display*)pDisplay, DirectGate_Desktop_X11ExitHandler, pLost);
+}
+
+xbool_t DirectGate_Desktop_DropLostDisplay(directgate_desktop_t *pDesktop, xbool_t bAsk)
+{
+    XCHECK_NL((pDesktop != NULL && pDesktop->pDisplay != NULL), XFALSE);
+
+    if (bAsk) XSync((Display*)pDesktop->pDisplay, XFALSE);
+    XCHECK_NL((__atomic_load_n(&pDesktop->nDisplayLost, __ATOMIC_ACQUIRE)), XFALSE);
+
+    XCloseDisplay((Display*)pDesktop->pDisplay);
+    pDesktop->pDisplay = NULL;
+    pDesktop->nDisplayLost = 0;
+
+    /* The keys, the spare key bindings and the display mode went with the server */
+    pDesktop->bDisplayModeChanged = XFALSE;
+    pDesktop->bScratchProbed = XFALSE;
+    pDesktop->bInputReady = XFALSE;
+    pDesktop->nPointerButtons = 0;
+    pDesktop->nHeldKeyCount = 0;
+    pDesktop->nScratchCount = 0;
+    return XTRUE;
 }
 
 void DirectGate_Desktop_InstallX11ErrorHandlers(void)
@@ -116,6 +163,7 @@ void DirectGate_Desktop_InstallX11ErrorHandlers(void)
     if (bInstalled) return;
 
     bInstalled = XTRUE;
+    g_pSetIOErrorExitHandler = dlsym(RTLD_DEFAULT, "XSetIOErrorExitHandler");
     XSetErrorHandler(DirectGate_Desktop_X11ErrorHandler);
     XSetIOErrorHandler(DirectGate_Desktop_X11IOErrorHandler);
 }
@@ -133,7 +181,10 @@ static void DirectGate_Desktop_EnumerateMonitors(directgate_desktop_t *pDesktop)
      * the whole list. Asked first because libXrandr, told the extension is
      * missing, keeps a record for the connection that nothing ever frees. */
     int nOpcode = 0, nEvent = 0, nError = 0;
-    if (!XQueryExtension(pDisplay, "RANDR", &nOpcode, &nEvent, &nError)) return;
+    Bool bRandR = XQueryExtension(pDisplay, "RANDR", &nOpcode, &nEvent, &nError);
+
+    /* The loss first: Xlib does not look whether its reply came, and answers with what was on its stack */
+    if (__atomic_load_n(&pDesktop->nDisplayLost, __ATOMIC_ACQUIRE) || !bRandR) return;
 
     int nMonitorCount = 0;
     XRRMonitorInfo *pMonitors = XRRGetMonitors(pDisplay, root, XTRUE, &nMonitorCount);
@@ -693,6 +744,7 @@ int DirectGate_Desktop_OpenX11(directgate_session_t *pSession)
         return XSTDERR;
     }
 
+    DirectGate_Desktop_WatchDisplay(pDisplay, &pDesktop->nDisplayLost);
     int nScreen = DefaultScreen(pDisplay);
     Window root = RootWindow(pDisplay, nScreen);
     XWindowAttributes attrs;

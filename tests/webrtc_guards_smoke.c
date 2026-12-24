@@ -179,7 +179,7 @@ static int check_negotiation(directgate_webrtc_t *pRTC)
     DirectGate_WebRTC_SendSignal(NULL, "{}", 2);
     DirectGate_WebRTC_SendSignal(pRTC, NULL, 2);
     DirectGate_WebRTC_SendSignal(pRTC, "{}", 0);
-    DirectGate_WebRTC_NotifyTransport(NULL, 1);
+    DirectGate_WebRTC_NotifyTransport(NULL, 1, XTRUE);
     DirectGate_WebRTC_NotifyPendingReady(NULL);
     CHECK(untouched(pRTC), "no signal is sent for no transport, or without one");
 

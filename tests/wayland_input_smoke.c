@@ -53,16 +53,20 @@ int DirectGate_WL_PortalPointerMotionRelative(directgate_wl_portal_t *pPortal, d
     return XSTDOK;
 }
 
+/* What the portal has been told of each pointer button: how often it went down and up. */
+static unsigned int g_nButtonDown[16], g_nButtonUp[16];
+
 int DirectGate_WL_PortalPointerButton(directgate_wl_portal_t *pPortal, int32_t nButton, xbool_t bPressed)
 {
-    (void)pPortal; (void)nButton; (void)bPressed;
+    (void)pPortal;
+    if (nButton >= 0x110 && nButton < 0x120) (bPressed ? g_nButtonDown : g_nButtonUp)[nButton - 0x110]++;
     return XSTDOK;
 }
 
+/* BTN_LEFT, BTN_RIGHT and BTN_MIDDLE, as the real one maps them; no other button here. */
 int32_t DirectGate_WL_PortalButtonCode(uint32_t nButton)
 {
-    (void)nButton;
-    return 0;
+    return nButton == 1 ? 0x110 : nButton == 3 ? 0x111 : nButton == 2 ? 0x112 : 0;
 }
 
 static unsigned int g_nKeysymCalls;
@@ -180,6 +184,57 @@ static int CheckHeldOverflow(directgate_session_t *pSession)
     return 1;
 }
 
+static void SendButton(directgate_session_t *pSession, unsigned int nButton, xbool_t bDown)
+{
+    char sPayload[160];
+    int nLength = snprintf(sPayload, sizeof(sPayload),
+        "{\"action\":\"pointer\",\"event\":\"button\",\"x\":9,\"y\":9,\"button\":%u,\"down\":%s}",
+        nButton, bDown ? "true" : "false");
+    DirectGate_Desktop_HandleInput(pSession, (const uint8_t*)sPayload, (size_t)nLength);
+}
+
+/* A viewer that is gone in the middle of a drag: the session end lets go of the button it held and of its key, once,
+ * and of nothing it had already let go of itself - a release without a press is not harmless on every host. */
+static int CheckHeldAtEnd(directgate_session_t *pSession)
+{
+    static const char sKey[] = "{\"action\":\"key\",\"code\":\"ShiftLeft\",\"key\":\"Shift\",\"down\":true}";
+    memset(g_nButtonDown, 0, sizeof(g_nButtonDown));
+    memset(g_nButtonUp, 0, sizeof(g_nButtonUp));
+    memset(g_keysDown, 0, sizeof(g_keysDown));
+
+    SendButton(pSession, 1, XTRUE);
+    SendButton(pSession, 1, XFALSE);
+    SendButton(pSession, 3, XTRUE);
+    DirectGate_Desktop_HandleInput(pSession, (const uint8_t*)sKey, sizeof(sKey) - 1);
+    if (g_nButtonDown[0] != 1 || g_nButtonUp[0] != 1 || g_nButtonDown[1] != 1 || g_nButtonUp[1] != 0 || KeysDown() != 1)
+    {
+        fprintf(stderr, "wayland_input_smoke: the drag to interrupt did not start\n");
+        return 1;
+    }
+
+    DirectGate_Desktop_ReleaseHeldInput(NULL);
+    DirectGate_Desktop_ReleaseHeldInput(&pSession->desktop);
+    DirectGate_Desktop_ReleaseHeldInput(&pSession->desktop);
+    if (g_nButtonUp[0] == 1 && g_nButtonUp[1] == 1 && g_nButtonUp[2] == 0 && KeysDown() == 0 &&
+        pSession->desktop.nPointerButtons == 0)
+    {
+        /* A button held on a host there is no way to any more is forgotten with it */
+        void *pWayland = pSession->desktop.pWayland;
+        SendButton(pSession, 1, XTRUE);
+        pSession->desktop.pWayland = NULL;
+        DirectGate_Desktop_ReleaseHeldInput(&pSession->desktop);
+        pSession->desktop.pWayland = pWayland;
+
+        if (g_nButtonUp[0] == 1 && pSession->desktop.nPointerButtons == 0) return 0;
+        fprintf(stderr, "wayland_input_smoke: a button is still held without a host\n");
+        return 1;
+    }
+
+    fprintf(stderr, "wayland_input_smoke: left up %u times, right %u, middle %u, %u keys still down\n",
+        g_nButtonUp[0], g_nButtonUp[1], g_nButtonUp[2], KeysDown());
+    return 1;
+}
+
 int main(void)
 {
     static directgate_session_t session;
@@ -215,6 +270,7 @@ int main(void)
     nFailures += CheckText(&session, DIRECTGATE_DESKTOP_MAX_TEXT_BYTES + 1, 0);
     nFailures += CheckText(&session, 1024 * 1024, 0);
     nFailures += CheckHeldOverflow(&session);
+    nFailures += CheckHeldAtEnd(&session);
 
     if (nFailures != 0) return 1;
     puts("wayland_input_smoke: OK");

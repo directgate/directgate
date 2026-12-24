@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "src/client/relay.h"
+#include "src/client/webapi.h"
 
 #include "fake_https.h"
 
@@ -104,6 +105,16 @@ static int test_envelopes(fake_https_t *pApi)
         "{\"sessionId\":\"s-4\",\"relay\":{\"browserJwt\":\"jwt-4\",\"routingKey\":\"rk-4\",\"iceServers\":[\"\",null]}}");
     CHECK(DirectGate_Relay_FetchEnvelope(&cfg), "an envelope with only blank ICE servers is taken");
     CHECK(cfg.nIceSrvCount == DIRECTGATE_MAX_ICE_SERVERS - 2, "blank ICE servers do not wipe the ones there are");
+
+    /* It goes over the connection the requests before it left open, and ends it: a session holds none while it lasts */
+    fake_https_keep(pApi, 1, NULL, NULL);
+    int nBefore = fake_https_connections(pApi);
+    directgate_webapi_res_t res;
+    CHECK(DirectGate_WebApi_Request(&res, XHTTP_GET, pApi->sUrl, "/api/v1/devices", NULL, NULL, NULL), "the devices are listed");
+    DirectGate_WebApi_Clear(&res);
+    CHECK(DirectGate_Relay_FetchEnvelope(&cfg), "the connect follows");
+    CHECK(fake_https_connections(pApi) == nBefore + 1, "on the same connection");
+    CHECK(DirectGate_Relay_FetchEnvelope(&cfg) && fake_https_connections(pApi) == nBefore + 2, "which is not kept after it");
     return 0;
 }
 

@@ -29,7 +29,7 @@
 void DirectGate_Desktop_AudioStop(directgate_desktop_t *pDesktop) { (void)pDesktop; }
 void DirectGate_Desktop_LinuxEncoder_StopDesktop(directgate_desktop_t *pDesktop) { (void)pDesktop; }
 void DirectGate_Desktop_RestoreDisplayMode(directgate_desktop_t *pDesktop) { (void)pDesktop; }
-void DirectGate_Desktop_ReleaseHeldKeys(directgate_desktop_t *pDesktop) { (void)pDesktop; }
+void DirectGate_Desktop_ReleaseHeldInput(directgate_desktop_t *pDesktop) { (void)pDesktop; }
 
 static int g_nKeyframeRequests = 0;
 void DirectGate_Desktop_LinuxEncoder_RequestKeyframe(directgate_session_t *pSession)

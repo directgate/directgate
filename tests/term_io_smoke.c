@@ -12,6 +12,46 @@
  * it before returning so a failure cannot leave a shell on the runner.
  */
 
+#include "src/common/webrtc.h"
+
+/* The data channel of a shell under test: whether it is up, and what the shell put on it */
+static xbool_t g_bChannelUp = XFALSE;
+static xbool_t g_bChannelFails = XFALSE;
+static size_t g_nChannelSent = 0;
+static uint8_t g_sChannelSent[65536];
+static size_t g_nChannelLast = 0;
+
+static xbool_t channel_is_up(const directgate_webrtc_t *pRTC)
+{
+    return (pRTC != NULL && g_bChannelUp) ? XTRUE : XFALSE;
+}
+
+static XSTATUS channel_send(directgate_webrtc_t *pRTC, const uint8_t *pData, size_t nLen)
+{
+    if (pRTC == NULL || g_bChannelFails || nLen > sizeof(g_sChannelSent)) return XSTDERR;
+    memcpy(g_sChannelSent, pData, nLen);
+    g_nChannelLast = nLen;
+    g_nChannelSent++;
+    return XSTDOK;
+}
+
+static int channel_buffered(const directgate_webrtc_t *pRTC)
+{
+    (void)pRTC;
+    return 0;
+}
+
+static void channel_failed(directgate_webrtc_t *pRTC)
+{
+    (void)pRTC;
+    g_bChannelUp = XFALSE;
+}
+
+#define DirectGate_WebRTC_IsConnected channel_is_up
+#define DirectGate_WebRTC_Send channel_send
+#define DirectGate_WebRTC_GetBufferedAmount channel_buffered
+#define DirectGate_WebRTC_NoteSendFailure channel_failed
+
 #include "src/agent/term.c"
 
 #include <pwd.h>
@@ -622,6 +662,106 @@ static int test_spawn_refused(void)
     return 0;
 }
 
+/* Has the shell say something and hands it to the transport the way the event loop does, until one message went out
+   or the terminal gave up */
+static int pump_output(directgate_term_t *pTerm, const xbyte_buffer_t *pLink)
+{
+    size_t nSent = g_nChannelSent;
+    size_t nQueued = pLink != NULL ? pLink->nUsed : 0;
+    uint64_t nDeadline = XTime_GetMonoMs() + TERM_WAIT_MS;
+
+    if (DirectGate_Term_Write(pTerm, (const uint8_t*)"echo\n", 5) != XSTDOK) return XAPI_DISCONNECT;
+
+    while (XTime_GetMonoMs() < nDeadline)
+    {
+        int nStatus = DirectGate_Term_OnRead(pTerm);
+        if (nStatus != XAPI_CONTINUE) return nStatus;
+        if (g_nChannelSent != nSent || (pLink != NULL && pLink->nUsed != nQueued)) return XAPI_CONTINUE;
+        usleep(10000);
+    }
+
+    return XAPI_NO_ACTION;
+}
+
+static uint32_t sent_session_id(const uint8_t *pData, size_t nLength)
+{
+    directgate_pkg_t pkg;
+    if (!DirectGate_Package_Parse(&pkg, pData, nLength)) return 0;
+
+    uint32_t nSessionId = pkg.header.nSessionId;
+    DirectGate_Package_Clear(&pkg);
+    return nSessionId;
+}
+
+/* A shell outlives the relay link it was started on: its session detaches when that link drops, and the client takes
+   it back on another link, under another id. The terminal kept both for itself, so it went on reading the old link,
+   freed with its connection, and after the resume it spoke under an id that was no longer the session's. */
+static int test_link_replaced(void)
+{
+    const char *pUser = current_user();
+    if (pUser == NULL) return 0;
+
+    directgate_webrtc_t rtc;
+    memset(&rtc, 0, sizeof(rtc));
+    g_bChannelUp = XTRUE;
+    g_bChannelFails = XFALSE;
+
+    /* On the heap, as the event loop has it, so a sanitizer and valgrind see any use of it once it is freed */
+    xapi_session_t *pOldLink = (xapi_session_t*)calloc(1, sizeof(*pOldLink));
+    CHECK(pOldLink != NULL, "allocate the first link");
+    pOldLink->eType = XAPI_WS;
+    pOldLink->bHandshakeDone = XTRUE;
+    pOldLink->sock.nFD = XSOCK_INVALID;
+
+    directgate_term_t term;
+    DirectGate_Term_Init(&term);
+    term.nSessionId = 21;
+    term.pWebRTC = &rtc;
+    xstrncpy(term.sShellUser, sizeof(term.sShellUser), pUser);
+    xstrncpy(term.sShellHome, sizeof(term.sShellHome), "/tmp");
+    CHECK(DirectGate_Term_StartNoEndpoint(&term, &g_api, pOldLink) == XSTDOK, "start a shell on the first link");
+    CHECK(pump_output(&term, NULL) == XAPI_CONTINUE && sent_session_id(g_sChannelSent, g_nChannelLast) == 21,
+        "its output goes over the channel under the session's id");
+
+    /* The link drops and is freed; the channel is still there, and all the output goes over it */
+    DirectGate_Term_SetLink(&term, NULL, 21);
+    memset(pOldLink, 0, sizeof(*pOldLink));
+    free(pOldLink);
+    CHECK(pump_output(&term, NULL) == XAPI_CONTINUE && sent_session_id(g_sChannelSent, g_nChannelLast) == 21,
+        "a detached shell goes on over its channel");
+
+    /* Taken back on a new link under a new id: that is the id it speaks under, on the channel and on the relay */
+    xapi_session_t newLink;
+    memset(&newLink, 0, sizeof(newLink));
+    newLink.eType = XAPI_WS;
+    newLink.bHandshakeDone = XTRUE;
+    newLink.nEvents = XPOLLIO;
+    newLink.sock.nFD = XSOCK_INVALID;
+    XByteBuffer_Init(&newLink.txBuffer, XSTDNON, XFALSE);
+
+    DirectGate_Term_SetLink(&term, &newLink, 22);
+    CHECK(pump_output(&term, NULL) == XAPI_CONTINUE && sent_session_id(g_sChannelSent, g_nChannelLast) == 22,
+        "a resumed shell speaks under the session's new id");
+
+    g_bChannelFails = XTRUE;
+    CHECK(pump_output(&term, &newLink.txBuffer) == XAPI_CONTINUE && newLink.txBuffer.nUsed > 0 && !g_bChannelUp,
+        "without its channel it falls back to the link it was resumed on");
+
+    /* Detached with its channel gone there is nowhere to send: the shell ends, nothing is dropped in silence */
+    XByteBuffer_Clear(&newLink.txBuffer);
+    DirectGate_Term_SetLink(&term, NULL, 22);
+    CHECK(pump_output(&term, NULL) == XAPI_DISCONNECT, "output with nowhere to go ends the shell");
+    CHECK(newLink.txBuffer.nUsed == 0, "and none of it is left on a link it no longer has");
+
+    g_bChannelFails = XFALSE;
+    pid_t nChild = term.nPid;
+    DirectGate_Term_Shutdown(&term, XTRUE);
+    CHECK(reap_shell(nChild), "the shell of the replaced link is reaped");
+    DirectGate_Term_Clear(&term);
+    XByteBuffer_Clear(&newLink.txBuffer);
+    return 0;
+}
+
 int main(void)
 {
     setup_stubs();
@@ -637,6 +777,7 @@ int main(void)
     if (test_switch_user_refused()) return 1;
     if (test_stop_without_event()) return 1;
     if (test_spawn_refused()) return 1;
+    if (test_link_replaced()) return 1;
 
     puts("term_io_smoke: OK");
     return 0;

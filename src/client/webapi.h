@@ -58,6 +58,17 @@ xbool_t DirectGate_WebApi_Request(directgate_webapi_res_t *pRes,
 void DirectGate_WebApi_Clear(directgate_webapi_res_t *pRes);
 
 /*
+ * Closes the connection the last answer left open. The requests of one
+ * connect - the device list, then the session - go over one connection when
+ * the server allows it, which spares each after the first the two round
+ * trips of a TCP and a TLS handshake. It is taken again only within a few
+ * seconds and only while nothing came in on it, and a request it turns out
+ * to have been closed under goes out again on a new one. Call this after the
+ * last request: a session that stays up for hours should not hold it.
+ */
+void DirectGate_WebApi_Close(void);
+
+/*
  * Renders an API error body into one human-readable line. Nest reports
  * validation failures as an array under "message" and leaves "error" as the
  * bare status text, so reading strings only would turn a precise reason into

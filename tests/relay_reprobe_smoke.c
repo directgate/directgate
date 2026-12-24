@@ -201,6 +201,40 @@ static int run(const char *pRoot, uint16_t nPort)
     CHECK(XSYNC_ATOMIC_GET(&g_api.nRefreshes) == 3, "the API is asked once more after the gap");
     CHECK(conn.nReconnectAttempt == 12, "the same relay handed back does not restart the backoff");
 
+    /* A link that had held is dialed again within the second, on top of the backoff: nobody reaches the device until it
+       is back. The relay drops all of its agents at once, so when each comes back is up to chance, not to the clock. */
+    uint64_t nSeen[64];
+    size_t nDistinct = 0;
+    for (size_t i = 0; i < XARR_SIZE(nSeen); i++)
+    {
+        conn.nReconnectAttempt = 0;
+        conn.nRelayUpMs = 1;
+        uint64_t nBeforeMs = XTime_GetMonoMs();
+        CHECK(nBeforeMs > 30001ULL, "the machine has been up for longer than a link has to hold");
+        relay_closed(&conn, &relay);
+        CHECK(conn.nReconnectAttempt == 0 && conn.nRelayUpMs == 0, "a quick attempt leaves the backoff at its start");
+        CHECK(conn.nNextReconnectMs >= nBeforeMs + 100U && conn.nNextReconnectMs <= XTime_GetMonoMs() + 1000U,
+            "a link that had held is dialed again within the second");
+
+        nSeen[i] = conn.nNextReconnectMs - nBeforeMs;
+        xbool_t bNew = XTRUE;
+        for (size_t n = 0; n < i; n++) if (nSeen[n] == nSeen[i]) bNew = XFALSE;
+        if (bNew) nDistinct++;
+    }
+    CHECK(nDistinct > XARR_SIZE(nSeen) / 2, "agents that lost it together do not come back together");
+
+    /* It gets one: the next failure waits as ever, and so does a link that dropped right after it came up */
+    uint64_t nBeforeMs = XTime_GetMonoMs();
+    relay_closed(&conn, &relay);
+    CHECK(conn.nReconnectAttempt == 1 && conn.nNextReconnectMs >= nBeforeMs + 2250U &&
+          conn.nNextReconnectMs <= XTime_GetMonoMs() + 3000U, "a quick attempt that failed is followed by the backoff");
+    conn.nReconnectAttempt = 0;
+    conn.nRelayUpMs = XTime_GetMonoMs();
+    nBeforeMs = conn.nRelayUpMs;
+    relay_closed(&conn, &relay);
+    CHECK(conn.nReconnectAttempt == 1 && conn.nNextReconnectMs >= nBeforeMs + 2250U,
+        "a link that did not hold waits out the backoff");
+
     /* A connection that is not the relay's own is never taken for it. */
     xapi_session_t other;
     memset(&other, 0, sizeof(other));

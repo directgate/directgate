@@ -72,10 +72,10 @@ directgate_enroll_status_t DirectGate_Enroll_Refresh(directgate_cfg_t *pCfg, cha
  * relay event loop, and that froze every live session for as long as the API took to answer: about a second and a
  * half every hour, 15 s when the API timed out, and longer while a connect or a TLS handshake could hang.
  *
- * Only the request runs on the worker. Reading the configuration into it, applying the answer and saving it all stay
- * on the event loop, in the calls below, so nothing of directgate_cfg_t is shared across threads. A caller must keep
- * at most one refresh in flight - this or DirectGate_Enroll_Refresh() - since two requests with one refresh token
- * read as reuse to the API the moment it rotates that token, and it revokes the device for it.
+ * Only the request runs on the worker. Reading the configuration into it and applying the answer stay on the event
+ * loop, in the calls below, so nothing of directgate_cfg_t is shared across threads. A caller must keep at most one
+ * refresh in flight - this or DirectGate_Enroll_Refresh() - since two requests with one refresh token read as reuse
+ * to the API the moment it rotates that token, and it revokes the device for it.
  */
 typedef struct directgate_enroll_job_ directgate_enroll_job_t;
 
@@ -87,8 +87,8 @@ directgate_enroll_job_t* DirectGate_Enroll_StartRefresh(const directgate_cfg_t *
 /* XTRUE once the answer, or the transport failure, is in. Never blocks. */
 xbool_t DirectGate_Enroll_RefreshDone(directgate_enroll_job_t *pJob);
 
-/* Takes a finished job and frees it. The answer is applied and saved exactly as DirectGate_Enroll_Refresh() does,
-   unless the enrollment was cleared or its refresh token changed while the request was out: then it is dropped. */
+/* Takes a finished job and frees it. The answer is applied as DirectGate_Enroll_Refresh() does, and left for the caller
+   to save: bSavePending is up. If the enrollment was cleared or its refresh token changed meanwhile, it is dropped. */
 directgate_enroll_status_t DirectGate_Enroll_FinishRefresh(directgate_cfg_t *pCfg, directgate_enroll_job_t *pJob,
                                                            char *pReason, size_t nReasonSize);
 

@@ -334,6 +334,23 @@ xbool_t DirectGate_Devices_Fetch(directgate_device_list_t *pList,
     return bOk;
 }
 
+/* How a query names a device, the closest way first */
+typedef enum {
+    XFIND_EXACT = 0,
+    XFIND_WHOLE,        /* The whole name, in whatever case */
+    XFIND_PREFIX,       /* The start of it, in whatever case */
+    XFIND_COUNT
+} directgate_find_step_t;
+
+static xbool_t DirectGate_Devices_Fits(const char *pName, const char *pQuery, directgate_find_step_t eStep)
+{
+    if (eStep == XFIND_EXACT) return !strcmp(pName, pQuery) ? XTRUE : XFALSE;
+
+    size_t nQueryLen = strlen(pQuery);
+    if (!xstrncasecmp(pName, pQuery, nQueryLen)) return XFALSE;
+    return (eStep == XFIND_PREFIX || pName[nQueryLen] == XSTR_NUL) ? XTRUE : XFALSE;
+}
+
 int DirectGate_Devices_Find(const directgate_device_list_t *pList, const char *pQuery)
 {
     XCHECK((pList != NULL), DIRECTGATE_DEVICE_NO_PICK);
@@ -342,36 +359,31 @@ int DirectGate_Devices_Find(const directgate_device_list_t *pList, const char *p
     for (size_t i = 0; i < pList->nCount; i++)
         if (!strcmp(pList->devices[i].sId, pQuery)) return (int)i;
 
-    /* The exact spelling first, so two devices whose names differ only in case can each still be named */
-    for (size_t i = 0; i < pList->nCount; i++)
-        if (!strcmp(pList->devices[i].sName, pQuery)) return (int)i;
-
-    size_t nQueryLen = strlen(pQuery);
-    int nWhole = DIRECTGATE_DEVICE_NO_PICK;
-    int nPrefix = DIRECTGATE_DEVICE_NO_PICK;
-    size_t nWholeHits = 0;
-    size_t nPrefixHits = 0;
-
-    /* Otherwise case does not matter. A whole name outranks the longer names it also prefixes: "homelab" is HomeLab,
-       not ambiguous with HomeLab-Backup. Either has to name exactly one device, an ambiguous query must not silently
-       pick the first hit. Two whole-name hits are two prefix hits too, so they end as no pick. */
-    for (size_t i = 0; i < pList->nCount; i++)
+    /* The exact spelling first, so two devices whose names differ only in case can each still be named. Otherwise case
+       does not matter, and a whole name outranks the longer names it also prefixes: "homelab" is HomeLab, not ambiguous
+       with HomeLab-Backup. At each step the user's own devices come before the shared ones: a shared device is named by
+       its owner, and one named as the user's own, even one only offered, would otherwise be what the name leads to. */
+    for (int nStep = XFIND_EXACT; nStep < XFIND_COUNT; nStep++)
     {
-        const char *pName = pList->devices[i].sName;
-        if (!xstrncasecmp(pName, pQuery, nQueryLen)) continue;
-
-        if (pName[nQueryLen] == XSTR_NUL)
+        for (int nShared = 0; nShared < 2; nShared++)
         {
-            nWhole = (int)i;
-            nWholeHits++;
-        }
+            int nFound = DIRECTGATE_DEVICE_NO_PICK;
+            size_t nHits = 0;
 
-        nPrefix = (int)i;
-        nPrefixHits++;
+            for (size_t i = 0; i < pList->nCount; i++)
+            {
+                const directgate_device_t *pDevice = &pList->devices[i];
+                if (pDevice->bOwned == (nShared ? XTRUE : XFALSE)) continue;
+                if (!DirectGate_Devices_Fits(pDevice->sName, pQuery, (directgate_find_step_t)nStep)) continue;
+                if (!nHits++) nFound = (int)i;
+            }
+
+            /* Past the exact spelling a query has to fit one device: an ambiguous one never picks the first silently */
+            if (nHits) return (nHits == 1 || nStep == XFIND_EXACT) ? nFound : DIRECTGATE_DEVICE_NO_PICK;
+        }
     }
 
-    if (nWholeHits == 1) return nWhole;
-    return nPrefixHits == 1 ? nPrefix : DIRECTGATE_DEVICE_NO_PICK;
+    return DIRECTGATE_DEVICE_NO_PICK;
 }
 
 static const char* DirectGate_Devices_StateText(const directgate_device_t *pDevice)

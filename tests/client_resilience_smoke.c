@@ -1373,6 +1373,40 @@ static int check_parts(void)
     return 0;
 }
 
+/* A small message - what is typed, a pointer that moved - leaves at once, not after the one before it is acknowledged */
+static int check_link_delay(void)
+{
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t nLen = sizeof(addr);
+
+    int nListen = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(nListen >= 0 && bind(nListen, (struct sockaddr*)&addr, sizeof(addr)) == 0 && listen(nListen, 1) == 0 &&
+          getsockname(nListen, (struct sockaddr*)&addr, &nLen) == 0, "a relay to connect to");
+
+    directgate_ctx_t cli;
+    xapi_session_t ws;
+    xapi_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.pApi = &g_api;
+    client_init(&cli, &ws);
+    cli.eRelink = DIRECTGATE_RELINK_LINK;
+
+    CHECK(XSock_Create(&ws.sock, XSOCK_TCP_CLIENT, "127.0.0.1", ntohs(addr.sin_port)) != XSOCK_INVALID, "the link is made");
+    DirectGate_Client_InitSession(&ctx, &ws);
+
+    int nNoDelay = 0;
+    nLen = sizeof(nNoDelay);
+    CHECK(getsockopt(ws.sock.nFD, IPPROTO_TCP, TCP_NODELAY, &nNoDelay, &nLen) == 0 && nNoDelay, "it holds no small message back");
+
+    XSock_Close(&ws.sock);
+    close(nListen);
+    client_clear(&cli, &ws);
+    return 0;
+}
+
 int main(void)
 {
     memset(&g_cfg, 0, sizeof(g_cfg));
@@ -1383,7 +1417,7 @@ int main(void)
 
     int nFailed = check_schedule() || check_lose_link() || check_link_closed() || check_resume() ||
                   check_resume_refused() || check_service_relink() || check_probe() || check_hold() || check_relay_worker() ||
-                  check_forward_send_lost() || check_parts();
+                  check_forward_send_lost() || check_parts() || check_link_delay();
 
     XAPI_Destroy(&g_api);
     close(g_nNull);

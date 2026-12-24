@@ -132,8 +132,8 @@ typedef struct directgate_cfg_ {
     xbool_t bHelp;
     xbool_t bInit;
 
-    /* Runtime only, never persisted: refreshed tokens that are live in memory but
-     * could not be written out yet. The event loop keeps retrying the save,
+    /* Runtime only, never persisted: refreshed tokens that are live in memory and
+     * not on their way to the disk yet. The event loop writes them and retries until it can,
      * because a rotated refresh token lost at the next restart revokes the device. */
     xbool_t bSavePending;
 } directgate_cfg_t;
@@ -145,6 +145,19 @@ xbool_t DirectGate_ParseArgs(directgate_cfg_t *pCfg, int argc, char *argv[]);
 xbool_t DirectGate_LoadConfig(directgate_cfg_t *pCfg, const char *pPath);
 XSTATUS DirectGate_ApplyConfig(const directgate_cfg_t *pCfg);
 xbool_t DirectGate_SaveConfig(const directgate_cfg_t *pCfg);
+
+/*
+ * The same save with the file written on a thread of its own. Writing it to last takes two syncs, which are some ten
+ * milliseconds on an idle disk and were seconds on a busy one, and the event loop carries the live sessions.
+ *
+ * Start takes the configuration as it is at the call, and returns NULL when nothing was started. Finish waits for the
+ * file, frees the job, and answers as DirectGate_SaveConfig() does, errno included. Two saves must not run at once,
+ * of either kind: the older of them could land on top of the newer one.
+ */
+typedef struct directgate_save_job_ directgate_save_job_t;
+directgate_save_job_t* DirectGate_StartSaveConfig(const directgate_cfg_t *pCfg);
+xbool_t DirectGate_SaveConfigDone(directgate_save_job_t *pJob);
+xbool_t DirectGate_FinishSaveConfig(directgate_save_job_t *pJob);
 
 /* A key with no scope or label, as -a and older clients add one: an existing entry is left as it is */
 directgate_add_key_result_t DirectGate_AddAuthorizedKey(directgate_cfg_t *pCfg, const char *pClientPubB64);

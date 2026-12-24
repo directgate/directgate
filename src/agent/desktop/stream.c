@@ -191,6 +191,8 @@ static void DirectGate_Desktop_DemoteToRaw(directgate_session_t *pSession)
             "The desktop encoder failed and this session has no fallback.");
 
         DirectGate_Desktop_LinuxEncoder_StopDesktop(pDesktop);
+        pDesktop->bStreamEnded = XTRUE;
+
         DirectGate_Desktop_SendStatus(pSession, "error", DirectGate_Desktop_GetReason(pDesktop));
         return;
     }
@@ -298,6 +300,7 @@ static void DirectGate_Desktop_RearmTimer(directgate_desktop_t *pDesktop)
 static int DirectGate_Desktop_StartLinuxPipeline(directgate_session_t *pSession)
 {
     directgate_desktop_t *pDesktop = &pSession->desktop;
+    pDesktop->bStreamEnded = XFALSE;
 
     if (pDesktop->bForceRaw)
     {
@@ -518,6 +521,23 @@ static int DirectGate_Desktop_CaptureFrame(directgate_session_t *pSession)
     return nStatus;
 }
 
+/* Someone logged out of the X session this one was watching, or its server
+ * crashed. There is no screen left to stream and none to fall back to: the
+ * viewer is told once, and the terminals and transfers on this agent go on. */
+static int DirectGate_Desktop_EndLostDisplay(directgate_session_t *pSession)
+{
+    directgate_desktop_t *pDesktop = &pSession->desktop;
+    DirectGate_Desktop_LinuxEncoder_StopDesktop(pDesktop);
+
+    pDesktop->bStreamEnded = XTRUE;
+    DirectGate_Desktop_SetReason(pDesktop, "The desktop session on the remote computer ended. "
+        "Reconnect once someone is logged in there again.");
+
+    xlogw("Desktop stream ended with its X server: sid(%u), display(%s)", pSession->nSessionId, pDesktop->sDisplay);
+    DirectGate_Desktop_SendStatus(pSession, "error", DirectGate_Desktop_GetReason(pDesktop));
+    return DirectGate_Session_SendErrorMsg(pSession, DirectGate_Desktop_GetReason(pDesktop));
+}
+
 int DirectGate_Desktop_Process(directgate_session_t *pSession)
 {
     XCHECK((pSession != NULL), XAPI_DISCONNECT);
@@ -529,6 +549,8 @@ int DirectGate_Desktop_Process(directgate_session_t *pSession)
         uint64_t nTicks = 0;
         while (read(pDesktop->nTimerFd, &nTicks, sizeof(nTicks)) > 0) {}
     }
+
+    if (DirectGate_Desktop_DropLostDisplay(pDesktop, XFALSE)) return DirectGate_Desktop_EndLostDisplay(pSession);
 
     /* A key whose release never made it across leaves the host holding it -
      * a stuck Shift types the machine's whole session in capitals - and the
@@ -598,6 +620,7 @@ int DirectGate_Desktop_Process(directgate_session_t *pSession)
         if (DirectGate_WL_SourceLost((directgate_wl_source_t*)pDesktop->pWayland, sLost, sizeof(sLost)))
         {
             pDesktop->bWaylandLost = XTRUE;
+            pDesktop->bStreamEnded = XTRUE;
             xlogw("Wayland desktop sharing ended: sid(%u), reason(%s)", pSession->nSessionId, sLost);
 
             DirectGate_Desktop_LinuxEncoder_StopDesktop(pDesktop);
@@ -617,6 +640,9 @@ int DirectGate_Desktop_Process(directgate_session_t *pSession)
     DirectGate_Desktop_AudioDrainMain(pSession);
 #endif
 
+    /* Over, and already said: not again on every tick until the viewer picks a screen or leaves */
+    if (pDesktop->bStreamEnded) return XAPI_CONTINUE;
+
     /* The H.264 pipeline pushes frames from its capture thread; the wake-up
      * is just a signal to drain the encoder mailbox. The raw path still
      * pulls per tick. */
@@ -635,6 +661,11 @@ int DirectGate_Desktop_Process(directgate_session_t *pSession)
 
         if (DirectGate_Desktop_LinuxEncoder_HasFailed(pSession))
         {
+            /* The capture thread reads the screen through a connection of its own. If that one was lost,
+             * this session's has to be alive for the raw path to be of any use, so it is asked first. */
+            if (DirectGate_Desktop_DropLostDisplay(pDesktop, XTRUE))
+                return DirectGate_Desktop_EndLostDisplay(pSession);
+
             DirectGate_Desktop_DemoteToRaw(pSession);
             return XAPI_CONTINUE;
         }
@@ -660,6 +691,13 @@ int DirectGate_Desktop_HandleControl(directgate_session_t *pSession, const uint8
         return DirectGate_Desktop_SendStatus(pSession, "starting", DirectGate_Desktop_GetReason(pDesktop));
     }
 #endif
+
+    /* With the X server gone there is no screen to pick and nothing to set up */
+    if (DirectGate_Desktop_DropLostDisplay(pDesktop, XFALSE))
+        return DirectGate_Desktop_EndLostDisplay(pSession);
+
+    if (pDesktop->bStreamEnded && pDesktop->pDisplay == NULL && pDesktop->pWayland == NULL)
+        return DirectGate_Desktop_SendStatus(pSession, "error", DirectGate_Desktop_GetReason(pDesktop));
 
     char *pJsonText = (char*)calloc(1, nPayloadLength + 1U);
     XCHECK((pJsonText != NULL), XAPI_CONTINUE);

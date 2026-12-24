@@ -153,6 +153,42 @@ static int test_find_case(void)
     return 0;
 }
 
+/* A shared device is named by its owner. One that carries the name of a device of the user's - or is only offered
+ * under it - must not be what that name reaches, wherever in the list it stands. */
+static int test_find_shared(void)
+{
+    directgate_device_list_t list;
+    memset(&list, 0, sizeof(list));
+
+    add_device(&list, "11111111-1111-1111-1111-111111111111", "homelab", XTRUE, XTRUE, NULL);
+    add_device(&list, "22222222-2222-2222-2222-222222222222", "homelab", XTRUE, XFALSE, "invite pending");
+    add_device(&list, "33333333-3333-3333-3333-333333333333", "homelab", XTRUE, XTRUE, NULL);
+    add_device(&list, "44444444-4444-4444-4444-444444444444", "HOMELAB-2", XTRUE, XTRUE, NULL);
+    add_device(&list, "55555555-5555-5555-5555-555555555555", "studio", XTRUE, XTRUE, NULL);
+    add_device(&list, "66666666-6666-6666-6666-666666666666", "studio-2", XTRUE, XTRUE, NULL);
+
+    list.devices[0].bOwned = XFALSE;
+    list.devices[1].bOwned = XFALSE;
+    list.devices[3].bOwned = XFALSE;
+    list.devices[4].bOwned = XFALSE;
+    list.devices[5].bOwned = XFALSE;
+
+    CHECK(DirectGate_Devices_Find(&list, "homelab") == 2,
+        "a name reaches the user's own device, not a shared one named the same and listed first");
+    CHECK(DirectGate_Devices_Find(&list, "HomeLab") == 2,
+        "the same in another case, which fits all of them");
+    CHECK(DirectGate_Devices_Find(&list, "home") == 2,
+        "a prefix reaches the user's own device although shared ones share it");
+    CHECK(DirectGate_Devices_Find(&list, "11111111-1111-1111-1111-111111111111") == 0,
+        "the shared one is still reached by its id");
+    CHECK(DirectGate_Devices_Find(&list, "studio") == 4 && DirectGate_Devices_Find(&list, "STUDIO") == 4,
+        "a shared device no own one competes with is found by its name");
+    CHECK(DirectGate_Devices_Find(&list, "stu") == DIRECTGATE_DEVICE_NO_PICK,
+        "a prefix of two shared devices resolves to nothing rather than guessing");
+
+    return 0;
+}
+
 static int test_select(void)
 {
     directgate_device_list_t list;
@@ -230,6 +266,7 @@ int main(void)
 
     int nStatus = test_find();
     if (!nStatus) nStatus = test_find_case();
+    if (!nStatus) nStatus = test_find_shared();
     if (!nStatus) nStatus = test_select();
 
     unlink(g_sInput);
