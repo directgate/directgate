@@ -19,6 +19,11 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+/* RTLD_DEFAULT: glibc older than 2.43 declares it only for GNU */
+#define _GNU_SOURCE
+#endif
+
 #include "desktop.h"
 #include "session.h"
 #include "priv.h"
